@@ -38,7 +38,7 @@ pub fn is_installed() -> bool {
     let Ok(text) = fs::read_to_string(settings_path()) else { return false };
     let Ok(settings) = serde_json::from_str::<Value>(&text) else { return false };
     let env = &settings["env"];
-    env[TEAMS_VAR] == "1" && env[PLUGIN_DIRS_VAR].as_str().is_some_and(|d| d.split(':').any(|p| p == mod_dir()))
+    env[TEAMS_VAR] == "1" && env[PLUGIN_DIRS_VAR].as_str().is_some_and(|d| d.split(crate::os::PATH_LIST_SEP).any(|p| p == mod_dir()))
 }
 
 /// Turns agent teams on and loads the mod in every session, keeping the rest of the user's settings.
@@ -59,11 +59,11 @@ fn patch(settings: &mut Value, mod_dir: &str, stale: &str) {
     let env = env.as_object_mut().expect("settings.json env is not an object");
     env.insert(TEAMS_VAR.into(), "1".into());
     let dirs = env.get(PLUGIN_DIRS_VAR).and_then(Value::as_str).unwrap_or("");
-    let mut dirs: Vec<&str> = dirs.split(':').filter(|d| !d.is_empty() && *d != stale).collect();
+    let mut dirs: Vec<&str> = dirs.split(crate::os::PATH_LIST_SEP).filter(|d| !d.is_empty() && *d != stale).collect();
     if !dirs.contains(&mod_dir) {
         dirs.push(mod_dir);
     }
-    env.insert(PLUGIN_DIRS_VAR.into(), dirs.join(":").into());
+    env.insert(PLUGIN_DIRS_VAR.into(), dirs.join(&crate::os::PATH_LIST_SEP.to_string()).into());
 }
 
 #[cfg(test)]

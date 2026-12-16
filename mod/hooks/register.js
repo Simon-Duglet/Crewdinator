@@ -32,7 +32,8 @@ async function snapshot($, ended) {
       ended,
       agents: agents.map(a => ({ id: a.id, name: a.name, type: a.type, description: a.description, status: a.status })),
     }
-    const home = await $.env.get('HOME')
+    // Windows has no HOME outside Git Bash; the app reads ~ as USERPROFILE there.
+    const home = (await $.env.get('HOME')) || (await $.env.get('USERPROFILE'))
     await $.fs.write(home + '/.claude-factory/live/' + sessionId + '.json', JSON.stringify(body))
   } catch {}
 }

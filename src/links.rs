@@ -49,12 +49,9 @@ pub fn label(ui: &mut egui::Ui, text: &str, color: Option<Color32>) -> egui::Res
     response
 }
 
-/// Opens `url` in the default browser, off the UI thread so the child is reaped.
+/// Opens `url` in the default browser.
 pub fn open(url: &str) {
-    let url = url.to_string();
-    std::thread::spawn(move || {
-        let _ = std::process::Command::new("xdg-open").arg(url).status();
-    });
+    crate::os::open_url(url);
 }
 
 /// Byte ranges of the http(s) URLs in `text`, without trailing punctuation or an unmatched closing bracket.

@@ -1,9 +1,13 @@
+// No console window behind the app on Windows. `claude-factory session-start` still prints to the hook's pipe.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod attach;
 mod history;
 mod links;
 mod live;
 mod markdown;
 mod mcp;
+mod os;
 mod prompt;
 mod runner;
 mod scene;
@@ -538,8 +542,7 @@ fn ui_system(
     let delivered = route_messages(&f.running, &f.tags);
     for ((team, _), agent) in &f.running {
         for text in agent.take_notifications() {
-            // Best effort: no notify-send (or no notification daemon) still leaves the in-app toast.
-            let _ = std::process::Command::new("notify-send").args(["--app-name=Claude Factory", &format!("Claude Factory: {team}"), &text]).spawn();
+            os::notify(&format!("Claude Factory: {team}"), &text, false);
             f.notifications.push((team.clone(), text));
         }
     }
@@ -577,9 +580,12 @@ fn ui_system(
                     f.installed = setup::is_installed();
                 }
                 ui.separator();
-                ui.checkbox(&mut f.store.desktop_preview, "Desktop previews")
-                    .on_hover_text("Live thumbnails of the agents' nested desktops. Off: no screenshots are taken.");
-                runner::DESKTOP_PREVIEW.store(f.store.desktop_preview, std::sync::atomic::Ordering::Relaxed);
+                // Nested desktops are X11 (Xephyr): there are none to preview on Windows.
+                if cfg!(unix) {
+                    ui.checkbox(&mut f.store.desktop_preview, "Desktop previews")
+                        .on_hover_text("Live thumbnails of the agents' nested desktops. Off: no screenshots are taken.");
+                    runner::DESKTOP_PREVIEW.store(f.store.desktop_preview, std::sync::atomic::Ordering::Relaxed);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(&f.status));
             });
         })
@@ -733,9 +739,7 @@ fn notifications(ctx: &egui::Context, rect: egui::Rect, f: &mut Factory) {
             for (team, agent, a, q) in &questions {
                 if q.new {
                     let first = q.input["questions"][0]["question"].as_str().unwrap_or("");
-                    let _ = std::process::Command::new("notify-send")
-                        .args(["--app-name=Claude Factory", "--urgency=critical", &format!("{agent} ({team}) asks"), first])
-                        .spawn();
+                    os::notify(&format!("{agent} ({team}) asks"), first, true);
                 }
                 let picks = f.answers.entry(q.request_id.clone()).or_default();
                 if let Some(answers) = question_card(ui, agent, &q.input, picks) {
@@ -1055,22 +1059,9 @@ fn session_start() {
     }
 }
 
-/// A native file dialog through zenity or kdialog, so the app needs no dialog crate.
-// shortcut: blocks the UI until the dialog closes and needs zenity or kdialog installed; move to a portal/rfd if that bites.
+/// A native dialog for a team JSON file; blocks the UI until it closes.
 fn pick_file(save: bool, default_name: &str) -> Option<std::path::PathBuf> {
-    use std::process::Command;
-    let start = dirs::home_dir().unwrap_or_default().join(default_name).display().to_string();
-    let mut zenity = Command::new("zenity");
-    zenity.args(["--file-selection", "--file-filter=*.json", "--filename", &start]);
-    if save {
-        zenity.args(["--save", "--confirm-overwrite"]);
-    }
-    let mut kdialog = Command::new("kdialog");
-    kdialog.args([if save { "--getsavefilename" } else { "--getopenfilename" }, &start, "*.json"]);
-    // Exit code 1 is "cancelled", so only a missing program falls through to the next one.
-    let out = zenity.output().or_else(|_| kdialog.output()).ok()?;
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !path.is_empty()).then(|| path.into())
+    os::pick_file(save, default_name)
 }
 
 /// Folder picked by `pick_dir`, as (team name, path), waiting for that team's editor to take it.
@@ -1081,17 +1072,11 @@ fn take_picked_dir(team: &str) -> Option<String> {
     if picked.as_ref().is_some_and(|(t, _)| t == team) { picked.take().map(|(_, dir)| dir) } else { None }
 }
 
-/// Opens a folder chooser on a thread so the UI keeps running; needs zenity or kdialog, like `pick_file`.
+/// Opens a folder chooser on a thread so the UI keeps running.
 fn pick_dir(ctx: egui::Context, team: String, current: &str) {
     let start = if current.is_empty() { dirs::home_dir().unwrap_or_default().display().to_string() } else { current.to_string() };
     std::thread::spawn(move || {
-        use std::process::Command;
-        let zenity = Command::new("zenity").args(["--file-selection", "--directory", "--filename"]).arg(format!("{start}/")).output();
-        let Ok(out) = zenity.or_else(|_| Command::new("kdialog").args(["--getexistingdirectory", &start]).output()) else {
-            return;
-        };
-        let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if out.status.success() && !dir.is_empty() {
+        if let Some(dir) = os::pick_dir(&start) {
             *PICKED_DIR.lock().unwrap() = Some((team, dir));
             ctx.request_repaint();
         }
@@ -2125,7 +2110,7 @@ fn route_messages(running: &Running, tags: &HashMap<String, String>) -> Vec<(Str
     for ((team, from), agent) in running {
         for (to, text) in agent.take_outbox() {
             let to = tags.get(team).map_or(to.clone(), |tag| untag(&to, tag));
-            let pid = to.strip_suffix(".sock").and_then(|p| p.rsplit('/').next()).and_then(|p| p.parse::<u32>().ok());
+            let pid = to.strip_suffix(".sock").and_then(|p| p.rsplit(os::is_sep).next()).and_then(|p| p.parse::<u32>().ok());
             let target = running.get_key_value(&(team.clone(), to.clone())).or_else(|| {
                 running.iter().find(|((t, _), a)| t == team && Some(a.pid()) == pid)
             });

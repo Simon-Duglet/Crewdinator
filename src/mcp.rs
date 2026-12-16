@@ -53,7 +53,11 @@ fn from_configs(claude_json: &Value, mcp_json: &Value, cwd: &str) -> Vec<Server>
     };
     add(&claude_json["mcpServers"], "user");
     add(&mcp_json["mcpServers"], "project");
-    add(&claude_json["projects"][cwd.trim_end_matches('/')]["mcpServers"], "local");
+    let cwd = cwd.trim_end_matches(crate::os::is_sep);
+    // Claude keys Windows projects with forward slashes ("C:/src/app").
+    let projects = &claude_json["projects"];
+    let local = if projects[cwd].is_null() { &projects[cwd.replace('\\', "/")] } else { &projects[cwd] };
+    add(&local["mcpServers"], "local");
     for name in claude_json["claudeAiMcpEverConnected"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         if !out.iter().any(|s| s.name == name) {
             out.push(Server { name: name.into(), source: "claude.ai", config: None });

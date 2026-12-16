@@ -23,7 +23,7 @@ fn projects_dir() -> Option<PathBuf> {
 
 /// Claude names a project's folder after its cwd with every character but ASCII letters and digits turned into '-'.
 fn project_dir(cwd: &str) -> Option<PathBuf> {
-    let name: String = cwd.trim_end_matches('/').chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let name: String = cwd.trim_end_matches(crate::os::is_sep).chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     Some(projects_dir()?.join(name))
 }
 
@@ -151,16 +151,7 @@ fn cross_session(text: &str) -> Option<Entry> {
 
 /// "2026-11-10T19:08:25.553Z" (UTC) → Unix seconds.
 fn parse_time(s: &str) -> Option<i64> {
-    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i32>().ok();
-    // SAFETY: tm is plain data; timegm only reads it.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = num(0..4)? - 1900;
-    tm.tm_mon = num(5..7)? - 1;
-    tm.tm_mday = num(8..10)?;
-    tm.tm_hour = num(11..13)?;
-    tm.tm_min = num(14..16)?;
-    tm.tm_sec = num(17..19)?;
-    Some(unsafe { libc::timegm(&mut tm) })
+    crate::usage::parse_iso(s)
 }
 
 pub fn now() -> i64 {
@@ -169,11 +160,7 @@ pub fn now() -> i64 {
 
 /// Local "YYYY-MM-DD HH:MM".
 pub fn format_time(secs: i64) -> String {
-    // SAFETY: localtime_r writes only into tm.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
-        return String::new();
-    }
+    let Some(tm) = crate::os::local_time(secs) else { return String::new() };
     format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
 }
 

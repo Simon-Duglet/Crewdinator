@@ -63,7 +63,9 @@ pub fn file_uris(text: &str) -> Option<Vec<PathBuf>> {
         .map(|l| {
             let rest = l.strip_prefix("file://")?;
             let path = rest.strip_prefix("localhost").unwrap_or(rest);
-            path.starts_with('/').then(|| PathBuf::from(percent_decode(path)))
+            let path = percent_decode(path.strip_prefix('/')?);
+            // Windows URIs carry the drive after the slash: file:///C:/Users/me/a.png.
+            if cfg!(windows) && path.get(1..2) == Some(":") { Some(PathBuf::from(path)) } else { Some(PathBuf::from(format!("/{path}"))) }
         })
         .collect();
     paths.filter(|p| !p.is_empty())

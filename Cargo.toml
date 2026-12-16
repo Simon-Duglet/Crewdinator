@@ -10,28 +10,45 @@ repository = "https://github.com/Simon-Duglet/claude-factory"
 [dependencies]
 dirs = "7.0.0"
 # The "2d" profile minus bevy_gilrs: gamepad support needs libudev-dev and the app has no use for it.
+# The window system features ("x11", "wayland") are added for Linux below.
 bevy = { version = "0.19", default-features = false, features = [
     "default_app", "2d_bevy_render", "scene", "picking",
     "std", "bevy_winit", "bevy_clipboard", "default_font", "multi_threaded",
-    "x11", "wayland", "custom_cursor", "sysinfo_plugin",
+    "custom_cursor", "sysinfo_plugin",
 ] }
 bevy_egui = "0.42"
 # Already in bevy's tree; used directly for the window icon.
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Already in bevy_egui's tree; reads pasted images and copied files, which egui only sees as text.
-# wayland-data-control: without it arboard reads the XWayland clipboard, which KWin only syncs while an X11 window has focus.
-arboard = { version = "3.7", features = ["wayland-data-control"] }
+arboard = "3.7"
 winit = { version = "0.30", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-# Grabs agents' nested Xephyr desktops for the team view thumbnails.
-x11rb = "0.14"
-# Already in the tree; process groups, signals and PR_SET_PDEATHSIG for agent cleanup.
+# Already in the tree; local time everywhere, plus process groups, signals and PR_SET_PDEATHSIG on Unix.
 libc = "0.2"
 # Team secrets live in the OS keychain: Secret Service on Linux (libdbus, already on every desktop), Keychain on macOS,
 # Credential Manager on Windows.
 keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust", "apple-native", "windows-native"] }
 egui_commonmark = { version = "0.25", default-features = false, features = ["pulldown_cmark"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bevy = { version = "0.19", default-features = false, features = ["x11", "wayland"] }
+# wayland-data-control: without it arboard reads the XWayland clipboard, which KWin only syncs while an X11 window has focus.
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+
+[target.'cfg(unix)'.dependencies]
+# Grabs agents' nested Xephyr desktops for the team view thumbnails.
+x11rb = "0.14"
+
+[target.'cfg(windows)'.dependencies]
+# Already in the tree (winit, keyring). Job Objects tie agents to the app; ShellExecute opens links.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+# Native file dialogs and toasts; Linux uses zenity/kdialog and notify-send instead.
+rfd = "0.18"
+notify-rust = "4.19"
 
 # egui with a patch for text selection that spans more than the visible part of the chat log: see vendor/egui/PATCH.md.
 [patch.crates-io]
