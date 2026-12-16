@@ -182,8 +182,9 @@ pub struct Agent {
     #[cfg(unix)]
     display: String,
     /// Holds the agent's process tree; closing it kills the tree, which Windows also does when the app dies.
+    /// Never read: it is kept only for its Drop, which stops the agent.
     #[cfg(windows)]
-    job: Job,
+    _job: Job,
 }
 
 impl Agent {
@@ -296,7 +297,7 @@ impl Agent {
         #[cfg(unix)]
         return Ok(Self { child, shared, display });
         #[cfg(windows)]
-        return Ok(Self { child, shared, job });
+        return Ok(Self { child, shared, _job: job });
     }
 
     pub fn send(&mut self, text: &str, files: &[std::path::PathBuf]) {
@@ -414,7 +415,7 @@ impl Drop for Agent {
                 unrecord(pid);
             });
         }
-        // Windows: `job` stops the agent when it drops, right after this.
+        // Windows: `_job` stops the agent when it drops, right after this.
     }
 }
 
