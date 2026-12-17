@@ -12,10 +12,13 @@ prompt at the start of every session, and the app shows which teammates are runn
 
 ## Download
 
-Every push to `master` builds Linux and Windows binaries in GitHub Actions (**Actions → Build → Artifacts**), and
-every `v*` tag attaches them to a [release](https://github.com/Simon-Duglet/claude-factory/releases):
-`crewloom` for Linux (x86_64, built on Ubuntu 24.04, so it needs glibc 2.39 or newer) and
-`crewloom.exe` for Windows (x86_64). On Linux, `chmod +x crewloom` before running it.
+Get the latest [release](https://github.com/Simon-Duglet/claude-factory/releases): `crewloom` for Linux (x86_64,
+built on Ubuntu 24.04, so it needs glibc 2.39 or newer) and `crewloom.exe` for Windows (x86_64). On Linux,
+`chmod +x crewloom` before running it.
+
+To publish a release, bump `version` in `Cargo.toml` and push it to `master`, then start **Actions → Build → Run
+workflow**. The workflow only runs by hand: it builds both binaries and publishes them as release `v<version>`, tagged
+on the commit it built. It stops right away if that release already exists.
 
 The first start opens the **setup wizard**. It lists each step, shows whether it is already done, and runs only the
 ones you tick:
