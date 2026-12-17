@@ -79,6 +79,10 @@ fn theme_visuals(theme: scene::Theme) -> egui::Visuals {
         state.fg_stroke.color = rgb(p.body);
     }
     w.noninteractive.bg_stroke.color = rgb(p.line);
+    if let Some(outline) = p.outline {
+        w.hovered.bg_stroke.color = rgb(outline);
+        w.active.bg_stroke.color = rgb(outline);
+    }
     w.hovered.fg_stroke.color = rgb(p.text);
     w.active.fg_stroke.color = rgb(p.text);
     v

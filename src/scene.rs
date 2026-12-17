@@ -77,6 +77,8 @@ pub enum Theme {
     Starfield,
     Fireflies,
     Snowfall,
+    /// Crewloom's own colours: the logo's gold and red-orange on warm charcoal.
+    Ember,
     Daylight,
 }
 
@@ -106,16 +108,19 @@ pub struct Palette {
     pub line: [u8; 3],
     /// The scene's idle connector lines.
     pub link: [u8; 3],
+    /// The outline of hovered and pressed widgets; None keeps egui's.
+    pub outline: Option<[u8; 3]>,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 4] = [Theme::Starfield, Theme::Fireflies, Theme::Snowfall, Theme::Daylight];
+    pub const ALL: [Theme; 5] = [Theme::Starfield, Theme::Fireflies, Theme::Snowfall, Theme::Ember, Theme::Daylight];
 
     pub fn label(self) -> &'static str {
         match self {
             Theme::Starfield => "Starfield",
             Theme::Fireflies => "Fireflies",
             Theme::Snowfall => "Snowfall",
+            Theme::Ember => "Ember",
             Theme::Daylight => "Daylight",
         }
     }
@@ -137,6 +142,7 @@ impl Theme {
                 accent: [110, 155, 240],
                 line: [60, 65, 84],
                 link: [170, 177, 195],
+                outline: None,
             },
             Theme::Fireflies => Palette {
                 dark: true,
@@ -153,6 +159,7 @@ impl Theme {
                 accent: [232, 190, 84],
                 line: [48, 66, 54],
                 link: [168, 186, 170],
+                outline: None,
             },
             Theme::Snowfall => Palette {
                 dark: true,
@@ -169,6 +176,25 @@ impl Theme {
                 accent: [140, 182, 238],
                 line: [62, 70, 90],
                 link: [176, 184, 202],
+                outline: None,
+            },
+            // Accents sampled from res/logo.png: gold #FC9109 and red-orange #FC5A13.
+            Theme::Ember => Palette {
+                dark: true,
+                canvas: [16, 11, 9],
+                panel: [27, 20, 17],
+                window: [35, 26, 22],
+                field: [18, 13, 11],
+                faint: [40, 30, 25],
+                widget: [58, 41, 32],
+                hover: [82, 55, 40],
+                text: [248, 238, 228],
+                body: [218, 202, 188],
+                weak: [160, 140, 124],
+                accent: [252, 145, 9],
+                line: [74, 52, 41],
+                link: [170, 80, 40],
+                outline: Some([252, 90, 19]),
             },
             Theme::Daylight => Palette {
                 dark: false,
@@ -185,6 +211,7 @@ impl Theme {
                 accent: [32, 98, 200],
                 line: [205, 210, 220],
                 link: [132, 140, 158],
+                outline: None,
             },
         }
     }
@@ -208,6 +235,15 @@ impl Theme {
             Theme::Snowfall => {
                 let p = Vec2::new(wrap(unit.x + 0.015 * (t * 0.6 * speed + phase).sin()), wrap(unit.y - t * 0.02 * speed));
                 (p, 0.8 + 0.6 * speed, Color::srgba(0.85, 0.9, 1.0, 0.2 + 0.25 * speed / 1.5))
+            }
+            Theme::Ember => {
+                // Sparks rising from a fire: born gold and bright at the bottom, cooling to red-orange as they climb.
+                let p = Vec2::new(wrap(unit.x + 0.012 * (t * 0.7 * speed + phase).sin()), wrap(unit.y + t * 0.015 * speed));
+                let life = p.y + 0.5; // 0 at the bottom, 1 at the top
+                let flicker = 0.5 + 0.5 * (t * 3.0 * speed + phase * 2.0).sin();
+                let fade = (1.0 - life).powf(1.2);
+                let (r, g, b) = (0.99, 0.57 - 0.22 * life, 0.04 + 0.03 * life);
+                (p, 0.7 + 0.9 * flicker * fade, Color::srgba(r, g, b, fade * (0.3 + 0.5 * flicker)))
             }
             Theme::Daylight => {
                 // Dust motes rising slowly through a sunlit room.
