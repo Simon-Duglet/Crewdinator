@@ -16,6 +16,7 @@ mod setup;
 mod tasks;
 mod team;
 mod usage;
+mod wizard;
 
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraOutputMode, Viewport};
@@ -91,6 +92,8 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("secret") {
         std::process::exit(secrets::cli(&std::env::args().skip(2).collect::<Vec<_>>()));
     }
+    wizard::extend_path();
+    let open_setup = std::env::args().nth(1).as_deref() == Some("setup") || wizard::first_run();
     usage::start();
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -105,7 +108,7 @@ fn main() {
         }))
         .add_plugins(EguiPlugin::default())
         .add_plugins(scene::ScenePlugin)
-        .insert_resource(Factory::new())
+        .insert_resource(Factory::new(open_setup))
         .add_systems(Startup, setup_cameras)
         .add_systems(EguiPrimaryContextPass, (set_text_rendering, ui_system).chain())
         .add_systems(Update, set_window_icon)
@@ -230,6 +233,8 @@ struct Factory {
     action_edit: Option<ActionEdit>,
     /// The action whose fields are being filled in before it is sent.
     action_run: Option<ActionRun>,
+    /// The setup wizard, while it is open.
+    wizard: Option<wizard::Wizard>,
 }
 
 /// The Actions tab's edit dialog: a copy of the action, saved back on Save.
@@ -269,12 +274,15 @@ struct HistoryView {
 }
 
 impl Factory {
-    fn new() -> Self {
+    fn new(open_setup: bool) -> Self {
         let (store, new_ids) = Store::load_filling_ids();
         // New team ids must reach teams.json before an agent is started with one, so autosave right away.
         let saved = if new_ids { String::new() } else { serde_json::to_string(&store).unwrap_or_default() };
         runner::reap_leftovers();
-        let status = first_run_setup();
+        let status = match setup::write_mod() {
+            Ok(()) => String::new(),
+            Err(e) => format!("Could not write the mod to {}: {e}", setup::mod_dir()),
+        };
         Self {
             store,
             saved,
@@ -302,6 +310,7 @@ impl Factory {
             secret_form: SecretForm::default(),
             action_edit: None,
             action_run: None,
+            wizard: open_setup.then(wizard::Wizard::new),
         }
     }
 
@@ -506,13 +515,10 @@ impl Factory {
     }
 }
 
-/// Refreshes the bundled mod on disk and, the first time, sets up Claude. Returns the status line text.
-fn first_run_setup() -> String {
+/// Writes the bundled mod and turns agent teams on in Claude's settings. Returns the status line text.
+fn claude_setup() -> String {
     if let Err(e) = setup::write_mod() {
         return format!("Could not write the mod to {}: {e}", setup::mod_dir());
-    }
-    if setup::is_installed() {
-        return String::new();
     }
     match setup::install() {
         Ok(()) => "Claude set up. Start a new Claude session to pick it up.".into(),
@@ -567,7 +573,7 @@ fn ui_system(
                 if f.installed {
                     ui.colored_label(state_color(ui, NodeState::Working), "Claude is set up: agent teams on, team-factory mod loaded");
                 } else if ui
-                    .button("Retry Claude setup")
+                    .button("Set up Claude")
                     .on_hover_text(format!(
                         "Adds to ~/.claude/settings.json env:\n  {}=1\n  {} += {}\nA backup is written next to it.",
                         setup::TEAMS_VAR,
@@ -576,8 +582,11 @@ fn ui_system(
                     ))
                     .clicked()
                 {
-                    f.status = first_run_setup();
+                    f.status = claude_setup();
                     f.installed = setup::is_installed();
+                }
+                if ui.button("Setup…").on_hover_text("Install Claude Code, the app, its menu entry and the programs it uses").clicked() {
+                    f.wizard = Some(wizard::Wizard::new());
                 }
                 ui.separator();
                 // Nested desktops are X11 (Xephyr): there are none to preview on Windows.
@@ -675,6 +684,12 @@ fn ui_system(
 
     let scene_rect = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(size.x as f32 / scale, size.y as f32 / scale));
     legend(&ctx, scene_rect, f.store.teams.is_empty());
+    if let Some(w) = &mut f.wizard
+        && !w.show(&ctx)
+    {
+        f.wizard = None;
+        f.installed = setup::is_installed();
+    }
     notifications(&ctx, scene_rect, f);
     if let Some(team) = f.store.teams.get_mut(f.selected) {
         root.interact(scene_rect, egui::Id::new("scene"), egui::Sense::click())

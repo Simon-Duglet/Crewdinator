@@ -49,6 +49,9 @@ pub fn install() -> io::Result<()> {
     patch(&mut settings, &mod_dir(), STALE_MOD_DIR);
     if path.exists() {
         fs::copy(&path, path.with_extension("json.bak-claude-factory"))?;
+    } else {
+        // Claude Code has never run on this machine.
+        fs::create_dir_all(path.parent().unwrap())?;
     }
     fs::write(&path, serde_json::to_string_pretty(&settings)? + "\n")
 }

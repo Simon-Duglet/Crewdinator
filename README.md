@@ -17,6 +17,22 @@ every `v*` tag attaches them to a [release](https://github.com/Simon-Duglet/clau
 `claude-factory` for Linux (x86_64, built on Ubuntu 24.04, so it needs glibc 2.39 or newer) and
 `claude-factory.exe` for Windows (x86_64). On Linux, `chmod +x claude-factory` before running it.
 
+The first start opens the **setup wizard**. It lists each step, shows whether it is already done, and runs only the
+ones you tick:
+
+- **Claude Code**: runs the official installer (`curl -fsSL https://claude.ai/install.sh | bash`, or
+  `irm https://claude.ai/install.ps1 | iex` on Windows) if `claude` is not on PATH.
+- **Install the app**: copies the binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\claude-factory`, which
+  is also added to your PATH), so the download can be deleted.
+- **Application menu entry**: the desktop entry and icon, as `./install.sh` writes them (Windows: a Start Menu
+  shortcut, and optionally one on the desktop).
+- **Agent teams and the team-factory mod**: the `~/.claude/settings.json` change described below.
+- **Other programs**: git, curl, notify-send, xdg-open and zenity on Linux, installed through your package manager
+  with `pkexec`; git and curl on Windows, through `winget`.
+
+**Skip** closes it without changing anything. Either way it writes `~/.claude-factory/setup.json` and does not open
+by itself again; the **Setup…** button in the top bar and `claude-factory setup` open it later.
+
 ## Build from source
 
 ```bash
@@ -43,21 +59,21 @@ cargo install --path .     # installs claude-factory.exe in %USERPROFILE%\.cargo
 claude-factory
 ```
 
-There is no installer, Start menu entry or icon yet. Everything else works as on Linux except the desktop
+The setup wizard (**Setup…**) adds a Start Menu shortcut. Everything else works as on Linux except the desktop
 previews: nested desktops are X11 (Xephyr), so Windows has none and the **Desktop previews** checkbox is hidden.
 Agents run in a Job Object, so they die with the app even if it crashes. File and folder pickers are the native
 Windows dialogs and notifications are Windows toasts. To check the Windows build from Linux, run
 `rustup target add x86_64-pc-windows-gnu` and then `cargo check --target x86_64-pc-windows-gnu`.
 
 The mod is built into the binary. Every time the app starts, it writes the mod to `~/.claude-factory/mod`.
-The first time it starts, it also adds two variables to `env` in `~/.claude/settings.json`, after writing a backup
-next to that file:
+When you tick it in the setup wizard (or click **Set up Claude** in the top bar), the app adds two variables to `env` in
+`~/.claude/settings.json`, after writing a backup next to that file:
 
 - `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` turns agent teams on.
 - `CLAUDE_CODE_PLUGIN_DIRS` gets `~/.claude-factory/mod` added, which loads the `team-factory` mod in every session.
   If an older build added `<this repo>/mod`, that entry is removed.
 
-If setup fails, the status line shows the error and a **Retry Claude setup** button.
+If setup fails, the status line shows the error and a **Set up Claude** button.
 Start a new Claude session after that.
 
 ## The window
