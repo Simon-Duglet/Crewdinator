@@ -156,11 +156,7 @@ impl Schedule {
         match *self {
             Schedule::Every { n, hours } => t + i64::from(n.max(1)) * if hours { 3600 } else { 60 },
             Schedule::Daily { hour, minute, days } => {
-                // SAFETY: tm is plain data; localtime_r writes into it and mktime reads and normalizes it.
-                let mut today: libc::tm = unsafe { std::mem::zeroed() };
-                if unsafe { libc::localtime_r(&t, &mut today) }.is_null() {
-                    return i64::MAX;
-                }
+                let Some(today) = crate::os::local_time(t) else { return i64::MAX };
                 for offset in 0..=7 {
                     let mut tm = today;
                     tm.tm_mday += offset;
@@ -168,7 +164,7 @@ impl Schedule {
                     tm.tm_min = minute as i32;
                     tm.tm_sec = 0;
                     tm.tm_isdst = -1;
-                    let at = unsafe { libc::mktime(&mut tm) };
+                    let at = crate::os::make_local_time(&mut tm);
                     if at > t && days[((tm.tm_wday + 6) % 7) as usize] {
                         return at;
                     }
@@ -480,8 +476,8 @@ impl Store {
             .iter()
             .filter(|t| t.enabled)
             .filter(|t| {
-                let dir = t.directory.trim().trim_end_matches('/');
-                dir.is_empty() || cwd == dir || cwd.starts_with(&format!("{dir}/"))
+                let dir = t.directory.trim().trim_end_matches(crate::os::is_sep);
+                dir.is_empty() || cwd.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with(crate::os::is_sep))
             })
             .max_by_key(|t| t.directory.trim().len())
     }

@@ -25,6 +25,23 @@ needed: the Wayland, X11 and xkbcommon libraries are loaded at runtime, and a de
 The desktop entry and the `claude-factory` command run the installed binary, not `target/`: after any change,
 run `./install.sh` again and restart the app, or the fix is not what you are running.
 
+### Windows
+
+Install Rust with the MSVC toolchain (rustup's default, which needs the Visual Studio C++ Build Tools), Claude Code
+with its native installer (`claude.exe` on PATH; the npm package's `claude.cmd` cannot be started by the app), and
+Git for Windows, which Claude Code needs anyway and whose Git Bash runs the mod's SessionStart hook. Then:
+
+```powershell
+cargo install --path .     # installs claude-factory.exe in %USERPROFILE%\.cargo\bin
+claude-factory
+```
+
+There is no installer, Start menu entry or icon yet. Everything else works as on Linux except the desktop
+previews: nested desktops are X11 (Xephyr), so Windows has none and the **Desktop previews** checkbox is hidden.
+Agents run in a Job Object, so they die with the app even if it crashes. File and folder pickers are the native
+Windows dialogs and notifications are Windows toasts. To check the Windows build from Linux, run
+`rustup target add x86_64-pc-windows-gnu` and then `cargo check --target x86_64-pc-windows-gnu`.
+
 The mod is built into the binary. Every time the app starts, it writes the mod to `~/.claude-factory/mod`.
 The first time it starts, it also adds two variables to `env` in `~/.claude/settings.json`, after writing a backup
 next to that file:

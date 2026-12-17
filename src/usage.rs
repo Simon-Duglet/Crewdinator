@@ -3,7 +3,7 @@
 
 use serde::Deserialize;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -57,7 +57,7 @@ pub fn latest() -> Option<Option<Usage>> {
 fn fetch() -> Option<Usage> {
     let creds: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dirs::home_dir()?.join(".claude/.credentials.json")).ok()?).ok()?;
     let token = creds["claudeAiOauth"]["accessToken"].as_str()?;
-    let mut child = Command::new("curl")
+    let mut child = crate::os::command("curl")
         .args(["-sf", "--max-time", "15", "-K", "-", "-H", "anthropic-beta: oauth-2025-04-20", "https://api.anthropic.com/api/oauth/usage"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -77,12 +77,7 @@ fn fetch() -> Option<Usage> {
 pub fn reset_label(iso: &str) -> Option<String> {
     let secs = parse_iso(iso)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
-    let t = secs as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers are valid for the call; localtime_r is the thread-safe variant.
-    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
-        return None;
-    }
+    let tm = crate::os::local_time(secs)?;
     let hour = match tm.tm_hour % 12 {
         0 => 12,
         h => h,
@@ -96,7 +91,7 @@ pub fn reset_label(iso: &str) -> Option<String> {
 }
 
 /// Unix seconds from an RFC 3339 timestamp like `2025-11-19T21:10:00.123+00:00` or `...Z`.
-fn parse_iso(s: &str) -> Option<i64> {
+pub fn parse_iso(s: &str) -> Option<i64> {
     let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
     let (y, mo, d, h, mi, se) = (num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?);
     // Offset: after the seconds and optional fraction.

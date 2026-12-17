@@ -1,8 +1,9 @@
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::process::CommandExt;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::process::{Child, ChildStdin, Stdio};
+use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -44,7 +45,8 @@ impl Status {
 pub static DESKTOP_PREVIEW: AtomicBool = AtomicBool::new(true);
 
 /// Next X display to hand out as NESTED_DISPLAY; the nested-desktop MCP defaults to :100.
-static NEXT_DISPLAY: AtomicU32 = AtomicU32::new(100);
+#[cfg(unix)]
+static NEXT_DISPLAY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 
 /// A small RGBA snapshot of an agent's nested desktop.
 pub struct Thumbnail {
@@ -56,6 +58,7 @@ pub struct Thumbnail {
 /// The preview's width on screen, in world units.
 pub const THUMB_WIDTH: u32 = 160;
 /// Captured at this multiple of the shown size so it stays sharp when zoomed in and on HiDPI.
+#[cfg(unix)]
 const THUMB_OVERSAMPLE: u32 = 2;
 
 #[derive(Default)]
@@ -176,13 +179,21 @@ pub struct Agent {
     child: Child,
     shared: Arc<Mutex<Shared>>,
     /// The agent's NESTED_DISPLAY, to stop a Xephyr that outlives the agent.
+    #[cfg(unix)]
     display: String,
+    /// Holds the agent's process tree; closing it kills the tree, which Windows also does when the app dies.
+    /// Never read: it is kept only for its Drop, which stops the agent.
+    #[cfg(windows)]
+    _job: Job,
 }
 
 impl Agent {
     pub fn start(launch: Launch, repaint: impl Fn() + Send + Clone + 'static) -> std::io::Result<Self> {
+        #[cfg(unix)]
         let display = free_display();
-        let mut cmd = Command::new("claude");
+        // Windows: resolves to claude.exe (the native install). An npm install's claude.cmd cannot take the
+        // multi-line system prompt as an argument, so it is not tried.
+        let mut cmd = crate::os::command("claude");
         cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
             .args(["--name", launch.name])
             .args(["--permission-mode", launch.permission_mode])
@@ -193,7 +204,6 @@ impl Agent {
             .args(["--append-system-prompt", &launch.system_prompt])
             .env(AGENT_ENV, "1")
             .env(crate::secrets::TEAM_ENV, launch.team_id)
-            .env("NESTED_DISPLAY", &display)
             .env("CLAUDE_CODE_TASK_LIST_ID", launch.task_list_id)
             // Task tools are only on by default for some models.
             .env("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1")
@@ -206,6 +216,8 @@ impl Agent {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        cmd.env("NESTED_DISPLAY", &display);
         if let Some(id) = launch.resume {
             cmd.args(["--resume", id]);
         }
@@ -216,17 +228,24 @@ impl Agent {
         if !launch.effort.trim().is_empty() {
             cmd.args(["--effort", launch.effort.trim()]);
         }
-        // Own process group, so stopping the agent reaches its MCP servers and tool processes too.
-        cmd.process_group(0);
-        // SAFETY: prctl is async-signal-safe. The session dies with the app even if the app crashes.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                Ok(())
-            });
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Own process group, so stopping the agent reaches its MCP servers and tool processes too.
+            cmd.process_group(0);
+            // SAFETY: prctl is async-signal-safe. The session dies with the app even if the app crashes.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    Ok(())
+                });
+            }
         }
         let mut child = cmd.spawn()?;
+        #[cfg(unix)]
         record(child.id(), &display);
+        #[cfg(windows)]
+        let job = Job::adopt(&child);
         let shared = Arc::new(Mutex::new(Shared { status: Some(Status::Starting), ..Default::default() }));
 
         let stdout = child.stdout.take().expect("piped stdout");
@@ -247,9 +266,12 @@ impl Agent {
             r();
         });
 
-        let weak = Arc::downgrade(&shared);
-        let d = display.clone();
-        thread::spawn(move || grab_loop(weak, d));
+        #[cfg(unix)]
+        {
+            let weak = Arc::downgrade(&shared);
+            let d = display.clone();
+            thread::spawn(move || grab_loop(weak, d));
+        }
         let weak = Arc::downgrade(&shared);
         let r = repaint.clone();
         thread::spawn(move || watchdog(weak, r));
@@ -272,7 +294,10 @@ impl Agent {
             let _ = writeln!(w, "{req}").and_then(|_| w.flush());
         }
         shared.lock().unwrap().stdin = stdin;
-        Ok(Self { child, shared, display })
+        #[cfg(unix)]
+        return Ok(Self { child, shared, display });
+        #[cfg(windows)]
+        return Ok(Self { child, shared, _job: job });
     }
 
     pub fn send(&mut self, text: &str, files: &[std::path::PathBuf]) {
@@ -380,17 +405,85 @@ impl Agent {
 impl Drop for Agent {
     fn drop(&mut self) {
         self.shared.lock().unwrap().stdin.take();
-        // TERM the whole group now; the grace period and the KILL run off the UI thread.
-        let (pid, display) = (self.child.id(), std::mem::take(&mut self.display));
-        signal_group(pid, libc::SIGTERM);
+        #[cfg(unix)]
+        {
+            // TERM the whole group now; the grace period and the KILL run off the UI thread.
+            let (pid, display) = (self.child.id(), std::mem::take(&mut self.display));
+            signal_group(pid, libc::SIGTERM);
+            thread::spawn(move || {
+                stop_group(pid, &display);
+                unrecord(pid);
+            });
+        }
+        // Windows: `_job` stops the agent when it drops, right after this.
+    }
+}
+
+/// A Job Object that kills every process in it when its last handle closes: on `stop`, or when the app exits or
+/// crashes. Children of a process in the job join it too, so it covers the agent's MCP servers and tools.
+#[cfg(windows)]
+struct Job(isize);
+
+#[cfg(windows)]
+impl Job {
+    fn adopt(child: &Child) -> Job {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::*;
+        // SAFETY: plain Win32 calls on a handle we own and the child's live process handle.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Job(0);
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let size = std::mem::size_of_val(&info) as u32;
+            SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const info).cast(), size);
+            // shortcut: a process the agent starts before this line escapes the job; claude spawns nothing that early.
+            AssignProcessToJobObject(job, child.as_raw_handle());
+            Job(job as isize)
+        }
+    }
+
+    /// Gives the agent about 1 s to exit after its stdin closed, then kills what is left, off the UI thread.
+    fn stop(&mut self) {
+        use windows_sys::Win32::{Foundation::CloseHandle, System::JobObjects::*};
+        let job = std::mem::take(&mut self.0);
+        if job == 0 {
+            return;
+        }
         thread::spawn(move || {
-            stop_group(pid, &display);
-            unrecord(pid);
+            let handle = job as windows_sys::Win32::Foundation::HANDLE;
+            for _ in 0..20 {
+                // SAFETY: we own the handle until CloseHandle below; info is plain data of the queried size.
+                let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+                let size = std::mem::size_of_val(&info) as u32;
+                let ok = unsafe {
+                    QueryInformationJobObject(handle, JobObjectBasicAccountingInformation, (&raw mut info).cast(), size, std::ptr::null_mut())
+                };
+                if ok == 0 || info.ActiveProcesses == 0 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            // SAFETY: as above. Closing the last handle would kill the job anyway; terminating first is explicit.
+            unsafe {
+                TerminateJobObject(handle, 1);
+                CloseHandle(handle);
+            }
         });
     }
 }
 
+#[cfg(windows)]
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// One agent the app started, in ~/.claude-factory/running.json: its process group and the leader's start time.
+#[cfg(unix)]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Record {
     pgid: u32,
@@ -399,12 +492,15 @@ struct Record {
 }
 
 /// Serializes read-modify-write of running.json between the UI and the stop threads.
+#[cfg(unix)]
 static RUNNING_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(unix)]
 fn running_path() -> std::path::PathBuf {
     crate::team::data_dir().join("running.json")
 }
 
+#[cfg(unix)]
 fn edit_running(f: impl FnOnce(&mut Vec<Record>)) {
     let _guard = RUNNING_LOCK.lock().unwrap();
     let path = running_path();
@@ -414,17 +510,24 @@ fn edit_running(f: impl FnOnce(&mut Vec<Record>)) {
     let _ = std::fs::write(&path, serde_json::to_string(&records).unwrap_or_default());
 }
 
+#[cfg(unix)]
 fn record(pgid: u32, display: &str) {
     let Some(start) = start_time(pgid) else { return };
     edit_running(|r| r.push(Record { pgid, start, display: display.into() }));
 }
 
+#[cfg(unix)]
 fn unrecord(pgid: u32) {
     edit_running(|r| r.retain(|x| x.pgid != pgid));
 }
 
+/// Stops what a crashed or killed app left behind. On Windows the job objects already did.
+#[cfg(windows)]
+pub fn reap_leftovers() {}
+
 /// Stops what a crashed or killed app left behind. A group is only touched if its leader still has the start
 /// time recorded for it, so a reused PID is never killed.
+#[cfg(unix)]
 pub fn reap_leftovers() {
     let mut records = Vec::new();
     edit_running(|r| records = std::mem::take(r));
@@ -445,12 +548,14 @@ pub fn reap_leftovers() {
 }
 
 /// The leader's start time in clock ticks since boot (field 22 of /proc/<pid>/stat).
+#[cfg(unix)]
 fn start_time(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The command name may contain spaces and parentheses: fields are counted after the last ')'.
     stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
 }
 
+#[cfg(unix)]
 fn signal_group(pgid: u32, signal: i32) {
     // SAFETY: plain syscall. A negative pid targets the whole group and nothing outside it.
     unsafe { libc::kill(-(pgid as i32), signal) };
@@ -458,6 +563,7 @@ fn signal_group(pgid: u32, signal: i32) {
 
 /// After a TERM: gives the group about 1 s to exit, KILLs what is left, reaps the leader, then stops a Xephyr
 /// that escaped the group on the agent's display.
+#[cfg(unix)]
 fn stop_group(pgid: u32, display: &str) {
     for _ in 0..20 {
         // SAFETY: plain syscalls. WNOHANG reaps the leader if it is our child and has exited; kill 0 only probes.
@@ -474,6 +580,7 @@ fn stop_group(pgid: u32, display: &str) {
 }
 
 /// TERMs a Xephyr serving `display` that one of the app's agents started (it carries AGENT_ENV in its environment).
+#[cfg(unix)]
 fn stop_xephyr(display: &str) {
     let Ok(procs) = std::fs::read_dir("/proc") else { return };
     for p in procs.flatten() {
@@ -677,6 +784,7 @@ fn watchdog(shared: Weak<Mutex<Shared>>, repaint: impl Fn()) {
 }
 
 /// The next display from :100 up whose X socket and lock file are both absent.
+#[cfg(unix)]
 fn free_display() -> String {
     loop {
         let n = NEXT_DISPLAY.fetch_add(1, Ordering::Relaxed);
@@ -688,6 +796,7 @@ fn free_display() -> String {
 }
 
 /// Grabs the agent's display a few times per second while it has a desktop; ends when the agent is dropped.
+#[cfg(unix)]
 fn grab_loop(shared: Weak<Mutex<Shared>>, display: String) {
     while let Some(shared) = shared.upgrade() {
         let wanted = shared.lock().unwrap().desktop && DESKTOP_PREVIEW.load(Ordering::Relaxed);
@@ -698,6 +807,7 @@ fn grab_loop(shared: Weak<Mutex<Shared>>, display: String) {
     }
 }
 
+#[cfg(unix)]
 fn grab(display: &str) -> Option<Thumbnail> {
     use x11rb::{connection::Connection, protocol::xproto::*};
     let (conn, screen) = x11rb::connect(Some(display)).ok()?;
