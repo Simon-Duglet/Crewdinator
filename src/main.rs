@@ -11,6 +11,7 @@ mod os;
 mod prompt;
 mod queue_mcp;
 mod remote;
+mod remote_view;
 mod runner;
 mod scene;
 mod secrets;
@@ -554,8 +555,10 @@ fn ui_system(
     mut camera: Single<&mut Camera, With<SceneCamera>>,
     window: Single<&Window, With<PrimaryWindow>>,
     mut styled: Local<Option<scene::Theme>>,
+    remotes: Option<Res<remote::Remotes>>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
+    let remotes = remotes.map(|r| r.clone());
     let f = &mut *factory;
     if *styled != Some(f.store.theme) {
         *styled = Some(f.store.theme);
@@ -668,7 +671,7 @@ fn ui_system(
         .default_size(270.0)
         .size_range(200.0..=480.0)
         .show(&mut root, |ui| {
-            task_panel(ui, f);
+            task_panel(ui, f, remotes.as_ref());
             ui.allocate_rect(ui.available_rect_before_wrap(), egui::Sense::hover());
         })
         .response
@@ -687,7 +690,7 @@ fn ui_system(
             let rect = ui.available_rect_before_wrap();
             let mut inner = ui.new_child(UiBuilder::new().id_salt("details").max_rect(rect));
             inner.set_clip_rect(rect.intersect(ui.clip_rect()));
-            details_panel(&mut inner, f, &mut scene.messages);
+            details_panel(&mut inner, f, &mut scene.messages, remotes.as_ref());
             ui.allocate_rect(rect, egui::Sense::hover());
         })
         .response
@@ -718,11 +721,15 @@ fn ui_system(
     }
 
     scene.nodes.clear();
+    scene.headers.clear();
     scene.theme = f.store.theme;
     scene.selected = if f.view == View::Chat { f.chat_with.clone() } else { String::new() };
     if let Some(team) = f.store.teams.get(f.selected) {
         let sessions: Vec<&live::Session> = f.sessions.iter().filter(|s| uses_team(&f.store, s, &team.name)).collect();
         scene.nodes = node_specs(team, &f.running, &sessions, &f.tasks);
+        let (remote_nodes, headers) = remote_view::scene(&remote_view::shown(team, remotes.as_ref()));
+        scene.nodes.extend(remote_nodes);
+        scene.headers = headers;
         scene.messages.extend(delivered.into_iter().filter(|(t, _, _)| *t == team.name).map(|(_, from, to)| (from, to)));
     }
 
@@ -856,7 +863,7 @@ fn question_answers(questions: &[serde_json::Value], picks: &[(Vec<bool>, String
         .collect()
 }
 
-fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String, String)>) {
+fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String, String)>, remotes: Option<&remote::Remotes>) {
     if f.store.teams.is_empty() {
         ui.label("Create a team with \"+ New team\".");
         return;
@@ -900,6 +907,11 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
         }
         View::Actions => {
             egui::ScrollArea::vertical().show(ui, |ui| actions_tab(ui, team, &mut f.action_edit, &mut f.action_run));
+        }
+        View::Chat if remote_view::parse(&f.chat_with).is_some() => {
+            if let Some(status) = remote_view::panel(ui, remotes, &mut f.chat_with, &mut f.draft) {
+                f.status = status;
+            }
         }
         View::Chat => {
             let chat = Chat { running: &mut f.running, tags: &mut f.tags, chat_with: &mut f.chat_with, draft: &mut f.draft, attachments: &mut f.attachments };
@@ -972,6 +984,7 @@ fn node_specs(team: &Team, running: &Running, sessions: &[&live::Session], tasks
         subtitle: subtitle(&team.name, lead_status),
         state: lead_state,
         is_lead: true,
+        group: 0,
     }];
     for m in &team.members {
         let live = sessions.iter().find_map(|s| s.agent(&m.name)).map(|a| state_of_live(&a.status));
@@ -979,7 +992,7 @@ fn node_specs(team: &Team, running: &Running, sessions: &[&live::Session], tasks
         if let Some(task) = current(&m.name) {
             status = Some(format!("#{} {}", task.id, ellipsize(&task.subject, 22)));
         }
-        specs.push(NodeSpec { key: m.name.clone(), title: m.name.clone(), subtitle: subtitle(m.role_label(), status), state: st, is_lead: false, thumbnail: thumbnail(&m.name) });
+        specs.push(NodeSpec { key: m.name.clone(), title: m.name.clone(), subtitle: subtitle(m.role_label(), status), state: st, is_lead: false, thumbnail: thumbnail(&m.name), group: 0 });
     }
     specs
 }
@@ -988,12 +1001,32 @@ fn ellipsize(text: &str, max: usize) -> String {
     if text.chars().count() <= max { text.into() } else { format!("{}…", text.chars().take(max - 1).collect::<String>()) }
 }
 
-fn task_panel(ui: &mut egui::Ui, f: &mut Factory) {
+fn task_panel(ui: &mut egui::Ui, f: &mut Factory, remotes: Option<&remote::Remotes>) {
     let Some(team) = f.store.teams.get(f.selected) else { return };
     let team_name = team.name.clone();
     // A right panel that lays out wider than itself is drawn under the details panel, cut on the left: wrap
     // everything, rows and long paths included.
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+    // A remote agent picked in the scene shows its own team's list, read-only.
+    if f.view == View::Chat
+        && let Some((machine, remote_team, _)) = remote_view::parse(&f.chat_with)
+    {
+        let list = remotes.and_then(|r| r.snapshots().into_iter().find(|s| s.machine == machine && s.team == remote_team)).map(|s| s.tasks).unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.heading("Tasks");
+            if !list.is_empty() {
+                ui.weak(format!("{}/{} done", list.iter().filter(|t| t.done()).count(), list.len()));
+            }
+        });
+        ui.weak(format!("{remote_team} on {machine}, read-only"));
+        ui.separator();
+        if list.is_empty() {
+            ui.label("No tasks on that team's list.");
+        } else {
+            task_list(ui, &list);
+        }
+        return;
+    }
     let list_id = team.task_list_id();
     ui.horizontal(|ui| {
         ui.heading("Tasks");
@@ -1019,15 +1052,19 @@ fn task_panel(ui: &mut egui::Ui, f: &mut Factory) {
         ui.label("No tasks yet. The lead plans the work here once you give it something to do.");
         return;
     }
+    task_list(ui, &f.tasks);
+}
+
+/// The task cards: what is being worked on first, then what is waiting, then what is done.
+fn task_list(ui: &mut egui::Ui, list: &[tasks::Task]) {
     egui::ScrollArea::vertical().id_salt("tasks").show(ui, |ui| {
-        // What is being worked on first, then what is waiting, then what is done.
         let order = |t: &tasks::Task| if t.in_progress() { 0 } else if t.done() { 2 } else { 1 };
-        let mut sorted: Vec<&tasks::Task> = f.tasks.iter().collect();
+        let mut sorted: Vec<&tasks::Task> = list.iter().collect();
         sorted.sort_by_key(|t| order(t));
         let time = ui.input(|i| i.time);
         for task in sorted {
             let blocked = !task.blocked_by.is_empty()
-                && task.blocked_by.iter().any(|b| f.tasks.iter().any(|t| &t.id == b && !t.done()));
+                && task.blocked_by.iter().any(|b| list.iter().any(|t| &t.id == b && !t.done()));
             let (icon, color) = if task.in_progress() {
                 ("", state_color(ui, NodeState::Working))
             } else if task.done() {

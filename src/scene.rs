@@ -58,6 +58,15 @@ pub struct NodeSpec {
     pub is_lead: bool,
     /// The agent's nested desktop, drawn under its labels while it has one.
     pub thumbnail: Option<Arc<crate::runner::Thumbnail>>,
+    /// Which team graph it belongs to: 0 is the selected team, 1.. the remote teams stacked under it.
+    pub group: usize,
+}
+
+/// The two lines above a remote team's graph: which machine and team it is, and how the link is.
+#[derive(Clone, PartialEq)]
+pub struct GroupHeader {
+    pub title: String,
+    pub subtitle: String,
 }
 
 /// What the egui side wants drawn this frame.
@@ -68,6 +77,8 @@ pub struct SceneInput {
     /// Messages to animate, as (from, to) node keys; `from` is `YOU` for what the user typed.
     pub messages: Vec<(String, String)>,
     pub theme: Theme,
+    /// The headers of groups 1.. (the remote teams), in order.
+    pub headers: Vec<GroupHeader>,
 }
 
 /// The app's look: the scene's background and particles, and the palette the scene and the egui panels draw from.
@@ -271,6 +282,7 @@ pub struct SceneCamera;
 struct Node {
     key: String,
     is_lead: bool,
+    group: usize,
     state: NodeState,
     target: Vec2,
     color: LinearRgba,
@@ -317,6 +329,10 @@ fn restyle(
         };
     }
 }
+
+/// A remote team's header text; the number is its group.
+#[derive(Component)]
+struct Header(usize);
 
 /// The thumbnail sprite under a node, and the snapshot it currently shows.
 #[derive(Component, Default)]
@@ -376,7 +392,7 @@ impl Plugin for ScenePlugin {
                 DefaultGizmoConfigGroup,
                 GizmoConfig { line: GizmoLineConfig { width: 2.0, joints: GizmoLineJoint::Miter, ..default() }, ..default() },
             )
-            .add_systems(Update, (pointer, fit_camera, sync_nodes, restyle, animate_nodes, spawn_orbs, animate_effects, draw).chain());
+            .add_systems(Update, (pointer, fit_camera, sync_nodes, sync_headers, restyle, animate_nodes, spawn_orbs, animate_effects, draw).chain());
     }
 }
 
@@ -417,9 +433,11 @@ fn fit_camera(
     let (camera, mut transform, mut projection) = camera.into_inner();
     transform.translation = view.pan.extend(transform.translation.z);
     let Some(size) = camera.logical_viewport_size() else { return };
-    let members = input.nodes.iter().filter(|n| !n.is_lead).count() as f32;
+    let groups = groups(&input);
+    let members = (0..groups).map(|g| input.nodes.iter().filter(|n| !n.is_lead && n.group == g).count()).max().unwrap_or(0) as f32;
     let wanted_width = (members - 1.0).max(0.0) * SLOT + 2.0 * 90.0;
-    let wanted_height = 480.0;
+    // Each extra graph adds its depth (300 once zoomed out) and the gap under the one above.
+    let wanted_height = 480.0 + (groups - 1) as f32 * (300.0 + GROUP_GAP);
     let target = (wanted_width / size.x).max(wanted_height / size.y).max(1.0);
     zoom.0 += (target - zoom.0) * (1.0 - (-time.delta_secs() * 5.0).exp());
     if let Projection::Orthographic(ortho) = &mut *projection {
@@ -427,11 +445,21 @@ fn fit_camera(
     }
 }
 
-/// Lead near the top, teammates in a row below it, both scaled to the free area.
-fn layout(is_lead: bool, index: usize, members: usize, size: Vec2) -> Vec2 {
+/// How many team graphs are drawn: the selected team's and one per remote team.
+fn groups(input: &SceneInput) -> usize {
+    input.nodes.iter().map(|n| n.group + 1).max().unwrap_or(1).max(input.headers.len() + 1)
+}
+
+/// Room under a graph's member row before the next graph's lead: the row's labels and previews and the next header.
+const GROUP_GAP: f32 = 330.0;
+
+/// Lead near the top, teammates in a row below it, both scaled to the free area. Graph `group` of `groups` is
+/// stacked under the ones before it, and the stack is centred.
+fn layout(is_lead: bool, index: usize, members: usize, size: Vec2, group: usize, groups: usize) -> Vec2 {
     // The chart (lead, drop, bus, member row and labels) is centred vertically in the free area.
     let depth = (size.y * 0.4).clamp(170.0, 300.0);
-    let lead_y = depth / 2.0 + 20.0;
+    let step = depth + GROUP_GAP;
+    let lead_y = depth / 2.0 + 20.0 + step * ((groups.max(1) - 1) as f32 / 2.0 - group as f32);
     if is_lead {
         return Vec2::new(0.0, lead_y);
     }
@@ -471,16 +499,18 @@ fn sync_nodes(
         }
     }
 
-    let members = input.nodes.iter().filter(|n| !n.is_lead).count();
-    let mut member_index = 0;
+    let groups = groups(&input);
+    let mut member_index = vec![0; groups];
     for spec in &input.nodes {
-        let target = layout(spec.is_lead, member_index, members, size);
+        let members = input.nodes.iter().filter(|n| !n.is_lead && n.group == spec.group).count();
+        let target = layout(spec.is_lead, member_index[spec.group], members, size, spec.group, groups);
         if !spec.is_lead {
-            member_index += 1;
+            member_index[spec.group] += 1;
         }
         if let Some((_, mut node, children)) = nodes.iter_mut().find(|(_, n, _)| n.key == spec.key) {
             node.target = target;
             node.state = spec.state;
+            node.group = spec.group;
             for child in children.iter() {
                 if let Ok((label, mut text)) = labels.get_mut(child) {
                     let wanted = match label {
@@ -531,6 +561,7 @@ fn sync_nodes(
                 Node {
                     key: spec.key.clone(),
                     is_lead: spec.is_lead,
+                    group: spec.group,
                     state: spec.state,
                     target,
                     color,
@@ -574,6 +605,60 @@ fn sync_nodes(
                 ));
                 p.spawn((Preview::default(), Sprite::default(), Visibility::Hidden, Transform::from_xyz(0.0, -radius - 54.0, 0.6)));
             });
+    }
+}
+
+/// Keeps one header (title over subtitle) above each remote team's lead.
+fn sync_headers(
+    mut commands: Commands,
+    input: Res<SceneInput>,
+    camera: Single<&Camera, With<SceneCamera>>,
+    zoom: Res<Zoom>,
+    mut headers: Query<(Entity, &Header, &mut Transform, &Children)>,
+    mut labels: Query<(&Label, &mut Text2d)>,
+) {
+    let size = view_size(&camera, &zoom);
+    let groups = groups(&input);
+    let top = |group: usize| layout(true, 0, 0, size, group, groups) + Vec2::Y * (LEAD_RADIUS + 22.0);
+    for (entity, header, mut transform, children) in &mut headers {
+        let Some(spec) = header.0.checked_sub(1).and_then(|i| input.headers.get(i)) else {
+            commands.entity(entity).despawn();
+            continue;
+        };
+        let target = top(header.0);
+        let follow = 0.15;
+        transform.translation = transform.translation.truncate().lerp(target, follow).extend(1.0);
+        for child in children.iter() {
+            if let Ok((label, mut text)) = labels.get_mut(child) {
+                let wanted = if matches!(label, Label::Title) { &spec.title } else { &spec.subtitle };
+                if text.0 != *wanted {
+                    text.0 = wanted.clone();
+                }
+            }
+        }
+    }
+    let palette = input.theme.palette();
+    for (i, spec) in input.headers.iter().enumerate() {
+        let group = i + 1;
+        if headers.iter().any(|(_, h, _, _)| h.0 == group) {
+            continue;
+        }
+        commands.spawn((Header(group), Transform::from_translation(top(group).extend(1.0)), Visibility::default())).with_children(|p| {
+            p.spawn((
+                Label::Title,
+                Text2d::new(spec.title.clone()),
+                TextFont { font_size: FontSize::Px(17.0), ..default() },
+                TextColor(srgb(palette.text).into()),
+                Transform::from_xyz(0.0, 22.0, 0.5),
+            ));
+            p.spawn((
+                Label::Subtitle,
+                Text2d::new(spec.subtitle.clone()),
+                TextFont { font_size: FontSize::Px(13.0), ..default() },
+                TextColor(srgb(palette.weak).into()),
+                Transform::from_xyz(0.0, 3.0, 0.5),
+            ));
+        });
     }
 }
 
@@ -666,9 +751,9 @@ const LEAD_PORT: f32 = LEAD_RADIUS + 50.0;
 
 /// The y of the horizontal bus, halfway between the lead's port and the top of the member row. Taken from the
 /// targets, not the bobbing positions, so the bus stays perfectly straight.
-fn bus_y(nodes: &Query<(&Node, &Transform)>) -> Option<f32> {
-    let lead = nodes.iter().find(|(n, _)| n.is_lead)?.0.target.y - LEAD_PORT;
-    let row = nodes.iter().filter(|(n, _)| !n.is_lead).map(|(n, _)| n.target.y + RADIUS).reduce(f32::max)?;
+fn bus_y(nodes: &Query<(&Node, &Transform)>, group: usize) -> Option<f32> {
+    let lead = nodes.iter().find(|(n, _)| n.is_lead && n.group == group)?.0.target.y - LEAD_PORT;
+    let row = nodes.iter().filter(|(n, _)| !n.is_lead && n.group == group).map(|(n, _)| n.target.y + RADIUS).reduce(f32::max)?;
     Some((lead + row) / 2.0)
 }
 
@@ -696,13 +781,14 @@ fn along(points: &[Vec2], u: f32) -> Vec2 {
 fn route(nodes: &Query<(&Node, &Transform)>, from: &str, to: &str, top: f32) -> Option<Vec<Vec2>> {
     let find = |key: &str| nodes.iter().find(|(n, _)| n.key == key).map(|(n, t)| (n.is_lead, t.translation.truncate()));
     let (to_lead, b) = find(to)?;
+    let group = nodes.iter().find(|(n, _)| n.key == to)?.0.group;
     if from == YOU {
         let entry = b + Vec2::Y * if to_lead { LEAD_RADIUS } else { RADIUS };
         return Some(vec![Vec2::new(b.x, top), entry]);
     }
     let (from_lead, a) = find(from)?;
     let port = |is_lead: bool, p: Vec2| if is_lead { p - Vec2::Y * LEAD_PORT } else { p + Vec2::Y * RADIUS };
-    Some(elbow(port(from_lead, a), port(to_lead, b), bus_y(nodes)?))
+    Some(elbow(port(from_lead, a), port(to_lead, b), bus_y(nodes, group)?))
 }
 
 fn animate_effects(
@@ -854,14 +940,14 @@ fn draw(
         gizmos.circle_2d(p, radius, color);
     }
 
-    let lead = nodes.iter().find(|(n, _)| n.is_lead);
-    if let (Some((lead, lead_t)), Some(bus)) = (lead, bus_y(&nodes)) {
+    for (lead, lead_t) in nodes.iter().filter(|(n, _)| n.is_lead) {
+        let Some(bus) = bus_y(&nodes, lead.group) else { continue };
         let start = lead_t.translation.truncate() - Vec2::Y * LEAD_PORT;
         let idle = LinearRgba::from(srgb(palette.link)).with_alpha(0.75);
         // Every member's elbow shares the trunk and the bus, so the idle lines go first and busy ones on top.
         let mut links: Vec<(&Node, Vec<Vec2>, bool)> = nodes
             .iter()
-            .filter(|(n, _)| !n.is_lead)
+            .filter(|(n, _)| !n.is_lead && n.group == lead.group)
             .map(|(n, t)| {
                 let path = elbow(start, t.translation.truncate() + Vec2::Y * RADIUS, bus);
                 let active = n.state == NodeState::Working || lead.state == NodeState::Working;
@@ -920,11 +1006,23 @@ mod tests {
     #[test]
     fn layout_puts_lead_on_top_and_members_in_order() {
         let size = Vec2::new(900.0, 600.0);
-        let lead = layout(true, 0, 3, size);
-        let row: Vec<Vec2> = (0..3).map(|i| layout(false, i, 3, size)).collect();
+        let lead = layout(true, 0, 3, size, 0, 1);
+        let row: Vec<Vec2> = (0..3).map(|i| layout(false, i, 3, size, 0, 1)).collect();
         assert!(row.iter().all(|p| p.y < lead.y));
         assert!(row[0].x < row[1].x && row[1].x < row[2].x);
-        assert_eq!(layout(false, 0, 1, size).x, 0.0);
+        assert_eq!(layout(false, 0, 1, size, 0, 1).x, 0.0);
+    }
+
+    #[test]
+    fn remote_graphs_stack_under_the_team_and_the_stack_is_centred() {
+        let size = Vec2::new(900.0, 600.0);
+        let alone = layout(true, 0, 2, size, 0, 1);
+        let (top, under) = (layout(true, 0, 2, size, 0, 2), layout(true, 0, 2, size, 1, 2));
+        let row = layout(false, 0, 2, size, 0, 2);
+        // The second graph's lead sits a full gap below the first graph's member row, labels and previews.
+        assert!(under.y < row.y - GROUP_GAP + 1.0);
+        // Two graphs are centred around where one graph alone sits.
+        assert!((top.y - alone.y - (alone.y - under.y)).abs() < 1e-3);
     }
 
     #[test]
