@@ -885,21 +885,16 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
             egui::ScrollArea::vertical().show(ui, |ui| {
                 team_editor(ui, team, &mut delete, &mut export);
                 ui.add_space(8.0);
-                members_editor(ui, team);
-                ui.add_space(8.0);
-                routines_editor(ui, team);
-                ui.add_space(8.0);
-                if let Some(status) = secrets_editor(ui, team, &mut f.secret_form, &secrets::Keychain) {
+                section(ui, "Agents", |ui| members_editor(ui, team));
+                section(ui, "Routines", |ui| routines_editor(ui, team));
+                if let Some(Some(status)) = section(ui, "Secrets", |ui| secrets_editor(ui, team, &mut f.secret_form, &secrets::Keychain)) {
                     f.status = status;
                 }
-                ui.add_space(8.0);
-                if let Some(status) = remote::settings_ui(ui, team, &mut f.remote_form, &mut f.links) {
+                if let Some(Some(status)) = section(ui, "Remote link", |ui| remote::settings_ui(ui, team, &mut f.remote_form, &mut f.links)) {
                     f.status = status;
                 }
-                ui.add_space(8.0);
-                live_sessions(ui, &sessions.iter().collect::<Vec<_>>());
-                ui.add_space(8.0);
-                prompt_preview(ui, team);
+                section(ui, "Live sessions", |ui| live_sessions(ui, &sessions.iter().collect::<Vec<_>>()));
+                section(ui, "Prompt sent at session start", |ui| prompt_preview(ui, team));
             });
         }
         View::Roles => {
@@ -1167,6 +1162,14 @@ fn wrapped_cell(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.vertical(|ui| ui.horizontal_wrapped(add));
 }
 
+/// A Design tab section under a heading that collapses it, open by default. The id comes from the title alone, so
+/// a section stays open or closed when switching teams. Returns what `add` returned, or None while collapsed.
+fn section<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
+    let r = egui::CollapsingHeader::new(egui::RichText::new(title).heading()).id_salt(("design_section", title)).default_open(true).show(ui, add);
+    ui.add_space(8.0);
+    r.body_returned
+}
+
 fn team_editor(ui: &mut egui::Ui, team: &mut Team, delete: &mut bool, export: &mut bool) {
     egui::Grid::new("team").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         ui.label("Name");
@@ -1267,7 +1270,6 @@ fn add_member(team: &mut Team, mut m: Member) {
 }
 
 fn members_editor(ui: &mut egui::Ui, team: &mut Team) {
-    ui.heading("Agents");
     let mut remove = None;
     let mut swap = None;
     let last = team.members.len().saturating_sub(1);
@@ -1465,7 +1467,6 @@ fn mcp_picker(ui: &mut egui::Ui, i: usize, role: &mut team::TeamRole, servers: &
 
 fn routines_editor(ui: &mut egui::Ui, team: &mut Team) {
     use team::{Routine, Schedule};
-    ui.heading("Routines");
     ui.weak("Prompts sent to the lead on a schedule, while the app and the lead are running. Missed runs are skipped.");
     let mut remove = None;
     for (i, r) in team.routines.iter_mut().enumerate() {
@@ -1748,7 +1749,6 @@ fn action_dialogs(ctx: &egui::Context, f: &mut Factory, messages: &mut Vec<(Stri
 /// Names of the team's secrets, with masked fields to add or replace a value; stored values are never shown.
 /// Returns a status line after a keychain operation.
 fn secrets_editor(ui: &mut egui::Ui, team: &mut Team, form: &mut SecretForm, store: &dyn secrets::SecretStore) -> Option<String> {
-    ui.heading("Secrets");
     ui.add(egui::Label::new(egui::RichText::new("Passwords and tokens the team's agents fetch when they need one. Values stay in the OS keychain and are never shown again.").weak()).wrap());
     let mut status = None;
     let mut done = |r: Result<(), String>, ok: String| status = Some(r.map_or_else(|e| format!("Secret not saved: {e}"), |()| ok));
@@ -1815,7 +1815,6 @@ fn secrets_editor(ui: &mut egui::Ui, team: &mut Team, form: &mut SecretForm, sto
 }
 
 fn live_sessions(ui: &mut egui::Ui, sessions: &[&live::Session]) {
-    ui.heading("Live sessions");
     if sessions.is_empty() {
         ui.label("No running Claude session is using this team.");
     }
@@ -1833,12 +1832,9 @@ fn live_sessions(ui: &mut egui::Ui, sessions: &[&live::Session]) {
 
 fn prompt_preview(ui: &mut egui::Ui, team: &Team) {
     let mut text = prompt::render(team);
-    ui.horizontal(|ui| {
-        ui.heading("Prompt sent at session start");
-        if ui.button("Copy").clicked() {
-            ui.ctx().copy_text(text.clone());
-        }
-    });
+    if ui.button("Copy").on_hover_text("Copy the prompt to the clipboard").clicked() {
+        ui.ctx().copy_text(text.clone());
+    }
     // Wrapped to the panel: a long line no longer runs under the Tasks panel.
     ui.add(egui::TextEdit::multiline(&mut text).code_editor().interactive(false).desired_width(ui.available_width()));
 }

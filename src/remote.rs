@@ -1246,7 +1246,6 @@ pub struct Form {
 pub fn settings_ui(ui: &mut bevy_egui::egui::Ui, team: &mut Team, form: &mut Form, links: &mut Links) -> Option<String> {
     use bevy_egui::egui;
     let mut status = None;
-    ui.heading("Remote link");
     ui.add(
         egui::Label::new(
             egui::RichText::new(
