@@ -97,6 +97,8 @@ fn main() {
         std::process::exit(secrets::cli(&std::env::args().skip(2).collect::<Vec<_>>()));
     }
     wizard::extend_path();
+    #[cfg(unix)]
+    wizard::fix_desktop_icon();
     let migrated = setup::migrate_from_legacy();
     let open_setup = std::env::args().nth(1).as_deref() == Some("setup") || wizard::first_run();
     usage::start();

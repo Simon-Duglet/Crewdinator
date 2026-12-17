@@ -191,16 +191,38 @@ fn legacy_shortcuts() -> Vec<PathBuf> {
     }
 }
 
-/// The desktop entry with an absolute Exec, as install.sh writes it: ~/.local/bin is often missing from the desktop
-/// session's PATH.
+/// The desktop entry with an absolute Exec and Icon, as install.sh writes it: ~/.local/bin is often missing from the
+/// desktop session's PATH, and GNOME (RHEL) often fails to find a themed `Icon=crewloom` in ~/.local/share/icons.
 #[cfg(unix)]
-fn desktop_entry(bin: &Path) -> String {
+fn desktop_entry(bin: &Path, icon: &Path) -> String {
     include_str!("../crewloom.desktop")
         .lines()
-        .map(|l| if l.starts_with("Exec=") { format!("Exec={}", bin.display()) } else { l.to_string() })
+        .map(|l| {
+            if l.starts_with("Exec=") {
+                format!("Exec={}", bin.display())
+            } else if l.starts_with("Icon=") {
+                format!("Icon={}", icon.display())
+            } else {
+                l.to_string()
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n")
         + "\n"
+}
+
+/// Points an existing menu entry written with the themed `Icon=crewloom` at the installed png, so users who set up
+/// an earlier version get the logo back without re-running setup.
+#[cfg(unix)]
+pub fn fix_desktop_icon() {
+    let (desktop, icon) = (desktop_file(), icon_file());
+    let Ok(text) = std::fs::read_to_string(&desktop) else { return };
+    if !icon.exists() || !text.lines().any(|l| l == "Icon=crewloom") {
+        return;
+    }
+    let fixed: String =
+        text.lines().map(|l| if l == "Icon=crewloom" { format!("Icon={}\n", icon.display()) } else { format!("{l}\n") }).collect();
+    let _ = std::fs::write(&desktop, fixed);
 }
 
 fn missing_programs() -> Vec<&'static Program> {
@@ -233,7 +255,9 @@ impl Wizard {
         };
         #[cfg(unix)]
         let (desktop_done, desktop_status) = match std::fs::read_to_string(desktop_file()) {
-            Ok(text) if text.lines().any(|l| l == format!("Exec={}", launcher().display())) && icon_file().exists() => {
+            Ok(text) if text.lines().any(|l| l == format!("Exec={}", launcher().display()))
+                && text.lines().any(|l| l == format!("Icon={}", icon_file().display()))
+                && icon_file().exists() => {
                 (true, format!("Installed: {}", desktop_file().display()))
             }
             Ok(_) => (false, "Installed, but starts another copy of the app or has no icon".to_string()),
@@ -493,7 +517,7 @@ fn run_step(kind: Kind, desktop_shortcut: bool, log: &dyn Fn(String)) -> Result<
                 let (desktop, icon) = (desktop_file(), icon_file());
                 std::fs::create_dir_all(desktop.parent().unwrap()).map_err(|e| e.to_string())?;
                 std::fs::create_dir_all(icon.parent().unwrap()).map_err(|e| e.to_string())?;
-                std::fs::write(&desktop, desktop_entry(&bin)).map_err(|e| e.to_string())?;
+                std::fs::write(&desktop, desktop_entry(&bin, &icon)).map_err(|e| e.to_string())?;
                 std::fs::write(&icon, include_bytes!("../res/logo-256.png")).map_err(|e| e.to_string())?;
                 let data = dirs::data_dir().unwrap_or_default();
                 // Best effort, as in install.sh: refresh the icon and menu caches; KDE's running Plasma needs telling.
@@ -654,8 +678,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn desktop_entry_has_absolute_exec() {
-        let entry = desktop_entry(Path::new("/opt/cf/crewloom"));
+        let entry = desktop_entry(Path::new("/opt/cf/crewloom"), Path::new("/home/u/icons/crewloom.png"));
         assert!(entry.lines().any(|l| l == "Exec=/opt/cf/crewloom"));
+        assert!(entry.lines().any(|l| l == "Icon=/home/u/icons/crewloom.png"));
         assert!(entry.contains("StartupWMClass=crewloom"));
     }
 }

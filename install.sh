@@ -40,7 +40,8 @@ apps="$HOME/.local/share/applications"
 icons="$HOME/.local/share/icons/hicolor/256x256/apps"
 mkdir -p "$apps" "$icons"
 # Absolute Exec path: ~/.cargo/bin is often missing from the desktop session's PATH.
-sed "s|^Exec=.*|Exec=$bin|" crewloom.desktop > "$apps/crewloom.desktop"
+# Absolute Icon path: GNOME (RHEL) often fails to find a themed Icon=crewloom in ~/.local/share/icons.
+sed -e "s|^Exec=.*|Exec=$bin|" -e "s|^Icon=.*|Icon=$icons/crewloom.png|" crewloom.desktop > "$apps/crewloom.desktop"
 cp res/logo-256.png "$icons/crewloom.png"
 # The app was called Claude Factory: drop its menu entry and icon.
 rm -f "$apps/claude-factory.desktop" "$icons/claude-factory.png"
