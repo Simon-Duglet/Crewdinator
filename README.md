@@ -10,7 +10,14 @@ A desktop app (Rust, [Bevy](https://bevyengine.org) + [bevy_egui](https://github
 a team's rules and its roster of agents (name, role, model, instructions). The team is sent to Claude as a
 prompt at the start of every session, and the app shows which teammates are running.
 
-## Setup
+## Download
+
+Every push to `master` builds Linux and Windows binaries in GitHub Actions (**Actions → Build → Artifacts**), and
+every `v*` tag attaches them to a [release](https://github.com/Simon-Duglet/claude-factory/releases):
+`claude-factory` for Linux (x86_64, built on Ubuntu 24.04, so it needs glibc 2.39 or newer) and
+`claude-factory.exe` for Windows (x86_64). On Linux, `chmod +x claude-factory` before running it.
+
+## Build from source
 
 ```bash
 ./install.sh               # installs `claude-factory` in ~/.cargo/bin, plus the desktop entry and icon
