@@ -9,6 +9,7 @@ mod markdown;
 mod mcp;
 mod os;
 mod prompt;
+mod remote;
 mod runner;
 mod scene;
 mod secrets;
@@ -101,6 +102,7 @@ fn main() {
     wizard::fix_desktop_icon();
     let migrated = setup::migrate_from_legacy();
     let open_setup = std::env::args().nth(1).as_deref() == Some("setup") || wizard::first_run();
+    let factory = Factory::new(open_setup, migrated);
     usage::start();
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -115,7 +117,8 @@ fn main() {
         }))
         .add_plugins(EguiPlugin::default())
         .add_plugins(scene::ScenePlugin)
-        .insert_resource(Factory::new(open_setup, migrated))
+        .insert_resource(factory.links.remotes.clone())
+        .insert_resource(factory)
         .add_systems(Startup, setup_cameras)
         .add_systems(EguiPrimaryContextPass, (set_text_rendering, ui_system).chain())
         .add_systems(Update, set_window_icon)
@@ -242,6 +245,9 @@ struct Factory {
     action_run: Option<ActionRun>,
     /// The setup wizard, while it is open.
     wizard: Option<wizard::Wizard>,
+    /// Each team's link to Crewloom on another machine.
+    links: remote::Links,
+    remote_form: remote::Form,
 }
 
 /// The Actions tab's edit dialog: a copy of the action, saved back on Save.
@@ -318,6 +324,8 @@ impl Factory {
             action_edit: None,
             action_run: None,
             wizard: open_setup.then(wizard::Wizard::new),
+            links: remote::Links::default(),
+            remote_form: remote::Form::default(),
         }
     }
 
@@ -353,6 +361,7 @@ impl Factory {
             self.track_tasks();
             self.fresh_sessions();
             self.resume_reopened();
+            remote::tick(self);
             self.last_poll = Instant::now();
         }
     }
@@ -556,6 +565,7 @@ fn ui_system(
     for ((team, _), agent) in &f.running {
         for text in agent.take_notifications() {
             os::notify(&format!("Crewloom: {team}"), &text, false);
+            f.links.forward_notification(&f.store.teams, team, &text);
             f.notifications.push((team.clone(), text));
         }
     }
@@ -762,6 +772,7 @@ fn notifications(ctx: &egui::Context, rect: egui::Rect, f: &mut Factory) {
                 if q.new {
                     let first = q.input["questions"][0]["question"].as_str().unwrap_or("");
                     os::notify(&format!("{agent} ({team}) asks"), first, true);
+                    f.links.forward_notification(&f.store.teams, team, &format!("{agent} asks: {first}"));
                 }
                 let picks = f.answers.entry(q.request_id.clone()).or_default();
                 if let Some(answers) = question_card(ui, agent, &q.input, picks) {
@@ -868,6 +879,10 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
                 routines_editor(ui, team);
                 ui.add_space(8.0);
                 if let Some(status) = secrets_editor(ui, team, &mut f.secret_form, &secrets::Keychain) {
+                    f.status = status;
+                }
+                ui.add_space(8.0);
+                if let Some(status) = remote::settings_ui(ui, team, &mut f.remote_form, &mut f.links) {
                     f.status = status;
                 }
                 ui.add_space(8.0);

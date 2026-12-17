@@ -14,7 +14,9 @@ pub const AGENT_ENV: &str = "CREWLOOM_AGENT";
 #[cfg(unix)]
 const LEGACY_AGENT_ENV: &str = "CLAUDE_FACTORY_AGENT=1";
 
-#[derive(Clone)]
+/// Serialized for the remote link, which streams a worker's conversations to the master.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum Entry {
     /// What the user typed in the app.
     User(String),

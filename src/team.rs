@@ -103,6 +103,9 @@ pub struct Team {
     /// Prompts with fill-in fields the user runs from the Actions tab; the result goes to the lead's chat.
     #[serde(default)]
     pub actions: Vec<Action>,
+    /// The link to Crewloom on another machine: master, worker or off.
+    #[serde(default)]
+    pub remote: crate::remote::Config,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -294,6 +297,7 @@ impl Team {
             roles: Vec::new(),
             secrets: Vec::new(),
             actions: Vec::new(),
+            remote: crate::remote::Config::default(),
         }
     }
 
