@@ -4,8 +4,6 @@
 
 # Crewloom
 
-> **Note:** Crewloom is an unofficial project, not affiliated with or endorsed by Anthropic. "Claude" is a trademark of Anthropic, PBC.
-
 A desktop app (Rust, [Bevy](https://bevyengine.org) + [bevy_egui](https://github.com/vladbat00/bevy_egui)) for defining Claude Code [agent teams](https://code.claude.com/docs/en/agent-teams):
 a team's rules and its roster of agents (name, role, model, instructions). The team is sent to Claude as a
 prompt at the start of every session, and the app shows which teammates are running.
