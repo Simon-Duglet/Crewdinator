@@ -9,7 +9,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Set on every agent the app starts, so the SessionStart hook does not add the lead prompt on top of the agent's own.
-pub const AGENT_ENV: &str = "CLAUDE_FACTORY_AGENT";
+pub const AGENT_ENV: &str = "CREWLOOM_AGENT";
+/// What agents of Claude Factory, the app's earlier name, carry instead; their Xephyrs are still stopped.
+#[cfg(unix)]
+const LEGACY_AGENT_ENV: &str = "CLAUDE_FACTORY_AGENT=1";
 
 #[derive(Clone)]
 pub enum Entry {
@@ -170,7 +173,7 @@ pub struct Launch<'a> {
     pub resume: Option<&'a str>,
     /// Flags that limit the MCP servers (`mcp::launch_args`); empty = all of them.
     pub mcp_args: Vec<String>,
-    /// The team's id, for `claude-factory secret get` (`secrets::TEAM_ENV`).
+    /// The team's id, for `crewloom secret get` (`secrets::TEAM_ENV`).
     pub team_id: &'a str,
 }
 
@@ -482,7 +485,7 @@ impl Drop for Job {
     }
 }
 
-/// One agent the app started, in ~/.claude-factory/running.json: its process group and the leader's start time.
+/// One agent the app started, in ~/.crewloom/running.json: its process group and the leader's start time.
 #[cfg(unix)]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Record {
@@ -592,7 +595,7 @@ fn stop_xephyr(display: &str) {
             continue;
         }
         let ours = std::fs::read(p.path().join("environ"))
-            .is_ok_and(|e| e.split(|b| *b == 0).any(|v| v == format!("{AGENT_ENV}=1").as_bytes()));
+            .is_ok_and(|e| e.split(|b| *b == 0).any(|v| v == format!("{AGENT_ENV}=1").as_bytes() || v == LEGACY_AGENT_ENV.as_bytes()));
         if ours {
             // SAFETY: plain syscall on a process we identified above.
             unsafe { libc::kill(pid, libc::SIGTERM) };

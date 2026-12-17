@@ -1,4 +1,4 @@
-// No console window behind the app on Windows. `claude-factory session-start` still prints to the hook's pipe.
+// No console window behind the app on Windows. `crewloom session-start` still prints to the hook's pipe.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod attach;
@@ -93,14 +93,15 @@ fn main() {
         std::process::exit(secrets::cli(&std::env::args().skip(2).collect::<Vec<_>>()));
     }
     wizard::extend_path();
+    let migrated = setup::migrate_from_legacy();
     let open_setup = std::env::args().nth(1).as_deref() == Some("setup") || wizard::first_run();
     usage::start();
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "Claude Factory".into(),
-                // Wayland app_id / X11 WM_CLASS; matches StartupWMClass in claude-factory.desktop.
-                name: Some("claude-factory".into()),
+                title: "Crewloom".into(),
+                // Wayland app_id / X11 WM_CLASS; matches StartupWMClass in crewloom.desktop.
+                name: Some("crewloom".into()),
                 resolution: WindowResolution::new(1440, 900),
                 ..default()
             }),
@@ -108,7 +109,7 @@ fn main() {
         }))
         .add_plugins(EguiPlugin::default())
         .add_plugins(scene::ScenePlugin)
-        .insert_resource(Factory::new(open_setup))
+        .insert_resource(Factory::new(open_setup, migrated))
         .add_systems(Startup, setup_cameras)
         .add_systems(EguiPrimaryContextPass, (set_text_rendering, ui_system).chain())
         .add_systems(Update, set_window_icon)
@@ -116,7 +117,7 @@ fn main() {
 }
 
 /// Sets res/logo-256.png as the window icon once winit has created the window. Wayland ignores it and
-/// takes the icon from claude-factory.desktop instead.
+/// takes the icon from crewloom.desktop instead.
 fn set_window_icon(window: Query<Entity, With<PrimaryWindow>>, mut done: Local<bool>, _main_thread: bevy::ecs::system::NonSendMarker) {
     let Ok(entity) = window.single() else { return };
     if *done {
@@ -274,13 +275,13 @@ struct HistoryView {
 }
 
 impl Factory {
-    fn new(open_setup: bool) -> Self {
+    fn new(open_setup: bool, migrated: Option<String>) -> Self {
         let (store, new_ids) = Store::load_filling_ids();
         // New team ids must reach teams.json before an agent is started with one, so autosave right away.
         let saved = if new_ids { String::new() } else { serde_json::to_string(&store).unwrap_or_default() };
         runner::reap_leftovers();
         let status = match setup::write_mod() {
-            Ok(()) => String::new(),
+            Ok(()) => migrated.unwrap_or_default(),
             Err(e) => format!("Could not write the mod to {}: {e}", setup::mod_dir()),
         };
         Self {
@@ -548,7 +549,7 @@ fn ui_system(
     let delivered = route_messages(&f.running, &f.tags);
     for ((team, _), agent) in &f.running {
         for text in agent.take_notifications() {
-            os::notify(&format!("Claude Factory: {team}"), &text, false);
+            os::notify(&format!("Crewloom: {team}"), &text, false);
             f.notifications.push((team.clone(), text));
         }
     }
@@ -568,10 +569,10 @@ fn ui_system(
     let top = egui::Panel::top("top")
         .show(&mut root, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("Claude Factory");
+                ui.heading("Crewloom");
                 ui.separator();
                 if f.installed {
-                    ui.colored_label(state_color(ui, NodeState::Working), "Claude is set up: agent teams on, team-factory mod loaded");
+                    ui.colored_label(state_color(ui, NodeState::Working), "Claude is set up: agent teams on, Crewloom mod loaded");
                 } else if ui
                     .button("Set up Claude")
                     .on_hover_text(format!(
@@ -2208,7 +2209,7 @@ fn seat_of(team: &Team, owner: &str, tag: &str) -> Option<String> {
 /// The first message of a session resumed for its reopened task.
 fn reopened_prompt(task: &str) -> String {
     format!(
-        "[Claude Factory] Task #{task}, which you completed in this session, was reopened for a follow-up, so you are \
+        "[Crewloom] Task #{task}, which you completed in this session, was reopened for a follow-up, so you are \
          back on this session. TaskGet #{task}: its description says what to change. The lead may also message you \
          about it; do not wait for that message, work from the task and report back as usual."
     )

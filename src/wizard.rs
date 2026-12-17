@@ -1,5 +1,5 @@
 //! The setup wizard: what `install.sh` does, for people who downloaded the prebuilt binary. It opens on the first
-//! start (no `~/.claude-factory/setup.json`), from the top bar's "Setup…" button and with `claude-factory setup`.
+//! start (no `~/.crewloom/setup.json`), from the top bar's "Setup…" button and with `crewloom setup`.
 //! Each step shows whether it is already done and is only run if ticked.
 
 use crate::{setup, team};
@@ -108,7 +108,7 @@ fn local_bin() -> PathBuf {
 
 /// Adds `~/.local/bin` (Claude Code's native install, and the app's on Linux) and the app's own folder to PATH when
 /// missing: a desktop session's PATH often lacks them, and the agents (and their SessionStart hook, which runs
-/// `claude-factory`) inherit it. Call before any thread starts.
+/// `crewloom`) inherit it. Call before any thread starts.
 pub fn extend_path() {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     let mut extra = vec![local_bin()];
@@ -132,9 +132,9 @@ pub fn extend_path() {
 /// Where "Install the app" copies the binary.
 fn install_target() -> PathBuf {
     if cfg!(windows) {
-        dirs::data_local_dir().unwrap_or_default().join("Programs").join("claude-factory").join("claude-factory.exe")
+        dirs::data_local_dir().unwrap_or_default().join("Programs").join("crewloom").join("crewloom.exe")
     } else {
-        local_bin().join("claude-factory")
+        local_bin().join("crewloom")
     }
 }
 
@@ -161,29 +161,41 @@ fn launcher() -> PathBuf {
 
 #[cfg(unix)]
 fn desktop_file() -> PathBuf {
-    dirs::data_dir().unwrap_or_default().join("applications").join("claude-factory.desktop")
+    dirs::data_dir().unwrap_or_default().join("applications").join("crewloom.desktop")
 }
 
 #[cfg(unix)]
 fn icon_file() -> PathBuf {
-    dirs::data_dir().unwrap_or_default().join("icons/hicolor/256x256/apps/claude-factory.png")
+    dirs::data_dir().unwrap_or_default().join("icons/hicolor/256x256/apps/crewloom.png")
 }
 
 #[cfg(windows)]
 fn start_menu_link() -> PathBuf {
-    dirs::data_dir().unwrap_or_default().join(r"Microsoft\Windows\Start Menu\Programs\Claude Factory.lnk")
+    dirs::data_dir().unwrap_or_default().join(r"Microsoft\Windows\Start Menu\Programs\Crewloom.lnk")
 }
 
 #[cfg(windows)]
 fn desktop_link() -> PathBuf {
-    dirs::desktop_dir().unwrap_or_default().join("Claude Factory.lnk")
+    dirs::desktop_dir().unwrap_or_default().join("Crewloom.lnk")
+}
+
+/// What the app installed under its earlier name, Claude Factory: removed with the new entry or shortcut.
+fn legacy_shortcuts() -> Vec<PathBuf> {
+    let legacy = setup::LEGACY_NAME;
+    let data = dirs::data_dir().unwrap_or_default();
+    if cfg!(windows) {
+        let desktop = dirs::desktop_dir().unwrap_or_default();
+        vec![data.join(r"Microsoft\Windows\Start Menu\Programs\Claude Factory.lnk"), desktop.join("Claude Factory.lnk")]
+    } else {
+        vec![data.join(format!("applications/{legacy}.desktop")), data.join(format!("icons/hicolor/256x256/apps/{legacy}.png"))]
+    }
 }
 
 /// The desktop entry with an absolute Exec, as install.sh writes it: ~/.local/bin is often missing from the desktop
 /// session's PATH.
 #[cfg(unix)]
 fn desktop_entry(bin: &Path) -> String {
-    include_str!("../claude-factory.desktop")
+    include_str!("../crewloom.desktop")
         .lines()
         .map(|l| if l.starts_with("Exec=") { format!("Exec={}", bin.display()) } else { l.to_string() })
         .collect::<Vec<_>>()
@@ -233,6 +245,11 @@ impl Wizard {
         } else {
             (false, "No Start Menu shortcut".to_string())
         };
+        let legacy = legacy_shortcuts().into_iter().find(|p| p.exists());
+        let (desktop_done, desktop_status) = match legacy {
+            Some(p) => (false, format!("{desktop_status}; the old Claude Factory one is still there ({})", p.display())),
+            None => (desktop_done, desktop_status),
+        };
         let mod_done = setup::is_installed();
         let missing = missing_programs();
         let programs_status = if missing.is_empty() {
@@ -267,9 +284,9 @@ impl Wizard {
                 kind: Kind::Desktop,
                 title: if cfg!(windows) { "Start Menu shortcut" } else { "Application menu entry" },
                 explain: if cfg!(windows) {
-                    "A Claude Factory shortcut in the Start Menu.".to_string()
+                    "A Crewloom shortcut in the Start Menu.".to_string()
                 } else {
-                    "A desktop entry and icon in ~/.local/share, so Claude Factory is in your application menu.".to_string()
+                    "A desktop entry and icon in ~/.local/share, so Crewloom is in your application menu.".to_string()
                 },
                 done: desktop_done,
                 status: desktop_status,
@@ -277,7 +294,7 @@ impl Wizard {
             },
             Step {
                 kind: Kind::Mod,
-                title: "Agent teams and the Claude Factory mod",
+                title: "Agent teams and the Crewloom mod",
                 explain: format!(
                     "Adds to ~/.claude/settings.json (after a backup next to it):\n• {}=1 turns agent teams on\n• {} += {} loads the mod in every Claude session; it gives agents their team prompt and shows them in the app.\nWithout it, teams cannot run.",
                     setup::TEAMS_VAR,
@@ -354,7 +371,7 @@ impl Wizard {
         // Not closed by a click outside: the run would carry on unseen.
         egui::Modal::new("setup_wizard".into()).show(ctx, |ui| {
             ui.set_width(620.0);
-            ui.heading("Set up Claude Factory");
+            ui.heading("Set up Crewloom");
             ui.label("Tick what to set up. Each step shows what is already in place; you can run this again later from the Setup… button.");
             ui.add_space(6.0);
             egui::ScrollArea::vertical().id_salt("setup_steps").max_height(ctx.content_rect().height() * 0.5).show(ui, |ui| {
@@ -394,7 +411,7 @@ impl Wizard {
                     });
                 });
                 if p.finished && p.results.iter().any(|(k, r)| *k == Kind::App && r.is_ok()) && cargo_bin().is_none() && std::env::current_exe().ok() != Some(install_target()) {
-                    ui.label(format!("Next time, start Claude Factory from the menu or {}. You can delete this copy.", install_target().display()));
+                    ui.label(format!("Next time, start Crewloom from the menu or {}. You can delete this copy.", install_target().display()));
                 }
             }
             ui.add_space(6.0);
@@ -461,11 +478,15 @@ fn run_step(kind: Kind, desktop_shortcut: bool, log: &dyn Fn(String)) -> Result<
             add_to_user_path(target.parent().unwrap(), log)?;
             #[cfg(unix)]
             if !std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d == local_bin())) {
-                log(format!("{} is not on your PATH, so `claude-factory` will not run from a terminal; the menu entry works anyway.", local_bin().display()));
+                log(format!("{} is not on your PATH, so `crewloom` will not run from a terminal; the menu entry works anyway.", local_bin().display()));
             }
             Ok(format!("Installed {}", target.display()))
         }
         Kind::Desktop => {
+            for old in legacy_shortcuts().into_iter().filter(|p| p.exists()) {
+                std::fs::remove_file(&old).map_err(|e| format!("Removing {}: {e}", old.display()))?;
+                log(format!("Removed {}", old.display()));
+            }
             let bin = launcher();
             #[cfg(unix)]
             {
@@ -489,6 +510,9 @@ fn run_step(kind: Kind, desktop_shortcut: bool, log: &dyn Fn(String)) -> Result<
             }
             #[cfg(windows)]
             {
+                // Shortcuts take their icon from an .ico; the exe has none embedded.
+                let ico = bin.with_file_name("crewloom.ico");
+                std::fs::write(&ico, include_bytes!("../res/logo.ico")).map_err(|e| e.to_string())?;
                 let mut links = vec![start_menu_link()];
                 if desktop_shortcut {
                     links.push(desktop_link());
@@ -497,9 +521,10 @@ fn run_step(kind: Kind, desktop_shortcut: bool, log: &dyn Fn(String)) -> Result<
                     run_logged(
                         crate::os::command("powershell")
                             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
-                            .arg("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:CF_LINK); $s.TargetPath = $env:CF_EXE; $s.Save()")
+                            .arg("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:CF_LINK); $s.TargetPath = $env:CF_EXE; $s.IconLocation = $env:CF_ICO; $s.Save()")
                             .env("CF_LINK", link)
-                            .env("CF_EXE", &bin),
+                            .env("CF_EXE", &bin)
+                            .env("CF_ICO", &ico),
                         log,
                     )?;
                 }
@@ -558,7 +583,7 @@ fn install_programs(missing: &[&Program], log: &dyn Fn(String)) -> Result<(), St
         )?;
     }
     // winget updates the user's PATH in the registry, not this process's; programs it put there are found after a restart.
-    log("Restart Claude Factory if a program is still reported missing.".into());
+    log("Restart Crewloom if a program is still reported missing.".into());
     Ok(())
 }
 
@@ -608,7 +633,7 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Adds `dir` to the user's PATH in the registry, so terminals and Claude sessions find `claude-factory`.
+/// Adds `dir` to the user's PATH in the registry, so terminals and Claude sessions find `crewloom`.
 #[cfg(windows)]
 fn add_to_user_path(dir: &Path, log: &dyn Fn(String)) -> Result<(), String> {
     let script = "$p = [Environment]::GetEnvironmentVariable('Path', 'User'); \
@@ -629,8 +654,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn desktop_entry_has_absolute_exec() {
-        let entry = desktop_entry(Path::new("/opt/cf/claude-factory"));
-        assert!(entry.lines().any(|l| l == "Exec=/opt/cf/claude-factory"));
-        assert!(entry.contains("StartupWMClass=claude-factory"));
+        let entry = desktop_entry(Path::new("/opt/cf/crewloom"));
+        assert!(entry.lines().any(|l| l == "Exec=/opt/cf/crewloom"));
+        assert!(entry.contains("StartupWMClass=crewloom"));
     }
 }

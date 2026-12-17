@@ -1,5 +1,5 @@
-// Reports this session's subagents and teammates to the Claude Factory app by rewriting
-// ~/.claude-factory/live/<session>.json. The team prompt itself comes from the SessionStart hook in hooks.json.
+// Reports this session's subagents and teammates to the Crewloom app by rewriting
+// ~/.crewloom/live/<session>.json. The team prompt itself comes from the SessionStart hook in hooks.json.
 
 export function register(on) {
   on('session.start', async ($, e, next) => {
@@ -34,6 +34,6 @@ async function snapshot($, ended) {
     }
     // Windows has no HOME outside Git Bash; the app reads ~ as USERPROFILE there.
     const home = (await $.env.get('HOME')) || (await $.env.get('USERPROFILE'))
-    await $.fs.write(home + '/.claude-factory/live/' + sessionId + '.json', JSON.stringify(body))
+    await $.fs.write(home + '/.crewloom/live/' + sessionId + '.json', JSON.stringify(body))
   } catch {}
 }

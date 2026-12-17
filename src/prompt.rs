@@ -62,7 +62,7 @@ pub fn render_member(team: &Team, me: &Member, tag: &str) -> String {
     if !me.prompt(&team.roles).trim().is_empty() {
         let _ = write!(out, " {}", me.prompt(&team.roles).trim());
     }
-    out.push_str(" The user talks to you directly from the Claude Factory app.\n");
+    out.push_str(" The user talks to you directly from the Crewloom app.\n");
     out.push_str(
         "\n## Shared task list\n\
          The team shares one task list, which the user watches. When you start a task, TaskUpdate it to \
@@ -97,7 +97,7 @@ pub fn render_lead(team: &Team, tag: &str) -> String {
     out += &secrets_section(team);
     out.push_str(
         "## You\n\
-         You are the team lead. The user talks to you from the Claude Factory app. Break their requests into work \
+         You are the team lead. The user talks to you from the Crewloom app. Break their requests into work \
          for your teammates, hand it over, follow up, enforce the team rules, and report the outcome to the user. \
          Do not do a teammate's work yourself and do not spawn subagents or teammates for it.\n\n\
          ## Shared task list\n\

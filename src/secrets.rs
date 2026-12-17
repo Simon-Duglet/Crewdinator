@@ -1,13 +1,13 @@
 //! Team secrets: teams.json keeps only their names, the values live in the OS keychain under the team's id.
-//! Agents read them with `claude-factory secret get <name>`.
+//! Agents read them with `crewloom secret get <name>`.
 
 use crate::team::{Store, Team};
 
 /// The keychain service every entry is filed under; the account is `<team id>/<secret name>`.
-const SERVICE: &str = "claude-factory";
+const SERVICE: &str = "crewloom";
 
 /// Set on every agent the app starts: the id of its team, so `secret get` reads that team's secrets only.
-pub const TEAM_ENV: &str = "CLAUDE_FACTORY_TEAM";
+pub const TEAM_ENV: &str = "CREWLOOM_TEAM";
 
 /// Where secret values are kept; tests use an in-memory one instead of the real keychain.
 pub trait SecretStore {
@@ -52,6 +52,30 @@ impl SecretStore for Keychain {
     }
 }
 
+/// Moves every team's secrets from the keychain service `old` to this one; returns the first failure.
+pub fn migrate_service(old: &str, store: &Store) -> Result<(), String> {
+    let mut first = Ok(());
+    for team in &store.teams {
+        for name in &team.secrets {
+            let moved = (|| {
+                let legacy = keyring::Entry::new(old, &format!("{}/{name}", team.id)).map_err(keychain_error)?;
+                match legacy.get_password() {
+                    Ok(value) => Keychain.set(&team.id, name, &value)?,
+                    Err(keyring::Error::NoEntry) => return Ok(()),
+                    Err(e) => return Err(keychain_error(e)),
+                }
+                legacy.delete_credential().map_err(keychain_error)
+            })();
+            if let Err(e) = moved
+                && first.is_ok()
+            {
+                first = Err(format!("secret {name} of {}: {e}", team.name));
+            }
+        }
+    }
+    first
+}
+
 /// Names agents type on a command line: letters, digits, `_`, `-` and `.`, at most 64.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
@@ -86,7 +110,7 @@ pub fn remove_all(store: &dyn SecretStore, team: &Team) -> Result<(), String> {
 pub fn caller_team<'a>(store: &'a Store, team_env: Option<&str>, cwd: &str) -> Result<&'a Team, String> {
     match team_env.filter(|id| !id.is_empty()) {
         Some(id) => store.teams.iter().find(|t| t.id == id).ok_or_else(|| "this agent's team no longer exists".to_string()),
-        None => store.team_for_dir(cwd).ok_or_else(|| format!("no Claude Factory team applies to {cwd}")),
+        None => store.team_for_dir(cwd).ok_or_else(|| format!("no Crewloom team applies to {cwd}")),
     }
 }
 
@@ -99,25 +123,25 @@ pub fn fetch(store: &dyn SecretStore, team: &Team, name: &str) -> Result<String,
     if !team.secrets.iter().any(|s| s == name) {
         return Err(unknown());
     }
-    store.get(&team.id, name)?.ok_or_else(|| format!("secret \"{name}\" is missing from the OS keychain; set it again in Claude Factory"))
+    store.get(&team.id, name)?.ok_or_else(|| format!("secret \"{name}\" is missing from the OS keychain; set it again in Crewloom"))
 }
 
 /// How agents call this binary; its full path, so it works without it being on PATH.
 pub fn command() -> String {
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "claude-factory".into());
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "crewloom".into());
     if exe.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c)) { exe } else { format!("'{}'", exe.replace('\'', r"'\''")) }
 }
 
-/// `claude-factory secret get <name>` / `claude-factory secret list`: prints the value (only) or the names.
+/// `crewloom secret get <name>` / `crewloom secret list`: prints the value (only) or the names.
 /// Returns the process exit code.
 pub fn cli(args: &[String]) -> i32 {
-    let usage = "usage: claude-factory secret get <name> | claude-factory secret list";
+    let usage = "usage: crewloom secret get <name> | crewloom secret list";
     let store = Store::load();
     let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
     let team = match caller_team(&store, std::env::var(TEAM_ENV).ok().as_deref(), &cwd) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("claude-factory secret: {e}");
+            eprintln!("crewloom secret: {e}");
             return 1;
         }
     };
@@ -129,7 +153,7 @@ pub fn cli(args: &[String]) -> i32 {
                 0
             }
             Err(e) => {
-                eprintln!("claude-factory secret: {e}");
+                eprintln!("crewloom secret: {e}");
                 1
             }
         },

@@ -1,5 +1,5 @@
 [package]
-name = "claude-factory"
+name = "crewloom"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
@@ -49,6 +49,10 @@ windows-sys = { version = "0.61", features = [
 # Native file dialogs and toasts; Linux uses zenity/kdialog and notify-send instead.
 rfd = "0.18"
 notify-rust = "4.19"
+
+# build.rs embeds res/logo.ico in the exe. Build dependencies follow the host, so only Windows hosts compile this.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 # egui with a patch for text selection that spans more than the visible part of the chat log: see vendor/egui/PATCH.md.
 [patch.crates-io]

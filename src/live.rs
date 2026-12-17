@@ -2,7 +2,7 @@ use serde::Deserialize;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// A session snapshot written by the `team-factory` mod to `~/.claude-factory/live/<session>.json`.
+/// A session snapshot written by the `crewloom` mod to `~/.crewloom/live/<session>.json`.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {

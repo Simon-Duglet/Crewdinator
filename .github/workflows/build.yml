@@ -16,9 +16,9 @@ jobs:
           # Pinned rather than ubuntu-latest: the binary needs the glibc it was built against or newer,
           # so the runner sets the oldest distro the download runs on.
           - os: ubuntu-24.04
-            bin: claude-factory
+            bin: crewloom
           - os: windows-latest
-            bin: claude-factory.exe
+            bin: crewloom.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +48,6 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/claude-factory
-            dist/claude-factory.exe
+            dist/crewloom
+            dist/crewloom.exe
           generate_release_notes: true

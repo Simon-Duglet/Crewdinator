@@ -1,10 +1,10 @@
 #!/usr/bin/env xdg-open
 [Desktop Entry]
 Type=Application
-Name=Claude Factory
+Name=Crewloom
 Comment=Design and run Claude Code agent teams
-Exec=claude-factory
-Icon=claude-factory
-StartupWMClass=claude-factory
+Exec=crewloom
+Icon=crewloom
+StartupWMClass=crewloom
 Categories=Development;
 Terminal=false

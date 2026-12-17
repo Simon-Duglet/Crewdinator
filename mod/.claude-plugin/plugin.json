@@ -1,6 +1,6 @@
 {
-  "name": "team-factory",
+  "name": "crewloom",
   "version": "0.1.0",
-  "description": "Injects the Claude Factory team prompt at session start and reports spawned agents back to the Claude Factory app",
+  "description": "Injects the Crewloom team prompt at session start and reports spawned agents back to the Crewloom app",
   "author": { "name": "Simon Duguay-Létourneau" }
 }

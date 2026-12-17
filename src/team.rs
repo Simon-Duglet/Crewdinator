@@ -305,7 +305,7 @@ impl Team {
     /// The Claude Code shared task list every agent of this team works from (`CLAUDE_CODE_TASK_LIST_ID`).
     pub fn task_list_id(&self) -> String {
         let slug: String = self.name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
-        format!("claude-factory-{slug}")
+        format!("{TASK_LIST_PREFIX}-{slug}")
     }
 
     /// The team role `member` is in, matched by name like `Member::prompt`.
@@ -392,8 +392,11 @@ fn yes() -> bool {
     true
 }
 
+/// Starts every team's task list id.
+pub const TASK_LIST_PREFIX: &str = "crewloom";
+
 pub fn data_dir() -> PathBuf {
-    dirs::home_dir().expect("no home directory").join(".claude-factory")
+    dirs::home_dir().expect("no home directory").join(".crewloom")
 }
 
 impl Store {
