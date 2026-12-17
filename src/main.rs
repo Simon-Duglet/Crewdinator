@@ -9,6 +9,7 @@ mod markdown;
 mod mcp;
 mod os;
 mod prompt;
+mod queue_mcp;
 mod remote;
 mod runner;
 mod scene;
@@ -93,6 +94,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("session-start") {
         session_start();
         return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("queue-mcp") {
+        std::process::exit(queue_mcp::run());
     }
     if std::env::args().nth(1).as_deref() == Some("secret") {
         std::process::exit(secrets::cli(&std::env::args().skip(2).collect::<Vec<_>>()));
@@ -2183,7 +2187,7 @@ fn start_seat(team: &Team, name: &str, tag: &str, resume: Option<&str>) -> Optio
     // The lead runs on the team's lead model; each member on its own pick, or the lead's when it has none.
     let cwd = team.working_dir();
     let (model, effort, system_prompt, mcp_args) = if name == team.lead_name() {
-        (team.lead_model.clone(), team.lead_effort.clone(), prompt::render_lead(team, tag), Vec::new())
+        (team.lead_model.clone(), team.lead_effort.clone(), prompt::render_lead(team, tag), lead_mcp_args(team))
     } else {
         let m = team.members.iter().find(|m| m.name == name)?;
         let mcp_args = team.role_of(m).and_then(|r| r.mcp_servers.as_ref()).map_or_else(Vec::new, |sel| mcp::launch_args(&mcp::available(&cwd), sel));
@@ -2204,6 +2208,13 @@ fn start_seat(team: &Team, name: &str, tag: &str, resume: Option<&str>) -> Optio
     };
     // Bevy redraws every frame, so the reader threads need no wake-up call.
     Agent::start(launch, || {}).inspect_err(|e| eprintln!("could not start {name}: {e}")).ok()
+}
+
+/// The lead's extra MCP servers: the remote queue tools when the team's remote link is on.
+fn lead_mcp_args(team: &Team) -> Vec<String> {
+    let Some(url) = team.remote.queue_url() else { return Vec::new() };
+    let token = remote::token(&team.id).inspect_err(|e| eprintln!("could not read the remote link token: {e}")).ok().flatten();
+    queue_mcp::launch_args(&url, &token.unwrap_or_default(), &team.remote.machine_name())
 }
 
 /// The member to restart and the session to resume when `task` of `team` is reopened: the session that completed

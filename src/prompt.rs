@@ -131,6 +131,37 @@ pub fn render_lead(team: &Team, tag: &str) -> String {
         }
         out.push('\n');
     }
+    out += &remote_section(team);
+    out
+}
+
+/// How the lead uses the remote queue (the crewloom-queue MCP tools); empty when the team's remote link is off.
+fn remote_section(team: &Team) -> String {
+    use crate::remote::Mode;
+    let mut out = String::new();
+    if team.remote.mode == Mode::Off {
+        return out;
+    }
+    out.push_str(
+        "\n## Remote queue\n\
+         This team is linked to Crewloom teams on other machines through a shared work queue. The `queue_task`, \
+         `complete_task` and `queue_status` tools (MCP server `crewloom-queue`) reach it.\n",
+    );
+    if team.remote.mode == Mode::Master {
+        out.push_str(
+            "- When new work comes in while every developer is busy, do not wait: call `queue_task` and a team on \
+             another machine takes it as soon as one is free. The description must stand on its own, since that \
+             team has none of your context: the repository, to branch from origin/master, what to change, and the \
+             acceptance criteria. Tell the user it was queued.\n\
+             - A message starting \"[Remote task <id> completed by ...]\" is the result of work you queued: review \
+             the branch it names, merge it if it meets the acceptance criteria, and report to the user.\n",
+        );
+    }
+    out.push_str(
+        "- A message starting \"[Remote task <id> from ...]\" is work from the queue: plan it with your team as \
+         usual. Have the work pushed to a new branch, never directly to master, then call `complete_task` with that \
+         id and a result that names the branch.\n",
+    );
     out
 }
 
@@ -201,6 +232,23 @@ mod tests {
             assert!(text.contains("## Secrets") && text.contains("`GITHUB_TOKEN`, `DB_PASS`"));
             assert!(text.contains(" secret get <name>`") && text.contains("Never write a secret's value"));
         }
+    }
+
+    #[test]
+    fn lead_prompt_explains_the_remote_queue_only_when_linked() {
+        use crate::remote::Mode;
+        let mut team = Team::new("T");
+        team.members.push(Member::new("Alice", Role::Developer));
+        assert!(!render_lead(&team, "").contains("Remote queue"));
+        team.remote.mode = Mode::Worker;
+        let worker = render_lead(&team, "");
+        assert!(worker.contains("## Remote queue") && worker.contains("[Remote task <id> from ...]") && worker.contains("complete_task"));
+        assert!(!worker.contains("completed by ...]"));
+        team.remote.mode = Mode::Master;
+        let master = render_lead(&team, "");
+        assert!(master.contains("call `queue_task`") && master.contains("[Remote task <id> completed by ...]"));
+        assert!(master.contains("[Remote task <id> from ...]"));
+        assert!(!render_member(&team, &team.members[0], "").contains("Remote queue"));
     }
 
     #[test]
