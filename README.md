@@ -6,142 +6,242 @@
 
 > **Note:** Crewloom is an unofficial project, not affiliated with or endorsed by Anthropic. "Claude" is a trademark of Anthropic, PBC.
 
-A desktop app (Rust, [Bevy](https://bevyengine.org) + [bevy_egui](https://github.com/vladbat00/bevy_egui)) for defining Claude Code [agent teams](https://code.claude.com/docs/en/agent-teams):
-a team's rules and its roster of agents (name, role, model, instructions). The team is sent to Claude as a
-prompt at the start of every session, and the app shows which teammates are running.
+A desktop app for Linux and Windows that runs teams of [Claude Code](https://code.claude.com/docs) agents. You
+describe a team (its rules, and each agent's name, role, model and instructions) and press **Start team**. You then
+talk to the lead, which hands the work to its teammates while you watch them work.
 
-## Download
+- **A lead and its team.** Every agent is its own Claude Code session. They message each other and share one task list.
+- **A live view.** An animated graph shows who is working, on what, and the messages going between them.
+- **Roles.** Reusable prompts with a default model, effort and set of MCP servers.
+- **Actions and routines.** Prompts you send to the lead with one click, or that are sent on a schedule.
+- **Secrets.** Passwords and tokens kept in the OS keychain, which agents fetch when they need one.
+- **Remote link.** Teams on several machines share one work queue.
+- **Usage.** Tokens and cost per agent and per team, and your Claude plan limits.
 
-Get the latest [release](https://github.com/Simon-Duglet/claude-factory/releases): `crewloom` for Linux (x86_64,
-built on Ubuntu 24.04, so it needs glibc 2.39 or newer) and `crewloom.exe` for Windows (x86_64). On Linux,
-`chmod +x crewloom` before running it.
+Written in Rust with [Bevy](https://bevyengine.org) and [bevy_egui](https://github.com/vladbat00/bevy_egui).
 
-To publish a release, bump `version` in `Cargo.toml` and push it to `master`, then start **Actions → Build → Run
-workflow**. The workflow only runs by hand: it builds both binaries and publishes them as release `v<version>`, tagged
-on the commit it built. It stops right away if that release already exists.
+## Install
 
-The first start opens the **setup wizard**. It lists each step, shows whether it is already done, and runs only the
-ones you tick:
+Get the latest [release](https://github.com/Simon-Duglet/Crewloom/releases): `crewloom` for Linux (x86_64, needs
+glibc 2.39 or newer, as in Ubuntu 24.04) or `crewloom.exe` for Windows (x86_64). On Linux, run `chmod +x crewloom`
+before starting it.
+
+The first start opens the **setup wizard**. It shows which steps are already done and runs only the ones you tick:
 
 - **Claude Code**: runs the official installer (`curl -fsSL https://claude.ai/install.sh | bash`, or
   `irm https://claude.ai/install.ps1 | iex` on Windows) if `claude` is not on PATH.
 - **Install the app**: copies the binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\crewloom`, which
   is also added to your PATH), so the download can be deleted.
-- **Application menu entry**: the desktop entry and icon, as `./install.sh` writes them (Windows: a Start Menu
-  shortcut, and optionally one on the desktop).
-- **Agent teams and the crewloom mod**: the `~/.claude/settings.json` change described below.
+- **Application menu entry**: a desktop entry and icon (Windows: a Start Menu shortcut, and optionally one on the
+  desktop).
+- **Agent teams and the Crewloom mod**: the [change to Claude's settings](#what-setup-changes-in-claude-code)
+  described below.
 - **Other programs**: git, curl, notify-send, xdg-open and zenity on Linux, installed through your package manager
   with `pkexec`; git and curl on Windows, through `winget`.
 
-**Skip** closes it without changing anything. Either way it writes `~/.crewloom/setup.json` and does not open
-by itself again; the **Setup…** button in the top bar and `crewloom setup` open it later.
+**Skip** closes it without installing anything. The wizard does not open by itself again; use **Setup…** in the top
+bar, or run `crewloom setup`.
 
-## Build from source
-
-```bash
-./install.sh               # installs `crewloom` in ~/.cargo/bin, plus the desktop entry and icon
-```
-
-Then open the app. That's it. `./install.sh` warns if `claude` is not on your PATH.
-
-Building needs Rust (`cargo`) and a C compiler. If `cc` is missing, `./install.sh` installs it through `sudo`
-(`build-essential` on Debian/Ubuntu, `gcc` on Fedora and openSUSE, `base-devel` on Arch). No `-dev` packages are
-needed: the Wayland, X11 and xkbcommon libraries are loaded at runtime, and a desktop session already has them.
-
-The desktop entry and the `crewloom` command run the installed binary, not `target/`: after any change,
-run `./install.sh` again and restart the app, or the fix is not what you are running.
-
-### Windows
-
-Install Rust with the MSVC toolchain (rustup's default, which needs the Visual Studio C++ Build Tools), Claude Code
-with its native installer (`claude.exe` on PATH; the npm package's `claude.cmd` cannot be started by the app), and
-Git for Windows, which Claude Code needs anyway and whose Git Bash runs the mod's SessionStart hook. Then:
-
-```powershell
-cargo install --path .     # installs crewloom.exe in %USERPROFILE%\.cargo\bin
-crewloom
-```
-
-The setup wizard (**Setup…**) adds a Start Menu shortcut. Everything else works as on Linux except the desktop
-previews: nested desktops are X11 (Xephyr), so Windows has none and the **Desktop previews** checkbox is hidden.
-Agents run in a Job Object, so they die with the app even if it crashes. File and folder pickers are the native
-Windows dialogs and notifications are Windows toasts. To check the Windows build from Linux, run
-`rustup target add x86_64-pc-windows-gnu` and then `cargo check --target x86_64-pc-windows-gnu`.
-
-The mod is built into the binary. Every time the app starts, it writes the mod to `~/.crewloom/mod`.
-When you tick it in the setup wizard (or click **Set up Claude** in the top bar), the app adds two variables to `env` in
-`~/.claude/settings.json`, after writing a backup next to that file:
-
-- `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` turns agent teams on.
-- `CLAUDE_CODE_PLUGIN_DIRS` gets `~/.crewloom/mod` added, which loads the `crewloom` mod in every session.
-  If an older build added `<this repo>/mod`, that entry is removed.
-
-Crewloom used to be called Claude Factory. The first time Crewloom starts, if `~/.claude-factory` exists and
-`~/.crewloom` does not, it moves that folder (teams, history, running agents) to `~/.crewloom`. It also renames the
-teams' task lists in `~/.claude/tasks`, moves their secrets to the `crewloom` keychain service, and replaces the
-old mod folder in `CLAUDE_CODE_PLUGIN_DIRS`. `./install.sh` and the setup wizard's menu entry step remove the old
-`claude-factory` desktop entry and icon (on Windows, the old shortcuts).
-
-If setup fails, the status line shows the error and a **Set up Claude** button.
-Start a new Claude session after that.
-
-## The window
-
-- **Left:** the teams.
-- **Middle:** the team view, an animated Bevy scene (`src/scene.rs`). Nodes ease into place and glow by state:
-  blue with a spinning ring while starting, green and breathing while working, amber when idle, red when stopped.
-  Links carry flowing packets while either end works, and every message (yours or a teammate's) flies along the
-  link as an orb that ripples on arrival. Click a node to chat with that agent; scroll to zoom around the cursor
-  and drag to move the view.
-- **Right:** the details panel (Design, Roles, Actions, Routines, Secrets, Remote link and Chat tabs), then
-  the team's shared task list. Tasks being worked on come first with a pulsing dot and who is on them;
-  finished tasks are struck through; blocked ones show what they wait on. A working agent's current task is
-  also shown under its node.
+On Windows, `claude` must be the native install (`claude.exe`): the app cannot start the npm package's `claude.cmd`.
 
 Bevy needs a GPU through Vulkan. In a display without one (a nested Xephyr desktop, for instance), run it on
 Mesa's software driver: `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json crewloom`.
 
-## Talk to the agents
+## First team
 
-Open the **Chat** tab (or click an agent in the team view) and press **Start team**. The app starts one
-`claude -p` session per agent, plus a lead (`<team>-lead`), in the team's directory, and streams it over stream-json:
+1. Click **+ New team** and, in the **Design** tab, choose the project's folder as its **Directory**.
+2. Write the team rules, for example "QA tests every change. Never push to master."
+3. Add agents under **Agents**: Developer, QA, Reviewer or Custom.
+4. Open the **Chat** tab, press **Start team** and tell the lead what you want.
 
-- **Lead** is the default chat: give it the task and it hands work to the teammates by message, follows up and
-  reports back. You can still talk to any teammate directly from its own tab.
-- Each agent gets the team rules, its own role and instructions, and the names of its teammates as its system prompt.
-- Agents message each other with `SendMessage` (cross-session messaging). The app copies every such message into
-  the recipient's chat as "From <name>", because Claude's stream never shows messages a session receives.
-- **Permissions** sets `--permission-mode` for the team. Nobody can answer a permission prompt in these sessions,
-  so anything the mode doesn't allow is denied (`--permission-prompts none`). `auto` is the default.
-- Every agent of a team shares one Claude Code task list (`CLAUDE_CODE_TASK_LIST_ID=crewloom-<team>`, stored
-  in `~/.claude/tasks/`). The lead plans the work there, with an owner per task and QA blocked on the developer, and
-  teammates mark their task in progress and completed. **Clear** in the task panel empties the list.
-- **Stop team**, or closing the app, ends every session. **🕘 History** (next to the agent tabs) lists that agent's
-  past conversations from Claude Code's transcripts (`~/.claude/projects/…/<session>.jsonl`): click one to read it,
-  then **Reopen** to restart the agent on it with `--resume`, its earlier messages shown above.
+Teams are saved as you edit them. **Export…** and **Import team…** move a team between machines as a JSON file.
 
-Agent names must be unique among the Claude sessions running on this machine, since teammates address each other
-by name.
+## The window
+
+- **Teams** (left): your teams, and your Claude usage limits at the bottom.
+- **Team view** (middle): one node per agent, blue while starting, green while working, amber when idle, red when
+  stopped. A node shows the task its agent is on, and messages fly along the links. Click a node to chat with that
+  agent, scroll to zoom, drag to move. Right-click to add, copy or remove agents, or on empty space to change the
+  **Theme**: Starfield, Fireflies, Snowfall, Ember or Daylight, which recolours the whole app.
+- **Details**: the Design, Roles, Actions, Routines, Secrets, Remote link and Chat tabs. The **Agents** and prompt
+  preview sections of the Design tab collapse.
+- **Tasks** (right): the team's shared task list. Tasks in progress come first, with who is on them; blocked ones
+  show what they wait on. **Clear** empties the list.
+
+The Teams and Tasks panels collapse with the arrow in their header. Whether they are open, and their widths, are
+kept across restarts.
+
+## Working with a team
+
+### Chat
+
+**Start team** starts one Claude Code session per agent, plus the lead, in the team's directory (your home folder if
+it has none). Give the lead the work, or talk to any agent directly from its own tab.
+
+- Type `/` to pick a skill or command, and paste files or screenshots with Ctrl+V.
+- **Permissions** sets the permission mode of the whole team: `auto` (the default), `acceptEdits`, `dontAsk` or
+  `bypassPermissions`. Nobody can answer a permission prompt in these sessions, so anything the mode does not allow
+  is denied.
+- When an agent asks you a question, a card with its choices and an **Other** field appears over the team view, along
+  with a desktop notification.
+- To be notified of events, say so in the team rules, for example "Notify me when a PR is created."
+- Under the agent tabs, the chat shows the tokens and cost of the selected agent and of the team. Hover for the
+  breakdown.
+- **🕘 History** lists an agent's past conversations. Click one to read it, and **Reopen** to continue it.
+- **Stop team**, or closing the app, ends every session.
+
+Give the agents of a team different names. The app adds a random suffix to the session names at each launch, so two
+teams can both have a "Developer".
+
+### Fresh sessions
+
+When an agent other than the lead completes a task, the app restarts it on a new session, so the next task does not
+carry the old context. If that task is reopened, the agent goes back to the session that completed it.
+
+### Models and roles
+
+The **Design** tab sets the lead's model and effort. Each agent uses its own model and effort if set, then its role's,
+then the lead's.
+
+The **Roles** tab holds the team's own roles. An agent follows its role's prompt, including later edits, unless
+**Override role prompt** is ticked on it. A role named Developer, QA or Reviewer replaces the built-in one. A role can
+also limit which MCP servers its agents load, from their next start.
+
+### Actions
+
+A prompt with optional fields (text, multiline text or checkbox). Write `{{key}}` in the prompt where a field's value
+goes. **▶** asks for the values and sends the result to the lead, which must be running.
+
+### Routines
+
+Prompts sent to the lead on a schedule: every so many minutes or hours, or at a set time on chosen days. They run only
+while the app and the lead are running. Missed runs are skipped.
+
+### Secrets
+
+Values are stored in the OS keychain (Secret Service on Linux, Credential Manager on Windows) and are never shown
+again in the app; `teams.json` holds only their names. Agents are told the names and fetch a value when they need it:
+
+```bash
+crewloom secret get NAME     # prints the value
+crewloom secret list         # prints the names
+```
+
+Each agent gets its own team's secrets. They are told never to write a value into the chat, files, commits or logs,
+but that is an instruction, not a barrier: only store what you would trust the team with. An exported team does not
+include the values.
+
+### Connection drops
+
+If the network or a VPN drops and cuts an agent's turn off, the app waits 20 seconds and tells the agent to continue.
+After three failures in a row it stops and leaves the agent to you.
+
+## Remote link
+
+A team can share work with Crewloom teams on other machines. One team is the **master** and holds the queue; the
+others are **workers**.
+
+1. On the master, open the **Remote link** tab, choose **Master**, then **Generate** and **Save token**.
+2. On each worker, choose **Worker**, enter the master's `host:port` and save the same token.
+3. To let the master start, stop and message a worker team, tick that option on the worker. It is off by default.
+
+The master's lead queues work when its own developers are busy. A started team with nothing left to do, the master's
+included, takes the next task, pushes it to a branch and reports back. If a worker disappears, its task returns to the
+queue after 10 minutes.
+
+Worker teams appear under the master's team in the team view, with their tasks and conversations, read-only. The
+master's lead can also list the worker teams, and start, stop and message those that allow it.
+
+**What it exposes:** while a team is set to Master and has a token, the app listens on port 7878 (configurable) on
+every network interface, even when the team is stopped. Every request and worker needs the token, which is kept in the
+OS keychain. The traffic is plain HTTP and WebSocket, **not encrypted**: the token, tasks and conversations can be
+read on the network. Anyone with the token can queue work that your agents will carry out. Use it only on a network
+you trust or through a VPN, and don't open the port to the internet.
+
+## What setup changes in Claude Code
+
+The app contains a small Claude Code mod and writes it to `~/.crewloom/mod` at every start. The wizard's mod step, or
+**Set up Claude** in the top bar, adds two variables to `env` in `~/.claude/settings.json`, after saving a backup as
+`settings.json.bak-crewloom` next to it:
+
+- `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` turns [agent teams](https://code.claude.com/docs/en/agent-teams) on.
+- `CLAUDE_CODE_PLUGIN_DIRS` gets `~/.crewloom/mod` added, which loads the mod in every session.
+
+Start a new Claude session afterwards.
+
+The mod also brings your teams to the Claude sessions you start in a terminal. A session started in a team's directory,
+or below it, receives the team's prompt, and the agents it spawns show in the team view. If several teams match, the
+closest directory wins; a team without a directory applies everywhere. Untick **Send at session start** in the Design
+tab to turn this off for a team.
 
 ## How it works
 
 | Piece | Role |
 |---|---|
-| `~/.crewloom/teams.json` | The teams. The app saves every edit to it right away. |
-| `mod/hooks/hooks.json` → `crewloom session-start` | A SessionStart hook. It picks the enabled team whose **Directory** holds the session's folder most closely (a team with no directory applies everywhere) and adds its prompt to Claude's context, on startup and after `/clear`. |
-| `mod/hooks/register.js` | A mod that rewrites `~/.crewloom/live/<session>.json` with the session's subagents and teammates (`$.agent.list()`) every 2 s and on each spawn. The app reads these files to colour the team view. |
+| `~/.crewloom/teams.json` | The teams, theme, layout and session history. |
+| `~/.crewloom/remote/` | The remote queue, on a master. |
+| `~/.claude/tasks/crewloom-<team>/` | The team's shared task list, in Claude Code's own format. |
+| `~/.claude/projects/` | Claude Code's transcripts, which History reads. |
+| `mod/hooks/hooks.json` | A SessionStart hook that runs `crewloom session-start`, which prints the team prompt for the session's folder. |
+| `mod/hooks/register.js` | Writes a terminal session's agents to `~/.crewloom/live/<session>.json` every 2 s, for the team view. |
 
-The prompt goes through a settings hook rather than the mod's `prompt.context` event because the built-in
-`sec-default` guard skips that event for user-installed mods.
+Each agent is a `claude -p` process that the app talks to over stream-json. Its system prompt holds the team rules, its
+role and the names of its teammates.
 
-Rebuild with `cargo install --path .` after changing the prompt template (`src/prompt.rs`), since the hook runs
-the installed binary.
+The usage limits come from the endpoint behind Claude Code's `/usage`. The app reads it every 90 seconds with `curl`
+and your Claude Code login.
+
+## Build from source
+
+You need Rust 1.95 or newer and Claude Code.
+
+### Linux
+
+You also need a C compiler, `pkg-config` and the D-Bus development files, for the keychain. On Debian and Ubuntu:
+
+```bash
+sudo apt-get install build-essential pkg-config libdbus-1-dev
+./install.sh
+```
+
+`./install.sh` installs `crewloom` in `~/.cargo/bin`, plus the desktop entry and icon. If the C compiler is missing it
+installs one through `sudo`, but not the other two packages.
+
+### Windows
+
+Use Rust's MSVC toolchain (rustup's default, which needs the Visual Studio C++ Build Tools) and install Git for
+Windows, whose Git Bash runs the mod's hook. Then:
+
+```powershell
+cargo install --path . --locked     # installs crewloom.exe in %USERPROFILE%\.cargo\bin
+crewloom
+```
+
+The setup wizard adds the Start Menu shortcut. To check the Windows build from Linux, run
+`rustup target add x86_64-pc-windows-gnu`, then `cargo check --target x86_64-pc-windows-gnu`.
+
+### After a change
+
+The menu entry, the `crewloom` command and the mod's hook all run the installed binary, not `target/`. Install again
+and restart the app, or you are still running the old code.
+
+### Publish a release
+
+Bump `version` in `Cargo.toml` and `Cargo.lock`, push to `master`, then start **Actions → Build → Run workflow**. It
+builds both binaries and publishes them as release `v<version>`. It stops right away if that release already exists.
+
+## Coming from Claude Factory
+
+Crewloom used to be called Claude Factory. On its first start, if `~/.claude-factory` exists and `~/.crewloom` does
+not, it moves your teams, history, task lists and secrets over and updates Claude's settings. `./install.sh` and the
+wizard's menu entry step remove the old menu entry and icon.
 
 ## Recommended
 
-- [nested-desktop-mcp](https://github.com/Simon-Duglet/nested-desktop-mcp): an MCP server that gives each agent its
-  own nested Xephyr desktop to drive without touching your mouse or keyboard. Crewloom gives every agent its own
-  display and shows a live thumbnail of it under the agent's node.
+- [nested-desktop-mcp](https://github.com/Simon-Duglet/nested-desktop-mcp) (Linux): an MCP server that gives each
+  agent its own nested Xephyr desktop to drive without touching your mouse or keyboard. Crewloom gives every agent its
+  own display and shows a live thumbnail of it under the agent's node. Untick **Desktop previews** in the top bar to
+  turn the thumbnails off.
 
 ## License
 
