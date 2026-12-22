@@ -1,5 +1,6 @@
 //! The worker teams a master shows: their graphs under the selected team's in the scene, a read-only view of a
 //! remote agent's conversation, and the start/stop/message commands a worker may allow.
+use crate::handoff::Sends;
 use crate::remote::{Command, RemoteSnapshot, Remotes};
 use crate::scene::{GroupHeader, NodeSpec, NodeState};
 use bevy_egui::egui;
@@ -190,8 +191,10 @@ pub fn panel(ui: &mut egui::Ui, remotes: Option<&Remotes>, selected: &mut String
         if entries.is_empty() {
             ui.weak("Nothing yet.");
         }
+        let mut sends = Sends::of(&entries);
+        sends.live = s.connected && s.running;
         for entry in &entries {
-            crate::chat_entry(ui, member, entry, "");
+            crate::chat_entry(ui, member, entry, "", &sends);
         }
         if s.members.iter().any(|m| m.name == member && m.busy) {
             ui.weak(format!("{member} is working…"));

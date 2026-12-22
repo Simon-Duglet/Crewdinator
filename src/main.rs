@@ -2,6 +2,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod attach;
+mod handoff;
 mod history;
 mod links;
 mod live;
@@ -29,6 +30,7 @@ use bevy::render::render_resource::BlendState;
 use bevy::window::{PrimaryWindow, WindowResolution};
 use bevy_egui::egui::{self, Color32, Key, KeyboardShortcut, LayerId, Modifiers, UiBuilder};
 use bevy_egui::{EguiContexts, EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
+use handoff::Sends;
 use runner::{Agent, Entry, Status};
 use scene::{NodeSpec, NodeState, SceneCamera, SceneInput, SceneOutput};
 use std::collections::HashMap;
@@ -240,6 +242,7 @@ struct Factory {
     /// When each enabled routine fires next, by (team, routine name, schedule) so an edit reschedules it.
     routine_next: HashMap<(String, String, team::Schedule), i64>,
     planner: sessions::Planner,
+    handoffs: handoff::Handoffs,
     secret_form: SecretForm,
     /// The action being created or edited in the Actions tab's dialog.
     action_edit: Option<ActionEdit>,
@@ -332,6 +335,7 @@ impl Factory {
             answers: HashMap::new(),
             routine_next: HashMap::new(),
             planner: sessions::Planner::default(),
+            handoffs: handoff::Handoffs::default(),
             secret_form: SecretForm::default(),
             action_edit: None,
             action_run: None,
@@ -373,6 +377,7 @@ impl Factory {
         let mut seats = sessions::seats(&self.running);
         self.board.refresh(&self.store.teams, self.selected, &seats, &self.tags);
         self.record_sessions();
+        self.handoffs.tick(&mut self.running, &self.tags, Instant::now(), Agent::registered);
         self.run_routines();
         // A message may have started a turn since.
         seats.iter_mut().for_each(|(k, s)| s.at_rest &= self.running[k].at_rest());
@@ -488,7 +493,7 @@ fn ui_system(
         ctx.set_theme(mode);
     }
     f.poll_live();
-    let delivered = route_messages(&f.running, &f.tags);
+    let delivered = f.handoffs.route_messages(&f.running, &f.tags, Instant::now(), Agent::registered);
     for ((team, _), agent) in &f.running {
         for text in agent.take_notifications() {
             os::notify(&format!("Crewloom: {team}"), &text, false);
@@ -897,7 +902,14 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
             }
         }
         View::Chat => {
-            let chat = Chat { running: &mut f.running, tags: &mut f.tags, chat_with: &mut f.chat_with, draft: &mut f.draft, attachments: &mut f.attachments };
+            let chat = Chat {
+                running: &mut f.running,
+                tags: &mut f.tags,
+                handoffs: &mut f.handoffs,
+                chat_with: &mut f.chat_with,
+                draft: &mut f.draft,
+                attachments: &mut f.attachments,
+            };
             chat_view(ui, team, chat, &mut f.history, &f.store.history, messages)
         }
     }
@@ -1884,6 +1896,7 @@ fn prompt_preview(ui: &mut egui::Ui, team: &Team) {
 struct Chat<'a> {
     running: &'a mut Running,
     tags: &'a mut HashMap<String, String>,
+    handoffs: &'a mut handoff::Handoffs,
     chat_with: &'a mut String,
     draft: &'a mut String,
     attachments: &'a mut Vec<std::path::PathBuf>,
@@ -1932,7 +1945,7 @@ fn usage_line(ui: &mut egui::Ui, team: &Team, running: &Running, chat_with: &str
 }
 
 fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryView, past: &[PastSession], messages: &mut Vec<(String, String)>) {
-    let Chat { running, tags, chat_with, draft, attachments } = chat;
+    let Chat { running, tags, handoffs, chat_with, draft, attachments } = chat;
     let team_running = running.keys().any(|(t, _)| *t == team.name);
     ui.horizontal(|ui| {
         if team_running {
@@ -2049,8 +2062,13 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
         .show(ui, |ui| {
             brighten_chat_text(ui);
             keep_label_selection(ui, |ui| {
-                for entry in agent.entries() {
-                    chat_entry(ui, &key.1, &entry, tags.get(&team.name).map_or("", |t| t.as_str()));
+                let entries = agent.entries();
+                let sends = Sends::of(&entries);
+                for entry in &entries {
+                    chat_entry(ui, &key.1, entry, tags.get(&team.name).map_or("", |t| t.as_str()), &sends);
+                    if let Entry::Send(attempt) = entry {
+                        handoffs.retry_button(ui, agent, &key.1, attempt, &sends);
+                    }
                 }
             });
             if agent.status() == Status::Working {
@@ -2224,27 +2242,6 @@ fn skill_popup(ui: &mut egui::Ui, input: &egui::Response, draft: &mut String, mu
     input.request_focus();
 }
 
-/// Copies each SendMessage an agent made into the recipient's chat, when the recipient is one of ours, and
-/// returns them as (team, from, to) for the scene to animate.
-/// A reply is addressed to the sender's inbox socket (`uds:/…/<pid>.sock`) rather than its name.
-fn route_messages(running: &Running, tags: &HashMap<String, String>) -> Vec<(String, String, String)> {
-    let mut delivered = Vec::new();
-    for ((team, from), agent) in running {
-        for (to, text) in agent.take_outbox() {
-            let to = tags.get(team).map_or(to.clone(), |tag| untag(&to, tag));
-            let pid = to.strip_suffix(".sock").and_then(|p| p.rsplit(os::is_sep).next()).and_then(|p| p.parse::<u32>().ok());
-            let target = running.get_key_value(&(team.clone(), to.clone())).or_else(|| {
-                running.iter().find(|((t, _), a)| t == team && Some(a.pid()) == pid)
-            });
-            if let Some(((_, to_name), target)) = target {
-                target.note_incoming(from, &text);
-                delivered.push((team.clone(), from.clone(), to_name.clone()));
-            }
-        }
-    }
-    delivered
-}
-
 /// Session names must be unique on the machine: a leftover session or another team's "Developer 1" would
 /// make SendMessage ambiguous, so every launch gets its own suffix.
 fn new_tag() -> String {
@@ -2348,8 +2345,10 @@ fn history_view(
                 ui.weak("Nothing to show: the transcript is empty or unreadable.");
             }
             keep_label_selection(ui, |ui| {
+                let mut sends = Sends::of(entries);
+                sends.live = live;
                 for entry in entries {
-                    chat_entry(ui, agent, entry, "");
+                    chat_entry(ui, agent, entry, "", &sends);
                 }
             });
         });
@@ -2428,7 +2427,7 @@ fn you_color(ui: &egui::Ui) -> Color32 {
     ui.visuals().hyperlink_color
 }
 
-fn chat_entry(ui: &mut egui::Ui, agent: &str, entry: &Entry, tag: &str) {
+fn chat_entry(ui: &mut egui::Ui, agent: &str, entry: &Entry, tag: &str, sends: &Sends) {
     if let Entry::User(text) = entry {
         let clean = if tag.is_empty() { text.clone() } else { untag(text, tag) };
         ui.add_space(4.0);
@@ -2441,6 +2440,10 @@ fn chat_entry(ui: &mut egui::Ui, agent: &str, entry: &Entry, tag: &str) {
     }
     // Agents write each other's tagged session names; the user only knows the plain ones.
     let clean = |t: &str| if tag.is_empty() { t.to_string() } else { untag(t, tag) };
+    let tool = |ui: &mut egui::Ui, t: &str| {
+        let weak = ui.visuals().weak_text_color();
+        copy_menu(links::label(ui, &format!("  ⚙ {}", clean(t)), Some(weak)), clean(t));
+    };
     let (who, color, text) = match entry {
         Entry::User(t) => ("You", you_color(ui), t.as_str()),
         Entry::Incoming { from, text } => {
@@ -2450,11 +2453,10 @@ fn chat_entry(ui: &mut egui::Ui, agent: &str, entry: &Entry, tag: &str) {
             return;
         }
         Entry::Assistant(t) => (agent, state_color(ui, NodeState::Working), t.as_str()),
-        Entry::Tool(t) => {
-            let weak = ui.visuals().weak_text_color();
-            copy_menu(links::label(ui, &format!("  ⚙ {}", clean(t)), Some(weak)), clean(t));
-            return;
-        }
+        Entry::Tool(t) => return tool(ui, t),
+        Entry::Send(attempt) => return handoff::show(ui, attempt, sends, &clean),
+        Entry::Outcome(o) if sends.draws(o) => return,
+        Entry::Outcome(o) => return tool(ui, &o.summary()),
         Entry::Error(t) => ("Error", state_color(ui, NodeState::Failed), t.as_str()),
     };
     ui.add_space(4.0);
@@ -2578,7 +2580,7 @@ mod tests {
 
     /// Every non-ASCII character in the string literals of the files that build UI text, skipping comment lines.
     fn ui_symbols() -> Vec<char> {
-        let sources = [include_str!("main.rs"), include_str!("runner.rs"), include_str!("history.rs"), include_str!("markdown.rs"), include_str!("sessions.rs"), include_str!("tasks.rs")];
+        let sources = [include_str!("main.rs"), include_str!("runner.rs"), include_str!("history.rs"), include_str!("markdown.rs"), include_str!("sessions.rs"), include_str!("tasks.rs"), include_str!("handoff.rs")];
         let mut symbols: Vec<char> = sources
             .iter()
             .flat_map(|s| s.lines())
@@ -2733,7 +2735,7 @@ mod tests {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     super::keep_label_selection(ui, |ui| {
                         for m in &self.messages {
-                            super::chat_entry(ui, "Dev", &super::Entry::Assistant(m.clone()), "");
+                            super::chat_entry(ui, "Dev", &super::Entry::Assistant(m.clone()), "", &Default::default());
                         }
                     });
                 });

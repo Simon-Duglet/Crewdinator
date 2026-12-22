@@ -1161,7 +1161,15 @@ fn members_of(team: &Team, running: &crate::Running) -> Vec<RemoteMember> {
             let busy = agent.is_some_and(|a| matches!(a.status(), Status::Working | Status::Starting));
             let activity = match agent {
                 None => "stopped".into(),
-                Some(a) if busy => a.entries().iter().rev().find_map(|e| if let Entry::Tool(t) = e { Some(t.clone()) } else { None }).unwrap_or_else(|| a.status().label().into()),
+                Some(a) if busy => {
+                    let entries = a.entries();
+                    let tool = entries.iter().rev().find_map(|e| match e {
+                        Entry::Tool(t) => Some(t.clone()),
+                        Entry::Send(a) => Some(a.summary()),
+                        _ => None,
+                    });
+                    tool.unwrap_or_else(|| a.status().label().into())
+                }
                 Some(a) => a.status().label().into(),
             };
             RemoteMember { name, role, busy, activity }

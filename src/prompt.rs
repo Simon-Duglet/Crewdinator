@@ -109,7 +109,8 @@ pub fn render_lead(team: &Team, tag: &str) -> String {
          (TaskUpdate its status back to `pending` and add what to change to its description), then message the \
          teammate. The app puts the teammate back on the session that completed the task, so it keeps that \
          context, and points it at the task. The restart takes a few seconds: if SendMessage says the teammate \
-         is not reachable, wait a few seconds (`sleep 5` in Bash) and send it again.\n\n\
+         is not reachable, call ListAgents and send it again only once it lists the teammate's exact name. If it \
+         does not, end your turn: the app tells you when the teammate is ready.\n\n\
          ## Notifications\n\
          When an event matches a notification rule in the team rules (for example \"notify me when a PR is \
          created\"), call the PushNotification tool (load it with ToolSearch if it is deferred) with a one-line \
@@ -200,6 +201,7 @@ mod tests {
         assert!(lead.contains("You are the team lead"));
         assert!(lead.contains("Shared task list") && text.contains("Shared task list"));
         assert!(lead.contains("reopen that same task first") && !text.contains("reopen that same task"));
+        assert!(lead.contains("call ListAgents and send it again only once") && !lead.contains("sleep"));
         assert!(lead.contains("PushNotification") && !text.contains("PushNotification"));
         assert!(lead.contains("AskUserQuestion") && !text.contains("AskUserQuestion"));
         assert!(lead.contains("- **Alice**: Developer") && lead.contains("- **Bob**: QA"));

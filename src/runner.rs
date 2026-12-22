@@ -1,6 +1,11 @@
+use crate::handoff::{self, Asked, Attempt, Outcome, SendState};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Stdio};
+#[cfg(windows)]
+use std::process::Child;
+use std::process::Stdio;
 use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
@@ -15,8 +20,9 @@ pub const AGENT_ENV: &str = "CREWLOOM_AGENT";
 const LEGACY_AGENT_ENV: &str = "CLAUDE_FACTORY_AGENT=1";
 
 /// Serialized for the remote link, which streams a worker's conversations to the master.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+/// `remote = "Self"` makes the derived code plain functions, which the impls below use for all but messages.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self", tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum Entry {
     /// What the user typed in the app.
     User(String),
@@ -25,6 +31,36 @@ pub enum Entry {
     Assistant(String),
     Tool(String),
     Error(String),
+    /// A SendMessage the agent made. What became of it is a later `Outcome`.
+    #[serde(skip)]
+    Send(Attempt),
+    #[serde(skip)]
+    Outcome(Outcome),
+}
+
+/// Messages travel as the tool line an older peer shows for them, with the rest beside it, which it ignores.
+impl Serialize for Entry {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Entry::Send(a) => json!({ "kind": "tool", "data": a.summary(), "send": a }).serialize(to),
+            Entry::Outcome(o) => json!({ "kind": "tool", "data": o.summary(), "outcome": o }).serialize(to),
+            plain => Entry::serialize(plain, to),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(from)?;
+        // One this version cannot read stays the tool line it also is.
+        if let Ok(a) = Attempt::deserialize(&v["send"]) {
+            return Ok(Entry::Send(a));
+        }
+        if let Ok(o) = Outcome::deserialize(&v["outcome"]) {
+            return Ok(Entry::Outcome(o));
+        }
+        Entry::deserialize(v).map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +102,15 @@ pub const THUMB_WIDTH: u32 = 160;
 #[cfg(unix)]
 const THUMB_OVERSAMPLE: u32 = 2;
 
+/// The session name of every process the app started, stopped ones included.
+static NAMES: Mutex<BTreeMap<u32, String>> = Mutex::new(BTreeMap::new());
+
+/// The name of our session behind an inbox socket (`uds:/…/<pid>.sock`), which is how a reply addresses its sender.
+fn session_at(to: &str) -> Option<String> {
+    let pid = to.strip_suffix(".sock")?.rsplit(crate::os::is_sep).next()?.parse().ok()?;
+    NAMES.lock().unwrap().get(&pid).cloned()
+}
+
 #[derive(Default)]
 struct Shared {
     /// Between the agent's start_desktop and stop_desktop calls.
@@ -73,14 +118,16 @@ struct Shared {
     thumbnail: Option<Arc<Thumbnail>>,
     entries: Vec<Entry>,
     status: Option<Status>,
-    /// SendMessage calls this agent made, as (to, message), until the app routes them.
-    outbox: Vec<(String, String)>,
+    /// Messages this agent sent, and those Claude could not send, until the app routes them.
+    outbox: (Vec<Attempt>, Vec<Attempt>),
+    /// The messages the app asked this agent to send again.
+    asked: Vec<Asked>,
     /// PushNotification messages this agent sent, until the app shows them.
     notifications: Vec<String>,
     /// AskUserQuestion calls waiting for the user's answer, oldest first.
     questions: Vec<Question>,
     /// Here rather than on Agent so the reader thread can answer permission requests.
-    stdin: Option<ChildStdin>,
+    stdin: Option<Box<dyn Write + Send>>,
     /// Slash commands (skills included) the session accepts, as (name, description).
     commands: Vec<(String, String)>,
     /// Claude's id for this conversation, from the first event that carries it.
@@ -181,7 +228,9 @@ pub struct Launch<'a> {
 
 /// One teammate: a long-lived `claude -p` session the app talks to over stream-json.
 pub struct Agent {
-    child: Child,
+    pid: u32,
+    /// The session name it was started with.
+    name: String,
     shared: Arc<Mutex<Shared>>,
     /// The agent's NESTED_DISPLAY, to stop a Xephyr that outlives the agent.
     #[cfg(unix)]
@@ -190,6 +239,9 @@ pub struct Agent {
     /// Never read: it is kept only for its Drop, which stops the agent.
     #[cfg(windows)]
     _job: Job,
+    /// Has no process behind it, only a made-up pid.
+    #[cfg(test)]
+    fake: bool,
 }
 
 impl Agent {
@@ -247,6 +299,7 @@ impl Agent {
             }
         }
         let mut child = cmd.spawn()?;
+        NAMES.lock().unwrap().insert(child.id(), launch.name.into());
         #[cfg(unix)]
         record(child.id(), &display);
         #[cfg(windows)]
@@ -265,9 +318,7 @@ impl Agent {
                     r();
                 }
             }
-            let mut s = s.lock().unwrap();
-            s.status = Some(Status::Exited);
-            s.desktop = false;
+            ended(&mut s.lock().unwrap());
             r();
         });
 
@@ -298,11 +349,18 @@ impl Agent {
             let req = json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize" } });
             let _ = writeln!(w, "{req}").and_then(|_| w.flush());
         }
-        shared.lock().unwrap().stdin = stdin;
-        #[cfg(unix)]
-        return Ok(Self { child, shared, display });
-        #[cfg(windows)]
-        return Ok(Self { child, shared, _job: job });
+        shared.lock().unwrap().stdin = stdin.map(|w| Box::new(w) as _);
+        Ok(Self {
+            pid: child.id(),
+            name: launch.name.into(),
+            shared,
+            #[cfg(unix)]
+            display,
+            #[cfg(windows)]
+            _job: job,
+            #[cfg(test)]
+            fake: false,
+        })
     }
 
     pub fn send(&mut self, text: &str, files: &[std::path::PathBuf]) {
@@ -351,7 +409,8 @@ impl Agent {
     }
 
     /// Puts a resumed session's earlier conversation above what the agent says from now on.
-    pub fn preload(&self, earlier: Vec<Entry>) {
+    pub fn preload(&self, mut earlier: Vec<Entry>) {
+        handoff::unconfirm(&mut earlier, SESSION_ENDED);
         let mut shared = self.shared.lock().unwrap();
         let later = std::mem::replace(&mut shared.entries, earlier);
         shared.entries.extend(later);
@@ -361,14 +420,46 @@ impl Agent {
         self.shared.lock().unwrap().commands.clone()
     }
 
-    /// Claude names a session's inbox socket after its process id, which is how a reply addresses an unnamed sender.
+    #[cfg(test)]
     pub fn pid(&self) -> u32 {
-        self.child.id()
+        self.pid
     }
 
-    /// Takes the messages this agent sent to teammates since the last call.
-    pub fn take_outbox(&self) -> Vec<(String, String)> {
+    /// Whether Claude lists the session under its name, which is when teammates can message it.
+    pub fn registered(&self) -> bool {
+        let sessions = dirs::home_dir().map(|h| h.join(".claude/sessions"));
+        self.status() != Status::Exited && sessions.is_some_and(|dir| registered_in(&dir, self.pid, &self.name))
+    }
+
+    /// Takes the messages to teammates Claude reported as sent since the last call, and those it could not send.
+    pub fn take_outbox(&self) -> (Vec<Attempt>, Vec<Attempt>) {
         std::mem::take(&mut self.shared.lock().unwrap().outbox)
+    }
+
+    /// `handoff::unsent` of this agent's log.
+    pub fn unsent(&self) -> Vec<Attempt> {
+        handoff::unsent(&self.shared.lock().unwrap().entries)
+    }
+
+    /// Sends `text`, which asks for the attempt `id` to be sent again to `to`.
+    pub fn ask_again(&mut self, id: &str, to: &str, text: &str) {
+        {
+            let mut shared = self.shared.lock().unwrap();
+            // Each request can take a turn, after the one under way and those asked before.
+            let before = shared.asked.iter().map(|q| q.turns).max().unwrap_or((shared.status == Some(Status::Working)) as u8);
+            shared.asked.push(Asked { id: id.into(), to: to.into(), turns: before.saturating_add(1) });
+        }
+        self.send(text, &[]);
+    }
+
+    /// The ids of the attempts this agent was asked to send again and has not yet.
+    pub fn asked(&self) -> Vec<String> {
+        self.shared.lock().unwrap().asked.iter().map(|q| q.id.clone()).collect()
+    }
+
+    /// Adds a line from the app to the chat.
+    pub fn note(&self, text: String) {
+        self.shared.lock().unwrap().entries.push(Entry::Tool(text));
     }
 
     /// Takes the PushNotification messages this agent sent since the last call.
@@ -384,10 +475,16 @@ impl Agent {
         out
     }
 
-    /// Done with its turn, not waiting on a background task or on the user: safe to restart.
+    /// Done with its turn, not waiting on a background task or on the user, and no message of it under way: safe to
+    /// restart.
     pub fn at_rest(&self) -> bool {
         let shared = self.shared.lock().unwrap();
-        shared.status() == Status::Idle && shared.questions.is_empty() && shared.retry_at.is_none()
+        shared.status() == Status::Idle
+            && shared.questions.is_empty()
+            && shared.retry_at.is_none()
+            && shared.outbox.0.is_empty()
+            && shared.outbox.1.is_empty()
+            && handoff::Sends::of(&shared.entries).pending().next().is_none()
     }
 
     /// Answers a pending question; `answers` maps each question's text to the chosen label(s) or the user's own text.
@@ -407,13 +504,45 @@ impl Agent {
     }
 }
 
+#[cfg(test)]
+impl Agent {
+    /// An agent without a process, for tests: `replay` stands in for what `claude` prints.
+    pub fn fake(pid: u32, name: &str) -> Self {
+        let shared = Shared { status: Some(Status::Idle), stdin: Some(Box::new(std::io::sink())), ..Default::default() };
+        NAMES.lock().unwrap().insert(pid, name.into());
+        Self {
+            pid,
+            name: name.into(),
+            shared: Arc::new(Mutex::new(shared)),
+            #[cfg(unix)]
+            display: String::new(),
+            #[cfg(windows)]
+            _job: Job(0),
+            fake: true,
+        }
+    }
+
+    /// Takes one line of the session's output; None is its end.
+    pub fn replay(&self, line: Option<&str>) {
+        let mut shared = self.shared.lock().unwrap();
+        match line {
+            Some(line) => apply(&mut shared, &serde_json::from_str(line).unwrap()),
+            None => ended(&mut shared),
+        }
+    }
+}
+
 impl Drop for Agent {
     fn drop(&mut self) {
         self.shared.lock().unwrap().stdin.take();
+        #[cfg(test)]
+        if self.fake {
+            return;
+        }
         #[cfg(unix)]
         {
             // TERM the whole group now; the grace period and the KILL run off the UI thread.
-            let (pid, display) = (self.child.id(), std::mem::take(&mut self.display));
+            let (pid, display) = (self.pid, std::mem::take(&mut self.display));
             signal_group(pid, libc::SIGTERM);
             thread::spawn(move || {
                 stop_group(pid, &display);
@@ -422,6 +551,14 @@ impl Drop for Agent {
         }
         // Windows: `_job` stops the agent when it drops, right after this.
     }
+}
+
+/// Whether `dir`, Claude's session registry, has process `pid` as a session called `name` that can be messaged.
+fn registered_in(dir: &std::path::Path, pid: u32, name: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(format!("{pid}.json"))) else { return false };
+    let Ok(session) = serde_json::from_str::<Value>(&text) else { return false };
+    let socket = session["messagingSocketPath"].as_str();
+    session["name"] == name && (cfg!(windows) || socket.is_some_and(|s| std::path::Path::new(s).exists()))
 }
 
 /// A Job Object that kills every process in it when its last handle closes: on `stop`, or when the app exits or
@@ -626,6 +763,15 @@ impl Shared {
     }
 }
 
+const SESSION_ENDED: &str = "The session ended before Claude said whether it was sent.";
+
+/// The session's output closed: nothing more comes from it.
+fn ended(shared: &mut Shared) {
+    shared.status = Some(Status::Exited);
+    shared.desktop = false;
+    handoff::unconfirm(&mut shared.entries, SESSION_ENDED);
+}
+
 fn apply(shared: &mut Shared, event: &Value) {
     // The first event (startup hooks, title) means the process is up; `init` itself only comes with the first turn.
     if shared.status == Some(Status::Starting) {
@@ -652,19 +798,19 @@ fn apply(shared: &mut Shared, event: &Value) {
                         if let Some(id) = block["id"].as_str() {
                             shared.running_tools.insert(id.into());
                         }
-                        shared.entries.push(Entry::Tool(tool_summary(block)));
+                        match Attempt::of(shared.session_id.as_deref().unwrap_or(""), block) {
+                            Some(mut attempt) => {
+                                attempt.to = session_at(&attempt.to).unwrap_or(attempt.to);
+                                handoff::add(&mut shared.entries, attempt, &mut shared.asked);
+                            }
+                            None => shared.entries.push(Entry::Tool(tool_summary(block))),
+                        }
                         match block["name"].as_str() {
                             Some("mcp__nested-desktop__start_desktop") => shared.desktop = true,
                             Some("mcp__nested-desktop__stop_desktop") => shared.desktop = false,
                             _ => {}
                         }
-                        let input = &block["input"];
-                        if let (Some("SendMessage"), Some(to), Some(text)) =
-                            (block["name"].as_str(), input["to"].as_str(), input["message"].as_str())
-                        {
-                            shared.outbox.push((to.into(), text.into()));
-                        }
-                        if let (Some("PushNotification"), Some(text)) = (block["name"].as_str(), input["message"].as_str()) {
+                        if let (Some("PushNotification"), Some(text)) = (block["name"].as_str(), block["input"]["message"].as_str()) {
                             shared.notifications.push(text.into());
                         }
                     }
@@ -678,6 +824,13 @@ fn apply(shared: &mut Shared, event: &Value) {
             Value::Array(blocks) => {
                 for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
                     shared.running_tools.remove(b["tool_use_id"].as_str().unwrap_or(""));
+                }
+                for (attempt, state) in handoff::settle(&mut shared.entries, shared.session_id.as_deref().unwrap_or(""), event) {
+                    match state {
+                        SendState::Sent => shared.outbox.0.push(attempt),
+                        SendState::Failed => shared.outbox.1.push(attempt),
+                        SendState::Unconfirmed => {}
+                    }
                 }
                 for b in blocks.iter().filter(|b| b["type"] == "text") {
                     let text = b["text"].as_str().unwrap_or("").into();
@@ -720,6 +873,11 @@ fn apply(shared: &mut Shared, event: &Value) {
             }
             shared.status = Some(Status::Idle);
             shared.running_tools.clear();
+            handoff::unconfirm(&mut shared.entries, "The turn ended before Claude said whether it was sent.");
+            shared.asked.retain_mut(|q| {
+                q.turns -= 1;
+                q.turns > 0
+            });
             let interrupted = std::mem::take(&mut shared.interrupted);
             let why = event["result"].as_str().or(event["subtype"].as_str()).unwrap_or("error").to_string();
             let failed = event["is_error"] == true;
@@ -865,7 +1023,7 @@ mod tests {
         apply(&mut s, &json!({"type":"user","message":{"content":[{"type":"tool_result","content":"x"}]}}));
         apply(&mut s, &json!({"type":"assistant","message":{"content":[
             {"type":"tool_use","name":"Bash","input":{"command":"cargo build\nmore"}},
-            {"type":"tool_use","name":"SendMessage","input":{"to":"Bob","message":"please test"}},
+            {"type":"tool_use","id":"m1","name":"SendMessage","input":{"to":"Bob","message":"please test"}},
             {"type":"tool_use","name":"PushNotification","input":{"message":"PR #12 opened"}},
             {"type":"text","text":"done"}]}}));
         assert!(s.status == Some(Status::Working));
@@ -887,10 +1045,12 @@ mod tests {
                 Entry::Incoming { text, .. } => format!("in:{text}"),
                 Entry::Tool(t) => format!("tool:{t}"),
                 Entry::Assistant(t) => format!("out:{t}"),
+                Entry::Send(a) => format!("send:{}", a.to),
+                Entry::Outcome(o) => format!("{:?}:{}", o.state, o.to),
                 _ => "other".into(),
             })
             .collect();
-        assert_eq!(shown, ["in:ping from Bob", "tool:Bash: cargo build", "tool:SendMessage: Bob", "tool:PushNotification: PR #12 opened", "out:done"]);
+        assert_eq!(shown, ["in:ping from Bob", "tool:Bash: cargo build", "send:Bob", "tool:PushNotification: PR #12 opened", "out:done", "Unconfirmed:Bob"]);
         assert_eq!(s.notifications, ["PR #12 opened"]);
 
         let ask = |id: &str, tool: &str| json!({"type":"control_request","request_id":id,
@@ -901,7 +1061,70 @@ mod tests {
         apply(&mut s, &json!({"type":"control_cancel_request","request_id":"q1"}));
         let ids: Vec<&str> = s.questions.iter().map(|q| q.request_id.as_str()).collect();
         assert_eq!(ids, ["q2"]);
-        assert_eq!(s.outbox, [("Bob".to_string(), "please test".to_string())]);
+    }
+
+    #[test]
+    fn a_session_is_registered_once_listed_under_its_name_with_its_socket() {
+        let dir = std::env::temp_dir().join(format!("crewloom-registry-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("7.sock");
+        let list = |name: &str| std::fs::write(dir.join("7.json"), json!({"pid":7,"name":name,"messagingSocketPath":socket}).to_string()).unwrap();
+        assert!(!registered_in(&dir, 7, "Bob-ab12"), "no file yet");
+        std::fs::write(dir.join("7.json"), "{\"pid\":7,\"na").unwrap();
+        assert!(!registered_in(&dir, 7, "Bob-ab12"), "half written");
+        list("Bob-ab12");
+        assert_eq!(registered_in(&dir, 7, "Bob-ab12"), cfg!(windows), "no socket yet");
+        std::fs::write(&socket, "").unwrap();
+        assert!(registered_in(&dir, 7, "Bob-ab12"));
+        assert!(!registered_in(&dir, 7, "Bob-71d1") && !registered_in(&dir, 8, "Bob-ab12"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `Entry` as versions up to 0.2.1 have it.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+    enum OldEntry {
+        User(String),
+        Incoming { from: String, text: String },
+        Assistant(String),
+        Tool(String),
+        Error(String),
+    }
+
+    #[test]
+    fn old_and_new_peers_read_each_other_s_entries() {
+        let attempt = Attempt { session: "s".into(), id: "m2".into(), to: "Bob".into(), text: "please test".into(), retry_of: Some("m1".into()) };
+        let outcome = |state, detail: &str| Entry::Outcome(Outcome { session: "s".into(), id: "m2".into(), to: "Bob".into(), state, detail: detail.into() });
+        let new = [
+            Entry::User("hi".into()),
+            Entry::Incoming { from: "Lead".into(), text: "go".into() },
+            Entry::Assistant("ok".into()),
+            Entry::Tool("Bash: ls".into()),
+            Entry::Error("no".into()),
+            Entry::Send(attempt),
+            outcome(SendState::Sent, ""),
+            outcome(SendState::Failed, "No agent named 'Bob' is reachable.\nUse ListAgents."),
+        ];
+        let wire = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<Entry>>(&wire).unwrap(), new);
+        let old = [
+            OldEntry::User("hi".into()),
+            OldEntry::Incoming { from: "Lead".into(), text: "go".into() },
+            OldEntry::Assistant("ok".into()),
+            OldEntry::Tool("Bash: ls".into()),
+            OldEntry::Error("no".into()),
+            OldEntry::Tool("SendMessage: Bob".into()),
+            OldEntry::Tool("Message to Bob: sent".into()),
+            OldEntry::Tool("Message to Bob: not sent. No agent named 'Bob' is reachable.".into()),
+        ];
+        assert_eq!(serde_json::from_str::<Vec<OldEntry>>(&wire).unwrap(), old);
+        // What an old worker sends reads as the same tool lines here.
+        let back: Vec<Entry> = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert_eq!(back[..5], new[..5]);
+        assert_eq!(back[5], Entry::Tool("SendMessage: Bob".into()));
+        // A state added by a later version is still a line.
+        let later = r#"{"kind":"tool","data":"Message to Bob: read","outcome":{"session":"s","id":"m2","to":"Bob","state":"read","detail":""}}"#;
+        assert_eq!(serde_json::from_str::<Entry>(later).unwrap(), Entry::Tool("Message to Bob: read".into()));
     }
 
     #[test]

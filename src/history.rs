@@ -1,8 +1,10 @@
 //! Past agent conversations, read back from the transcripts Claude Code keeps in
 //! `~/.claude/projects/<encoded cwd>/<session id>.jsonl`.
 
+use crate::handoff::{self, Attempt};
 use crate::runner::{Entry, tool_summary};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -95,7 +97,27 @@ pub fn summarize(path: &Path) -> Option<(String, Summary)> {
 /// The whole conversation, for the read-only view and to show again when the session is resumed.
 pub fn load(path: &Path) -> Vec<Entry> {
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
-    text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).flat_map(|e| entries_of(&e)).collect()
+    let (mut log, mut names) = (Vec::new(), HashMap::new());
+    text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).for_each(|e| append(&mut log, &mut names, &e));
+    log
+}
+
+/// `names` keeps the session name behind each address a message came from: a reply may use the address.
+fn append(log: &mut Vec<Entry>, names: &mut HashMap<String, String>, event: &Value) {
+    // A message that came during a turn is only queued in the transcript, not a user event.
+    if let Some((address, name)) = [&event["message"]["content"], &event["content"]].iter().find_map(|t| sender(t.as_str()?)) {
+        names.insert(address.into(), name.into());
+    }
+    for entry in entries_of(event) {
+        match entry {
+            Entry::Send(mut attempt) => {
+                attempt.to = names.get(&attempt.to).cloned().unwrap_or(attempt.to);
+                handoff::add(log, attempt, &mut Vec::new());
+            }
+            entry => log.push(entry),
+        }
+    }
+    handoff::settle(log, event["sessionId"].as_str().unwrap_or(""), event);
 }
 
 /// One line, at most 100 characters.
@@ -128,7 +150,10 @@ fn entries_of(event: &Value) -> Vec<Entry> {
             .flatten()
             .filter_map(|b| match b["type"].as_str() {
                 Some("text") => Some(Entry::Assistant(b["text"].as_str().unwrap_or("").into())),
-                Some("tool_use") => Some(Entry::Tool(tool_summary(b))),
+                Some("tool_use") => {
+                    let attempt = Attempt::of(event["sessionId"].as_str().unwrap_or(""), b);
+                    Some(attempt.map_or_else(|| Entry::Tool(tool_summary(b)), Entry::Send))
+                }
                 _ => None,
             })
             .collect(),
@@ -142,11 +167,19 @@ fn cross_session(text: &str) -> Option<Entry> {
     let tag = &text[start..];
     let body_start = tag.find('>')? + 1;
     let body = &tag[body_start..tag.find("</cross-session-message>").unwrap_or(tag.len())];
-    let from = tag[..body_start]
-        .split_once("from-name=\"")
-        .and_then(|(_, rest)| rest.split_once('"'))
-        .map_or("another session", |(name, _)| untag(name));
+    let from = attribute(&tag[..body_start], "from-name").map_or("another session", untag);
     Some(Entry::Incoming { from: from.into(), text: body.trim().into() })
+}
+
+/// The address and session name a teammate's message came from.
+fn sender(text: &str) -> Option<(&str, &str)> {
+    let tag = text[text.find("<cross-session-message")?..].split('>').next()?;
+    Some((attribute(tag, "from")?, attribute(tag, "from-name")?))
+}
+
+fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let (_, rest) = tag.split_once(&format!(" {name}=\""))?;
+    Some(rest.split_once('"')?.0)
 }
 
 /// "2026-11-10T19:08:25.553Z" (UTC) → Unix seconds.
@@ -194,9 +227,54 @@ mod tests {
                 Entry::Assistant(t) => format!("out:{t}"),
                 Entry::Tool(t) => format!("tool:{t}"),
                 Entry::Error(t) => format!("err:{t}"),
+                other => format!("{other:?}"),
             })
             .collect();
         assert_eq!(shown, ["you:build it", "Lead:Task #3", "tool:Bash: ls", "out:done"]);
+    }
+
+    #[test]
+    fn transcripts_show_what_became_of_each_message() {
+        use crate::handoff::SendState::{Failed, Sent};
+        let call = |id: &str| json!({"type":"assistant","sessionId":"s","message":{"content":[
+            {"type":"tool_use","id":id,"name":"SendMessage","input":{"to":"Bob-ab12","message":"test it"}}]}});
+        let result = |id: &str, content: Value| json!({"type":"user","sessionId":"s","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":content}]}});
+        let events = [
+            call("m1"),
+            result("m1", json!([{"type":"text","text":"{\"success\":false,\"message\":\"No agent named 'Bob-ab12' is reachable.\"}"}])),
+            call("m2"),
+            result("m2", json!("{\"success\":true,\"message\":\"ok\"}")),
+            call("m3"),
+        ];
+        let (mut log, mut names) = (Vec::new(), HashMap::new());
+        events.iter().for_each(|e| append(&mut log, &mut names, e));
+        let shown: Vec<_> = log
+            .iter()
+            .map(|e| match e {
+                Entry::Send(a) => (a.id.as_str(), a.retry_of.as_deref(), None),
+                Entry::Outcome(o) => (o.id.as_str(), None, Some(o.state)),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(shown, [("m1", None, None), ("m1", None, Some(Failed)), ("m2", Some("m1"), None), ("m2", None, Some(Sent)), ("m3", None, None)]);
+    }
+
+    #[test]
+    fn a_reply_to_an_address_shows_the_name_behind_it() {
+        let from = |pid: u32, name: &str| format!("<cross-session-message from=\"uds:/x/{pid}.sock\" from-name=\"{name}\">\nhi\n</cross-session-message>");
+        let reply = |to: &str| json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":to,"name":"SendMessage","input":{"to":to,"message":"ok"}}]}});
+        let events = [
+            json!({"type":"user","isMeta":true,"message":{"content":from(1, "Bob-ab12")}}),
+            // Came during a turn.
+            json!({"type":"queue-operation","content":from(2, "Alice-ab12")}),
+            reply("uds:/x/1.sock"),
+            reply("uds:/x/2.sock"),
+            reply("uds:/x/3.sock"),
+        ];
+        let (mut log, mut names) = (Vec::new(), HashMap::new());
+        events.iter().for_each(|e| append(&mut log, &mut names, e));
+        let to: Vec<&str> = log.iter().filter_map(|e| if let Entry::Send(a) = e { Some(a.to.as_str()) } else { None }).collect();
+        assert_eq!(to, ["Bob-ab12", "Alice-ab12", "uds:/x/3.sock"]);
     }
 
     #[test]

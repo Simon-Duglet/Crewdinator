@@ -60,7 +60,7 @@ Teams are saved as you edit them. **Export…** and **Import team…** move a te
 
 - **Teams** (left): your teams, and your Claude usage limits at the bottom.
 - **Team view** (middle): one node per agent, blue while starting, green while working, amber when idle, red when
-  stopped. A node shows the task its agent is on, and messages fly along the links. Click a node to chat with that
+  stopped. A node shows the task its agent is on, and sent messages fly along the links. Click a node to chat with that
   agent, scroll to zoom, drag to move. Right-click to add, copy or remove agents, or on empty space to change the
   **Theme**: Starfield, Fireflies, Snowfall, Ember or Daylight, which recolours the whole app.
 - **Details**: the Design, Roles, Actions, Routines, Secrets, Remote link and Chat tabs. The **Agents** and prompt
@@ -86,6 +86,10 @@ it has none). Give the lead the work, or talk to any agent directly from its own
 - When an agent asks you a question, a card with its choices and an **Other** field appears over the team view, along
   with a desktop notification.
 - To be notified of events, say so in the team rules, for example "Notify me when a PR is created."
+- A message from one agent to another shows in the sender's chat as sending, sent, not sent or not confirmed. It
+  appears in the other agent's chat once Claude reports it as sent, which does not mean it was read. **Retry** asks the
+  sender to send a failed one again once the other agent is ready; the app does so by itself when the message failed
+  because that agent was restarting. One that is not confirmed may have arrived, so it is only sent again if you ask.
 - Under the agent tabs, the chat shows the tokens and cost of the selected agent and of the team. Hover for the
   breakdown.
 - **🕘 History** lists an agent's past conversations. Click one to read it, and **Reopen** to continue it.
