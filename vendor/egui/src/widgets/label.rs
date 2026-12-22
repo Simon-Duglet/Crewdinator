@@ -284,7 +284,7 @@ impl Widget for Label {
         // claude-factory patch: while a selection is active, selectable labels out of view still take part in it,
         // so a selection can span more than what is on screen.
         let selects_out_of_view = selectable.unwrap_or_else(|| ui.style().interaction.selectable_labels)
-            && ui.is_visible()
+            && !ui.painter().is_hidden()
             && LabelSelectionState::is_active(ui.ctx());
         if ui.is_rect_visible(response.rect) || selects_out_of_view {
             if show_tooltip_when_elided && galley.elided {

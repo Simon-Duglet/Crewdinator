@@ -1,9 +1,10 @@
 //! The worker teams a master shows: their graphs under the selected team's in the scene, a read-only view of a
 //! remote agent's conversation, and the start/stop/message commands a worker may allow.
-use crate::handoff::Sends;
+use crate::chat_log::View;
 use crate::remote::{Command, RemoteSnapshot, Remotes};
 use crate::scene::{GroupHeader, NodeSpec, NodeState};
 use bevy_egui::egui;
+use std::collections::HashMap;
 
 /// Scene keys of remote agents start with this, which no local agent name can.
 const PREFIX: &str = "\u{1}remote\u{1}";
@@ -105,7 +106,7 @@ pub fn scene(snapshots: &[RemoteSnapshot]) -> (Vec<NodeSpec>, Vec<GroupHeader>) 
 /// The details panel for a remote agent picked in the scene: the remote controls, then its conversation, read-only.
 /// `selected` is its scene key, changed when another agent of that team is picked; `draft` is the message to the
 /// remote lead being typed. Returns a status line to show, if any.
-pub fn panel(ui: &mut egui::Ui, remotes: Option<&Remotes>, selected: &mut String, draft: &mut String) -> Option<String> {
+pub fn panel(ui: &mut egui::Ui, remotes: Option<&Remotes>, views: &mut HashMap<(String, String), View>, selected: &mut String, draft: &mut String) -> Option<String> {
     let (machine, team, member) = parse(selected).map(|(m, t, a)| (m.to_string(), t.to_string(), a.to_string()))?;
     let (machine, team, member) = (machine.as_str(), team.as_str(), member.as_str());
     let snapshot = remotes.and_then(|r| r.snapshots().into_iter().find(|s| s.machine == machine && s.team == team));
@@ -185,18 +186,15 @@ pub fn panel(ui: &mut egui::Ui, remotes: Option<&Remotes>, selected: &mut String
             .on_disabled_hover_text(why_not.unwrap_or("The worker's team is stopped."));
         });
     }
-    egui::ScrollArea::vertical().id_salt(("remote_chat", machine, team, member)).stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
-        crate::brighten_chat_text(ui);
-        let entries = remotes.transcript(machine, team, member);
-        if entries.is_empty() {
+    let view = views.entry((String::new(), key(machine, team, member))).or_insert_with(View::live);
+    remotes.transcript(machine, team, member, |log| view.follow(log));
+    let empty = view.log().len() == 0;
+    let working = s.members.iter().any(|m| m.name == member && m.busy);
+    view.show(ui, s.connected && s.running, |ui, entry, sends| crate::chat_entry(ui, member, entry, "", sends), |ui| {
+        if empty {
             ui.weak("Nothing yet.");
         }
-        let mut sends = Sends::of(&entries);
-        sends.live = s.connected && s.running;
-        for entry in &entries {
-            crate::chat_entry(ui, member, entry, "", &sends);
-        }
-        if s.members.iter().any(|m| m.name == member && m.busy) {
+        if working {
             ui.weak(format!("{member} is working…"));
         }
     });

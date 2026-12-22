@@ -1,6 +1,7 @@
 //! Past agent conversations, read back from the transcripts Claude Code keeps in
 //! `~/.claude/projects/<encoded cwd>/<session id>.jsonl`.
 
+use crate::chat_log::Log;
 use crate::handoff::{self, Attempt};
 use crate::runner::{Entry, tool_summary};
 use serde_json::Value;
@@ -95,15 +96,15 @@ pub fn summarize(path: &Path) -> Option<(String, Summary)> {
 }
 
 /// The whole conversation, for the read-only view and to show again when the session is resumed.
-pub fn load(path: &Path) -> Vec<Entry> {
-    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
-    let (mut log, mut names) = (Vec::new(), HashMap::new());
+pub fn load(path: &Path) -> Log {
+    let Ok(text) = std::fs::read_to_string(path) else { return Log::default() };
+    let (mut log, mut names) = (Log::default(), HashMap::new());
     text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).for_each(|e| append(&mut log, &mut names, &e));
     log
 }
 
 /// `names` keeps the session name behind each address a message came from: a reply may use the address.
-fn append(log: &mut Vec<Entry>, names: &mut HashMap<String, String>, event: &Value) {
+fn append(log: &mut Log, names: &mut HashMap<String, String>, event: &Value) {
     // A message that came during a turn is only queued in the transcript, not a user event.
     if let Some((address, name)) = [&event["message"]["content"], &event["content"]].iter().find_map(|t| sender(t.as_str()?)) {
         names.insert(address.into(), name.into());
@@ -246,7 +247,7 @@ mod tests {
             result("m2", json!("{\"success\":true,\"message\":\"ok\"}")),
             call("m3"),
         ];
-        let (mut log, mut names) = (Vec::new(), HashMap::new());
+        let (mut log, mut names) = (Log::default(), HashMap::new());
         events.iter().for_each(|e| append(&mut log, &mut names, e));
         let shown: Vec<_> = log
             .iter()
@@ -271,7 +272,7 @@ mod tests {
             reply("uds:/x/2.sock"),
             reply("uds:/x/3.sock"),
         ];
-        let (mut log, mut names) = (Vec::new(), HashMap::new());
+        let (mut log, mut names) = (Log::default(), HashMap::new());
         events.iter().for_each(|e| append(&mut log, &mut names, e));
         let to: Vec<&str> = log.iter().filter_map(|e| if let Entry::Send(a) = e { Some(a.to.as_str()) } else { None }).collect();
         assert_eq!(to, ["Bob-ab12", "Alice-ab12", "uds:/x/3.sock"]);

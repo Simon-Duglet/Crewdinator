@@ -7,14 +7,15 @@ use crate::{
     Align, Align2, AsIdSalt, AtomExt as _, AtomKind, AtomLayout, Atoms, Color32, Context,
     CursorIcon, Event, EventFilter, FontSelection, Frame, IMEPurpose, Id, IdSalt, ImeEvent,
     IntoAtoms, IntoSizedResult, Key, KeyboardShortcut, Margin, Modifiers, NumExt as _, Response,
-    Sense, SizedAtomKind, TextBuffer, TextStyle, Ui, Vec2, Widget, WidgetInfo, WidgetWithState,
+    Sense, SizedAtomKind, Stroke, TextBuffer, TextStyle, Ui, Vec2, Widget, WidgetInfo, WidgetWithState,
     epaint,
     os::OperatingSystem,
     output::OutputEvent,
     response,
     text_edit::state::TextEditCursorPurpose,
     text_selection::{
-        self, CCursorRange, text_cursor_state::cursor_rect, visuals::paint_text_selection,
+        self, CCursorRange, LabelSelectionState, text_cursor_state::cursor_rect,
+        visuals::paint_text_selection,
     },
     vec2,
 };
@@ -482,6 +483,10 @@ impl TextEdit<'_> {
             // .unwrap_or_else(|| ui.style().interact(&response).text_color()); // too bright
             .unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
 
+        // claude-factory patch: read-only text (a code block) in a selection scope is selected with the labels around it.
+        let as_label = !text.is_mutable() && LabelSelectionState::in_scope(ui.ctx());
+        let interactive = interactive && !as_label;
+
         let prev_text = text.as_str().to_owned();
         let hint_text_str = hint_text.text().unwrap_or_default().to_string();
 
@@ -538,7 +543,9 @@ impl TextEdit<'_> {
         let allow_drag_to_select =
             ui.input(|i| !i.has_touch_screen()) || ui.memory(|mem| mem.has_focus(id));
 
-        let sense = if interactive {
+        let sense = if as_label {
+            Sense::click_and_drag() - Sense::FOCUSABLE
+        } else if interactive {
             if allow_drag_to_select {
                 Sense::click_and_drag()
             } else {
@@ -872,7 +879,20 @@ impl TextEdit<'_> {
 
         let should_paint_ime_visuals_the_legacy_way = ui.visuals().ime_composition.legacy_visuals;
 
-        if ui.is_rect_visible(inner_rect) {
+        if as_label {
+            if ui.is_rect_visible(inner_rect)
+                || (!ui.painter().is_hidden() && LabelSelectionState::is_active(ui.ctx()))
+            {
+                LabelSelectionState::label_text_selection(
+                    ui,
+                    &response,
+                    galley_pos - vec2(galley.rect.left(), 0.0),
+                    Arc::clone(&galley),
+                    text_color,
+                    Stroke::NONE,
+                );
+            }
+        } else if ui.is_rect_visible(inner_rect) {
             let has_focus = ui.memory(|mem| mem.has_focus(id));
 
             if has_focus

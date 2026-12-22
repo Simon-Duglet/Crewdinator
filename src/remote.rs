@@ -3,6 +3,7 @@
 //! takes the next task when its team is idle, and streams its team's state, conversations and notifications back.
 //! Everything runs on std threads; the UI side is `tick`, called once a second.
 
+use crate::chat_log::{self, Log};
 use crate::runner::{Entry, Status};
 use crate::sessions::{Seats, seats};
 use crate::tasks;
@@ -173,7 +174,7 @@ pub struct Remotes(Arc<Mutex<Hub>>);
 struct Hub {
     snapshots: Vec<RemoteSnapshot>,
     /// Each worker member's conversation, by (machine, team, member).
-    transcripts: HashMap<(String, String, String), Vec<Entry>>,
+    transcripts: HashMap<(String, String, String), Log>,
     /// The open links, by (machine, team): frames for the worker.
     senders: HashMap<(String, String), Sender<String>>,
 }
@@ -208,9 +209,10 @@ impl Remotes {
         self.0.lock().unwrap().snapshots.clone()
     }
 
-    /// A worker member's conversation so far (the last part of it, for links opened mid-conversation).
-    pub fn transcript(&self, machine: &str, team: &str, member: &str) -> Vec<Entry> {
-        self.0.lock().unwrap().transcripts.get(&(machine.into(), team.into(), member.into())).cloned().unwrap_or_default()
+    /// Reads a worker member's conversation so far (the last part of it, for links opened mid-conversation), if there
+    /// is any.
+    pub fn transcript(&self, machine: &str, team: &str, member: &str, read: impl FnOnce(&Log)) {
+        self.0.lock().unwrap().transcripts.get(&(machine.into(), team.into(), member.into())).map(read);
     }
 
     /// Sends a command to a connected worker team. Err when it is not connected; a worker that refuses it says so
@@ -241,7 +243,8 @@ pub enum ToMaster {
         #[serde(default)]
         remote_control: bool,
     },
-    /// Entries appended to a member's conversation; `reset` replaces what the master had (sent on each connect).
+    /// Entries appended to a member's conversation; `reset` replaces what the master had (sent on each connect,
+    /// and for another conversation).
     Transcript {
         member: String,
         entries: Vec<Entry>,
@@ -784,7 +787,7 @@ fn on_frame(frame: ToMaster, machine: &str, team: &str, master_team: &str, maste
             let mut h = hub.0.lock().unwrap();
             let t = h.transcripts.entry((machine.into(), team.into(), member)).or_default();
             if reset {
-                t.clear();
+                *t = Log::default();
             }
             t.extend(entries);
         }
@@ -1009,8 +1012,8 @@ struct WorkerLink {
     generation: u64,
     sent_idle: Option<bool>,
     sent_snapshot: Option<(String, Instant)>,
-    /// Entries of each member's conversation already sent.
-    sent_entries: HashMap<String, usize>,
+    /// Where the part of each member's conversation already sent ends.
+    sent_entries: HashMap<String, chat_log::End>,
     /// Tasks from the master waiting for the lead to run.
     tasks: Vec<QueueItem>,
 }
@@ -1162,11 +1165,12 @@ fn members_of(team: &Team, running: &crate::Running) -> Vec<RemoteMember> {
             let activity = match agent {
                 None => "stopped".into(),
                 Some(a) if busy => {
-                    let entries = a.entries();
-                    let tool = entries.iter().rev().find_map(|e| match e {
-                        Entry::Tool(t) => Some(t.clone()),
-                        Entry::Send(a) => Some(a.summary()),
-                        _ => None,
+                    let tool = a.log(|log| {
+                        log.iter().rev().find_map(|e| match e {
+                            Entry::Tool(t) => Some(t.clone()),
+                            Entry::Send(a) => Some(a.summary()),
+                            _ => None,
+                        })
                     });
                     tool.unwrap_or_else(|| a.status().label().into())
                 }
@@ -1290,15 +1294,15 @@ fn worker_tick(
         if *t != team.name {
             continue;
         }
-        let entries = agent.entries();
-        let sent = w.sent_entries.get(member).copied();
-        let (from, reset) = match sent {
-            Some(n) if n <= entries.len() => (n, false),
-            _ => (entries.len().saturating_sub(TRANSCRIPT_REPLAY), true),
-        };
-        if reset || from < entries.len() {
-            w.push(&ToMaster::Transcript { member: member.clone(), entries: entries[from..].to_vec(), reset });
-            w.sent_entries.insert(member.clone(), entries.len());
+        let sent = w.sent_entries.get(member);
+        let (entries, reset, end) = agent.log(|log| {
+            let new = sent.and_then(|end| log.after(end));
+            let entries = new.unwrap_or_else(|| log.last(TRANSCRIPT_REPLAY));
+            (entries.iter().map(|e| (**e).clone()).collect::<Vec<_>>(), new.is_none(), log.end())
+        });
+        if reset || !entries.is_empty() {
+            w.push(&ToMaster::Transcript { member: member.clone(), entries, reset });
+            w.sent_entries.insert(member.clone(), end);
         }
     }
 }
@@ -1726,6 +1730,136 @@ mod tests {
             task_prompt(&item),
             "[Remote task q-3 from main] Fix login\n\nIt crashes.\n\nWhen it is done, call the complete_task tool with id q-3 and a result summary that names the branch you pushed."
         );
+    }
+
+    fn worker_link(shared: Arc<Mutex<WorkerShared>>) -> WorkerLink {
+        WorkerLink {
+            config: Config::default(),
+            shared,
+            stop: Default::default(),
+            generation: 0,
+            sent_idle: None,
+            sent_snapshot: None,
+            sent_entries: HashMap::new(),
+            tasks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_replaced_conversation_of_equal_length_shows_whole_on_the_master() {
+        use crate::chat_log::{View, tests::{all, entry, numbers}};
+        use bevy_egui::egui::{Event, Key, Modifiers};
+        let shared = Arc::new(Mutex::new(WorkerShared { connected: true, generation: 1, ..Default::default() }));
+        let mut link = worker_link(shared.clone());
+        let (team, master, hub) = (Team::new("T"), Mutex::new(master()), Remotes::default());
+        let mut tick = |running: &mut crate::Running| {
+            worker_tick(&mut link, &team, &tasks::List::default(), &seats(running), running, &mut HashMap::new(), &mut crate::ledger::Ledger::new(std::env::temp_dir().join("crewloom-unused")));
+            for frame in std::mem::take(&mut shared.lock().unwrap().outbox) {
+                on_frame(serde_json::from_str(&frame).unwrap(), "win", "T", "Main", &master, &hub);
+            }
+        };
+        let agent = |pid: u32, range: std::ops::Range<usize>| {
+            let agent = crate::Agent::fake(pid, "Dev");
+            agent.preload(range.map(entry).collect());
+            HashMap::from([(("T".to_string(), "Dev".to_string()), agent)])
+        };
+        // The master's chat of Dev: what is in view last, and all of its text.
+        let mut chat = crate::tests::Log::showing(View::live());
+        let mut shown = || {
+            hub.transcript("win", "T", "Dev", |log| chat.view.follow(log));
+            chat.frame(vec![crate::tests::Log::key(Key::Escape, Modifiers::NONE)]);
+            let last = chat.text.iter().flat_map(|(_, t)| numbers(t)).last().unwrap();
+            chat.frame(vec![crate::tests::Log::key(Key::A, Modifiers::COMMAND)]);
+            chat.frame(vec![Event::Copy]);
+            (last, numbers(chat.copied.as_deref().unwrap_or_default()))
+        };
+
+        let mut running = agent(31, 0..300);
+        tick(&mut running);
+        assert_eq!(shown(), (299, all(100..300)), "the last part, on connecting");
+        for i in 300..306 {
+            running.values().next().unwrap().note(format!("i{i:05}"));
+            tick(&mut running);
+        }
+        tick(&mut running);
+        assert_eq!(shown(), (305, all(100..306)), "then each entry once");
+
+        // Another conversation as long as this one, while connected.
+        running = agent(32, 1000..1306);
+        tick(&mut running);
+        assert_eq!(shown(), (1305, all(1106..1306)));
+        // And one that came while the link was down.
+        shared.lock().unwrap().connected = false;
+        running = agent(33, 2000..2306);
+        tick(&mut running);
+        assert_eq!(shown().0, 1305, "nothing new yet");
+        {
+            let mut s = shared.lock().unwrap();
+            (s.connected, s.generation) = (true, 2);
+        }
+        tick(&mut running);
+        assert_eq!(shown(), (2305, all(2106..2306)));
+        running.values().next().unwrap().note("i02308".into());
+        tick(&mut running);
+        assert_eq!(shown(), (2308, [all(2106..2306), vec![2308]].concat()));
+    }
+
+    #[test]
+    fn an_agent_restarted_with_its_chat_goes_on_from_there_on_the_master() {
+        use crate::chat_log::tests::{all, entry, numbers};
+        let shared = Arc::new(Mutex::new(WorkerShared { connected: true, generation: 1, ..Default::default() }));
+        let mut link = worker_link(shared.clone());
+        let (team, master, hub) = (Team::new("T"), Mutex::new(master()), Remotes::default());
+        let key = ("T".to_string(), "Dev".to_string());
+        let mut tick = |running: &mut crate::Running| {
+            worker_tick(&mut link, &team, &tasks::List::default(), &seats(running), running, &mut HashMap::new(), &mut crate::ledger::Ledger::new(std::env::temp_dir().join("crewloom-unused")));
+            let mut resets = Vec::new();
+            for frame in std::mem::take(&mut shared.lock().unwrap().outbox) {
+                let frame = serde_json::from_str(&frame).unwrap();
+                if let ToMaster::Transcript { reset, .. } = &frame {
+                    resets.push(*reset);
+                }
+                on_frame(frame, "win", "T", "Main", &master, &hub);
+            }
+            let mut held = Vec::new();
+            hub.transcript("win", "T", "Dev", |log| held = log.iter().flat_map(|e| numbers(&serde_json::to_string(e).unwrap())).collect());
+            (resets, held)
+        };
+        let agent = |pid: u32, chat: Log| {
+            let agent = crate::Agent::fake(pid, "Dev");
+            agent.preload(chat);
+            HashMap::from([(key.clone(), agent)])
+        };
+        // As `restart_seat` does it.
+        let restart = |running: &crate::Running, pid: u32, why: usize| {
+            let mut chat = running[&key].log(Log::fork);
+            chat.push(Entry::Tool(format!("i{why:05}")));
+            agent(pid, chat)
+        };
+
+        let mut running = agent(41, Log::default());
+        assert_eq!(tick(&mut running), (vec![true], vec![]));
+        // A long chat put on an agent that had none: only its last part, as on connecting.
+        running = agent(42, (0..300).map(entry).collect());
+        assert_eq!(tick(&mut running), (vec![true], all(100..300)));
+        for i in 300..600 {
+            running[&key].note(format!("i{i:05}"));
+        }
+        let sent: Vec<usize> = all(100..300).into_iter().chain(300..600).collect();
+        assert_eq!(tick(&mut running), (vec![false], sent.clone()));
+
+        running = restart(&running, 43, 600);
+        assert_eq!(tick(&mut running), (vec![false], [sent.clone(), vec![600]].concat()));
+        // Twice before the next tick, with a last word in between.
+        running = restart(&running, 44, 601);
+        running[&key].note("i00602".into());
+        running = restart(&running, 45, 603);
+        assert_eq!(tick(&mut running), (vec![false], [sent.clone(), (600..604).collect()].concat()));
+        assert_eq!(tick(&mut running), (vec![], [sent, (600..604).collect()].concat()));
+
+        // The same words, but in another conversation.
+        running = agent(46, (0..700).map(entry).collect());
+        assert_eq!(tick(&mut running), (vec![true], all(500..700)));
     }
 
     #[test]

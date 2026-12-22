@@ -118,6 +118,12 @@ impl Painter {
         self.fade_to_color != Some(Color32::TRANSPARENT) && !self.ctx.will_discard()
     }
 
+    /// claude-factory patch: is this part of a ui that is hidden on purpose, such as a table in the pass that sizes it?
+    /// Unlike [`Self::is_visible`], a pass that will be discarded hides nothing by itself.
+    pub(crate) fn is_hidden(&self) -> bool {
+        self.fade_to_color == Some(Color32::TRANSPARENT)
+    }
+
     /// If `false`, nothing added to the painter will be visible
     pub fn set_invisible(&mut self) {
         self.fade_to_color = Some(Color32::TRANSPARENT);

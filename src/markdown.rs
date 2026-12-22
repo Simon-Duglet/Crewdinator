@@ -36,10 +36,14 @@ fn sideways(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         // A solid bar takes its own room under the block, only when it overflows; the default floating bar
         // widened over the block's last line while hovered.
         ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-        egui::ScrollArea::horizontal()
+        let out = egui::ScrollArea::horizontal()
             .max_width(ui.available_width())
             .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL)
             .show(ui, add);
+        // The bar grows in over the next frames; its room is taken at once, so that a message keeps its height.
+        if out.inner_rect.width().ceil() < out.content_size.x {
+            ui.expand_to_include_y(out.inner_rect.top() + out.content_size.y + ui.spacing().scroll.allocated_width());
+        }
     });
 }
 
@@ -131,14 +135,18 @@ fn table(ui: &mut egui::Ui, rows: &[Vec<String>]) {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        let mut widths = vec![ui.spacing().interact_size.x; columns];
         egui::Grid::new("table").striped(true).show(ui, |ui| {
             for (r, row) in rows.iter().enumerate() {
-                for c in 0..columns {
-                    ui.label(inline(ui, row.get(c).map_or("", String::as_str), r == 0));
+                for (c, width) in widths.iter_mut().enumerate() {
+                    let cell = ui.label(inline(ui, row.get(c).map_or("", String::as_str), r == 0));
+                    *width = width.max(cell.rect.width());
                 }
                 ui.end_row();
             }
         });
+        // A new grid does not line its columns up yet: whether the table overflows must be known already.
+        ui.set_min_width(widths.iter().sum::<f32>() + ui.spacing().item_spacing.x * columns.saturating_sub(1) as f32);
     });
 }
 

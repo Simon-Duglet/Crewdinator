@@ -226,6 +226,25 @@ impl LabelSelectionState {
         }
     }
 
+    /// claude-factory patch: is a scope set, i.e. are the labels being drawn part of a text that is selected as one?
+    pub fn in_scope(ctx: &Context) -> bool {
+        ctx.plugin::<Self>()
+            .lock()
+            .states
+            .get(&ctx.viewport_id())
+            .is_some_and(|state| state.scope.is_some())
+    }
+
+    /// claude-factory patch: the widgets holding the two ends of the selection in the scope being drawn. Both must be
+    /// drawn in every pass, or the selection is dropped; a list that skips its rows out of view needs to know them.
+    pub fn ends(ctx: &Context) -> Option<[Id; 2]> {
+        let plugin = ctx.plugin::<Self>();
+        let plugin = plugin.lock();
+        let state = plugin.states.get(&ctx.viewport_id())?;
+        let selection = state.selection.filter(|s| s.scope == state.scope)?;
+        Some([selection.primary.widget_id, selection.secondary.widget_id])
+    }
+
     /// Clear all label text selections in all viewports.
     pub fn clear_selection(&mut self) {
         self.states.clear();

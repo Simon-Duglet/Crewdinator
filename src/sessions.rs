@@ -1,6 +1,7 @@
 //! The session manager: decides when an agent goes on to another session, and restarts it. The planner works only on
 //! what it is given, so it runs in tests without agents.
 use crate::Running;
+use crate::chat_log::Log;
 use crate::ledger::Ledger;
 use crate::runner::{Agent, Entry, Status};
 use crate::tasks::{Board, List, Task};
@@ -277,12 +278,12 @@ fn reopened_prompt(task: &str, others: &[String]) -> String {
 /// Restarts one agent, the only way an agent is restarted. Its chat stays on screen, or `chat` replaces it (a past
 /// conversation), with the reason below. The rest of the team keeps running; if it was stopped, only this agent
 /// starts.
-pub fn restart_seat(team: &Team, r: Restart, chat: Option<Vec<Entry>>, running: &mut Running, tags: &mut HashMap<String, String>, ledger: &mut Ledger) {
+pub fn restart_seat(team: &Team, r: Restart, chat: Option<Log>, running: &mut Running, tags: &mut HashMap<String, String>, ledger: &mut Ledger) {
     let team_running = running.keys().any(|(t, _)| *t == team.name);
     let tag = tags.get(&team.name).filter(|_| team_running).cloned().unwrap_or_else(crate::new_tag);
     let key = (team.name.clone(), r.agent);
     let old = running.remove(&key);
-    let mut chat = chat.or_else(|| old.as_ref().map(Agent::entries)).unwrap_or_default();
+    let mut chat = chat.or_else(|| old.as_ref().map(|a| a.log(Log::fork))).unwrap_or_default();
     if let Some(old) = &old {
         ledger.leave(&key, old);
         ledger.restarted(team, &key.1);

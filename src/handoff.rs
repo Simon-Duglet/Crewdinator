@@ -3,6 +3,7 @@
 //! The log is append-only and the only record: an attempt is one entry, its outcome a later one, and an attempt
 //! without an outcome is pending.
 
+use crate::chat_log::Log;
 use crate::runner::{Agent, Entry, Status};
 use crate::scene::NodeState;
 use crate::{Running, history};
@@ -104,7 +105,7 @@ pub struct Sends<'a> {
 }
 
 impl<'a> Sends<'a> {
-    pub fn of(log: &'a [Entry]) -> Self {
+    pub fn of(log: impl IntoIterator<Item = &'a Entry>) -> Self {
         let mut sends = Self { live: true, ..Self::default() };
         for entry in log {
             match entry {
@@ -145,8 +146,8 @@ impl<'a> Sends<'a> {
 ///
 /// A failed message never arrived, so the sender's next one to that teammate stands in for it: agents nearly always
 /// reword it. An unconfirmed one may have arrived, so only the same text, or the app having asked, makes a retry.
-pub fn add(log: &mut Vec<Entry>, mut attempt: Attempt, asked: &mut Vec<Asked>) {
-    let sends = Sends::of(log);
+pub fn add(log: &mut Log, mut attempt: Attempt, asked: &mut Vec<Asked>) {
+    let sends = Sends::of(log.iter());
     if sends.known.contains(&(attempt.session.as_str(), attempt.id.as_str())) {
         return;
     }
@@ -163,7 +164,7 @@ pub fn add(log: &mut Vec<Entry>, mut attempt: Attempt, asked: &mut Vec<Asked>) {
 
 /// Appends the outcome of each attempt that a stream or transcript event has the result of, and returns those
 /// attempts. Sent and Failed are final, so a result seen twice does nothing.
-pub fn settle(log: &mut Vec<Entry>, session: &str, event: &Value) -> Vec<(Attempt, SendState)> {
+pub fn settle(log: &mut Log, session: &str, event: &Value) -> Vec<(Attempt, SendState)> {
     let content = event["message"]["content"].as_array();
     let results: Vec<&Value> = content.into_iter().flatten().filter(|b| b["type"] == "tool_result").collect();
     let mut settled = Vec::new();
@@ -177,7 +178,7 @@ pub fn settle(log: &mut Vec<Entry>, session: &str, event: &Value) -> Vec<(Attemp
         // The event's own copy of the result does not say which call it is for. Transcripts spell it in camel case.
         let copy = ["tool_use_result", "toolUseResult"].iter().map(|k| &event[*k]).find(|v| results.len() == 1 && !v.is_null());
         let (state, detail) = read_result(result, copy.unwrap_or(&Value::Null));
-        let before = Sends::of(log).outcome(&attempt).map(|o| o.state);
+        let before = Sends::of(log.iter()).outcome(&attempt).map(|o| o.state);
         if before.is_some_and(|s| s != SendState::Unconfirmed || state == s) {
             continue;
         }
@@ -192,8 +193,8 @@ fn outcome(a: &Attempt, state: SendState, detail: String) -> Entry {
 }
 
 /// Settles what is still pending as unconfirmed: whoever would have reported on it is gone.
-pub fn unconfirm(log: &mut Vec<Entry>, why: &str) {
-    let lost: Vec<Entry> = Sends::of(log).pending().map(|a| outcome(a, SendState::Unconfirmed, why.into())).collect();
+pub fn unconfirm(log: &mut Log, why: &str) {
+    let lost: Vec<Entry> = Sends::of(log.iter()).pending().map(|a| outcome(a, SendState::Unconfirmed, why.into())).collect();
     log.extend(lost);
 }
 
@@ -225,8 +226,8 @@ fn read_result(block: &Value, copy: &Value) -> (SendState, String) {
 }
 
 /// The attempts that did not go through and were not sent again.
-pub fn unsent(log: &[Entry]) -> Vec<Attempt> {
-    let sends = Sends::of(log);
+pub fn unsent(log: &Log) -> Vec<Attempt> {
+    let sends = Sends::of(log.iter());
     sends.attempts.iter().filter(|a| sends.open(a).is_some()).map(|a| (*a).clone()).collect()
 }
 
@@ -441,6 +442,10 @@ mod tests {
         ("T".into(), name.into())
     }
 
+    fn entries(agent: &Agent) -> Vec<Entry> {
+        agent.log(|log| log.iter().cloned().collect())
+    }
+
     fn registered(up: bool) -> impl Fn(&Agent) -> bool {
         move |a| up || ![11, 13].contains(&a.pid())
     }
@@ -477,20 +482,20 @@ mod tests {
 
         /// What Bob's chat shows as coming from the lead.
         fn received(&self) -> Vec<String> {
-            let entries = self.agent("Bob").entries().into_iter();
+            let entries = entries(self.agent("Bob")).into_iter();
             entries.filter_map(|e| if let Entry::Incoming { from, text } = e { (from == "T-lead").then_some(text) } else { None }).collect()
         }
 
         /// The lead's attempts as (id, what it retries, outcome).
         fn attempts(&self) -> Vec<(String, Option<String>, Option<SendState>)> {
-            let log = self.agent("T-lead").entries();
+            let log = entries(self.agent("T-lead"));
             let sends = Sends::of(&log);
             sends.attempts.iter().map(|a| (a.id.clone(), a.retry_of.clone(), sends.outcome(a).map(|o| o.state))).collect()
         }
 
         /// How often the app wrote to the lead.
         fn asks(&self) -> usize {
-            self.agent("T-lead").entries().iter().filter(|e| matches!(e, Entry::User(t) if t.starts_with("[Crewloom]"))).count()
+            entries(self.agent("T-lead")).iter().filter(|e| matches!(e, Entry::User(t) if t.starts_with("[Crewloom]"))).count()
         }
     }
 
@@ -646,7 +651,7 @@ mod tests {
         assert_eq!(failed("The answer was lost, so the message may have arrived. Do not send it again"), Unconfirmed);
         // Without readable text, the event's own copy of the result decides: in a stream, then in a transcript.
         for key in ["tool_use_result", "toolUseResult"] {
-            let mut log = vec![Entry::Send(Attempt { session: "s".into(), id: "m1".into(), to: "Bob".into(), text: "a".into(), retry_of: None })];
+            let mut log: Log = [Entry::Send(Attempt { session: "s".into(), id: "m1".into(), to: "Bob".into(), text: "a".into(), retry_of: None })].into_iter().collect();
             let event = serde_json::json!({key: {"success": true}, "message": {"content": [{"type": "tool_result", "tool_use_id": "m1", "content": []}]}});
             assert_eq!(settle(&mut log, "s", &event)[0].1, Sent, "{key}");
         }
@@ -673,7 +678,7 @@ mod tests {
         t.tick(1);
         t.tick(1);
         assert_eq!(t.asks(), 1);
-        let asked = t.agent("T-lead").entries().pop();
+        let asked = entries(t.agent("T-lead")).pop();
         assert!(matches!(&asked, Some(Entry::User(text)) if text.contains("`Bob-ab12`") && text.ends_with("task 17")), "{asked:?}");
         assert_eq!(t.agent("T-lead").asked(), ["m1"]);
         // Its next message to Bob is the retry, whatever the words; one to someone else is not.
@@ -723,17 +728,17 @@ mod tests {
     fn a_message_of_an_earlier_launch_can_be_sent_again() {
         let mut t = Team::new();
         t.lead(&[call("m1", "Bob-ab12", "task 17")]);
-        let earlier = t.agent("T-lead").entries();
+        let earlier = entries(t.agent("T-lead"));
         // Both conversations reopened from History after the team was stopped.
         t.running = HashMap::from([(seat("T-lead"), Agent::fake(20, "T-lead-71d1")), (seat("Bob"), Agent::fake(21, "Bob-71d1"))]);
         t.tags = HashMap::from([("T".to_string(), "71d1".to_string()), ("U".to_string(), "cd34".to_string())]);
         t.handoffs = Handoffs::default();
-        t.agent("T-lead").preload(earlier);
+        t.agent("T-lead").preload(earlier.into_iter().collect());
         t.frame();
         t.tick(1);
         assert_eq!(t.asks(), 0, "it may have arrived");
         assert_eq!(draw(&mut t, true, Some("Send again anyway"))[2], "Asked Lead to send it again…");
-        let asked = t.agent("T-lead").entries().pop();
+        let asked = entries(t.agent("T-lead")).pop();
         assert!(matches!(&asked, Some(Entry::User(text)) if text.contains("`Bob-71d1`")), "{asked:?}");
         t.lead(&[call("m2", "Bob-71d1", "task 17, again"), result("m2", SENT, false)]);
         assert_eq!((t.attempts()[1].1.as_deref(), t.received().len()), (Some("m1"), 1));
@@ -760,7 +765,7 @@ mod tests {
         t.up = false;
         t.lead(&[call("m4", "Bob-ab12", "d"), result("m4", UNREACHABLE, false), TURN_END.into()]);
         t.tick(59);
-        let notes = |t: &Team| t.agent("T-lead").entries().iter().filter(|e| matches!(e, Entry::Tool(n) if n.contains("still not ready"))).count();
+        let notes = |t: &Team| entries(t.agent("T-lead")).iter().filter(|e| matches!(e, Entry::Tool(n) if n.contains("still not ready"))).count();
         assert_eq!(notes(&t), 0);
         t.tick(1);
         t.tick(60);
@@ -775,9 +780,9 @@ mod tests {
         t.up = false;
         t.lead(&[call("m1", "Bob-ab12", "task 17"), result("m1", UNREACHABLE, false), TURN_END.into()]);
         let lead = seat("T-lead");
-        let earlier = t.running.remove(&lead).unwrap().entries();
+        let earlier = entries(&t.running.remove(&lead).unwrap());
         let next = Agent::fake(12, "T-lead-ab12");
-        next.preload(earlier);
+        next.preload(earlier.into_iter().collect());
         t.running.insert(lead, next);
         t.up = true;
         t.tick(1);
@@ -815,7 +820,7 @@ mod tests {
         let mut frame = |events| {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
             let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
-                let log = agent.entries();
+                let log = entries(agent);
                 let sends = Sends { live, ..Sends::of(&log) };
                 for entry in &log {
                     crate::chat_entry(ui, "Lead", entry, &tags["T"], &sends);
@@ -887,9 +892,9 @@ mod tests {
     fn an_outcome_cut_from_its_attempt_draws_itself() {
         let mut t = Team::new();
         t.lead(&[call("m1", "Bob-ab12", "hello"), result("m1", SENT, false)]);
-        let log = t.agent("T-lead").entries();
+        let log = entries(t.agent("T-lead"));
         let next = Agent::fake(12, "T-lead-ab12");
-        next.preload(log[1..].to_vec());
+        next.preload(log[1..].iter().cloned().collect());
         t.running.insert(("T".into(), "T-lead".into()), next);
         assert_eq!(draw(&mut t, true, None), ["⚙ Message to Bob: sent"]);
     }

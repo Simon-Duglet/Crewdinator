@@ -1,3 +1,4 @@
+use crate::chat_log::Log;
 use crate::handoff::{self, Asked, Attempt, Outcome, SendState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -118,7 +119,7 @@ struct Shared {
     /// Between the agent's start_desktop and stop_desktop calls.
     desktop: bool,
     thumbnail: Option<Arc<Thumbnail>>,
-    entries: Vec<Entry>,
+    entries: Log,
     status: Option<Status>,
     /// Messages this agent sent, and those Claude could not send, until the app routes them.
     outbox: (Vec<Attempt>, Vec<Attempt>),
@@ -432,8 +433,9 @@ impl Agent {
         self.shared.lock().unwrap().status()
     }
 
-    pub fn entries(&self) -> Vec<Entry> {
-        self.shared.lock().unwrap().entries.clone()
+    /// Reads the conversation so far. `read` must not call the agent: its state is locked meanwhile.
+    pub fn log<R>(&self, read: impl FnOnce(&Log) -> R) -> R {
+        read(&self.shared.lock().unwrap().entries)
     }
 
     /// The latest snapshot of the agent's nested desktop, while it has one and the grab works.
@@ -468,11 +470,11 @@ impl Agent {
     }
 
     /// Puts a resumed session's earlier conversation above what the agent says from now on.
-    pub fn preload(&self, mut earlier: Vec<Entry>) {
+    pub fn preload(&self, mut earlier: Log) {
         handoff::unconfirm(&mut earlier, SESSION_ENDED);
         let mut shared = self.shared.lock().unwrap();
-        let later = std::mem::replace(&mut shared.entries, earlier);
-        shared.entries.extend(later);
+        let later = std::mem::take(&mut shared.entries);
+        shared.entries = earlier.followed_by(later);
     }
 
     pub fn commands(&self) -> Vec<(String, String)> {
@@ -546,7 +548,7 @@ impl Agent {
             && shared.retry_at.is_none()
             && shared.outbox.0.is_empty()
             && shared.outbox.1.is_empty()
-            && handoff::Sends::of(&shared.entries).pending().next().is_none()
+            && handoff::Sends::of(shared.entries.iter()).pending().next().is_none()
     }
 
     /// Answers a pending question; `answers` maps each question's text to the chosen label(s) or the user's own text.

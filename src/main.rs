@@ -2,6 +2,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod attach;
+mod chat_log;
 mod handoff;
 mod history;
 mod ledger;
@@ -34,6 +35,7 @@ use bevy::render::render_resource::BlendState;
 use bevy::window::{PrimaryWindow, WindowResolution};
 use bevy_egui::egui::{self, Color32, Key, KeyboardShortcut, LayerId, Modifiers, UiBuilder};
 use bevy_egui::{EguiContexts, EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
+use chat_log::Log;
 use handoff::Sends;
 use runner::{Agent, Entry, Status};
 use scene::{NodeSpec, NodeState, SceneCamera, SceneInput, SceneOutput};
@@ -248,6 +250,8 @@ struct Factory {
     /// The node the scene's context menu was opened on; None on empty canvas.
     menu_on: Option<String>,
     history: HistoryView,
+    /// The chats as shown, by (team, agent), or by remote_view's key and no team for a worker's agent.
+    chats: HashMap<(String, String), chat_log::View>,
     /// Notifications agents raised, as (team, message), shown until dismissed.
     notifications: Vec<(String, String)>,
     /// The user's picks on pending questions, by request id: per question, the options ticked and the "Other" text.
@@ -305,7 +309,7 @@ struct HistoryView {
     /// The (team, agent) `list` was built for; None rebuilds it.
     for_key: Option<(String, String)>,
     list: Vec<history::Summary>,
-    viewing: Option<(history::Summary, Vec<Entry>)>,
+    viewing: Option<(history::Summary, chat_log::View)>,
 }
 
 impl Factory {
@@ -352,6 +356,7 @@ impl Factory {
             copied: None,
             menu_on: None,
             history: HistoryView::default(),
+            chats: HashMap::new(),
             notifications: Vec::new(),
             answers: HashMap::new(),
             routine_next: HashMap::new(),
@@ -949,12 +954,13 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
             egui::ScrollArea::vertical().show(ui, |ui| usage_view::tab(ui, f.ledger.book(team), f.board.list(team).map(|l| &**l)));
         }
         View::Chat if remote_view::parse(&f.chat_with).is_some() => {
-            if let Some(status) = remote_view::panel(ui, remotes, &mut f.chat_with, &mut f.draft) {
+            if let Some(status) = remote_view::panel(ui, remotes, &mut f.chats, &mut f.chat_with, &mut f.draft) {
                 f.status = status;
             }
         }
         View::Chat => {
             let chat = Chat {
+                views: &mut f.chats,
                 running: &mut f.running,
                 tags: &mut f.tags,
                 handoffs: &mut f.handoffs,
@@ -1947,6 +1953,7 @@ fn prompt_preview(ui: &mut egui::Ui, team: &Team) {
 
 /// The chat panel's share of the app state.
 struct Chat<'a> {
+    views: &'a mut HashMap<(String, String), chat_log::View>,
     running: &'a mut Running,
     tags: &'a mut HashMap<String, String>,
     handoffs: &'a mut handoff::Handoffs,
@@ -1962,7 +1969,7 @@ struct Chat<'a> {
 const CHAT_INPUT_MAX_HEIGHT: f32 = 160.0;
 
 fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryView, past: &[PastSession], messages: &mut Vec<(String, String)>) {
-    let Chat { running, tags, handoffs, ledger, chat_with, draft, attachments, stop } = chat;
+    let Chat { views, running, tags, handoffs, ledger, chat_with, draft, attachments, stop } = chat;
     let team_running = running.keys().any(|(t, _)| *t == team.name);
     ui.horizontal(|ui| {
         if team_running {
@@ -2014,6 +2021,8 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
         }
         return;
     }
+    // Without its agent a chat is not shown: let go of its text.
+    views.retain(|(team, agent), _| team.is_empty() || running.contains_key(&(team.clone(), agent.clone())));
     let Some(agent) = running.get_mut(&key) else {
         ui.label(if team_running {
             "This agent is not running. Stop and start the team to add it."
@@ -2071,26 +2080,21 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
         });
     });
 
-    egui::ScrollArea::vertical()
-        .id_salt(("chat", &key.1))
-        .stick_to_bottom(true)
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            brighten_chat_text(ui);
-            keep_label_selection(ui, |ui| {
-                let entries = agent.entries();
-                let sends = Sends::of(&entries);
-                for entry in &entries {
-                    chat_entry(ui, &key.1, entry, tags.get(&team.name).map_or("", |t| t.as_str()), &sends);
-                    if let Entry::Send(attempt) = entry {
-                        handoffs.retry_button(ui, agent, &key.1, attempt, &sends);
-                    }
-                }
-            });
-            if agent.status() == Status::Working {
-                ui.weak(format!("{} is working…", key.1));
-            }
-        });
+    let working = agent.status() == Status::Working;
+    let tag = tags.get(&team.name).map_or("", |t| t.as_str());
+    let view = views.entry(key.clone()).or_insert_with(chat_log::View::live);
+    agent.log(|log| view.follow(log));
+    let entry = |ui: &mut egui::Ui, entry: &Entry, sends: &Sends| {
+        chat_entry(ui, &key.1, entry, tag, sends);
+        if let Entry::Send(attempt) = entry {
+            handoffs.retry_button(ui, agent, &key.1, attempt, sends);
+        }
+    };
+    view.show(ui, true, entry, |ui| {
+        if working {
+            ui.weak(format!("{} is working…", key.1));
+        }
+    });
 }
 
 /// Right-click menu of the chat input: Copy for its selected text, and Paste.
@@ -2331,7 +2335,7 @@ fn history_view(
     past: &[PastSession],
     hv: &mut HistoryView,
     live_id: Option<String>,
-) -> Option<(history::Summary, Vec<Entry>)> {
+) -> Option<(history::Summary, Log)> {
     let key = (team.name.clone(), agent.to_string());
     if hv.for_key.as_ref() != Some(&key) {
         hv.list = history_list(team, agent, past);
@@ -2339,7 +2343,7 @@ fn history_view(
         hv.viewing = None;
     }
 
-    if let Some((summary, entries)) = &hv.viewing {
+    if let Some((summary, view)) = &mut hv.viewing {
         let mut back = false;
         let mut reopen = None;
         let live = live_id.as_deref() == Some(summary.id.as_str());
@@ -2350,23 +2354,16 @@ fn history_view(
                 .on_hover_text("Restart this agent on this conversation, so it continues where it left off")
                 .on_disabled_hover_text("This conversation is the one running now");
             if button.clicked() {
-                reopen = Some((summary.clone(), entries.clone()));
+                reopen = Some((summary.clone(), view.log().fork()));
             }
             ui.weak(history::format_time(summary.started_at));
         });
         ui.separator();
-        egui::ScrollArea::vertical().id_salt(("past", &summary.id)).auto_shrink(false).show(ui, |ui| {
-            brighten_chat_text(ui);
-            if entries.is_empty() {
+        let empty = view.log().len() == 0;
+        view.show(ui, live, |ui, entry, sends| chat_entry(ui, agent, entry, "", sends), |ui| {
+            if empty {
                 ui.weak("Nothing to show: the transcript is empty or unreadable.");
             }
-            keep_label_selection(ui, |ui| {
-                let mut sends = Sends::of(entries);
-                sends.live = live;
-                for entry in entries {
-                    chat_entry(ui, agent, entry, "", &sends);
-                }
-            });
         });
         if back {
             hv.viewing = None;
@@ -2397,8 +2394,8 @@ fn history_view(
         }
     });
     if let Some(s) = open {
-        let entries = s.path.as_deref().map(history::load).unwrap_or_default();
-        hv.viewing = Some((s, entries));
+        let log = s.path.as_deref().map(history::load).unwrap_or_default();
+        hv.viewing = Some((s, chat_log::View::past(&log)));
     }
     None
 }
@@ -2483,9 +2480,10 @@ fn chat_entry(ui: &mut egui::Ui, agent: &str, entry: &Entry, tag: &str, sends: &
 /// Right-click menu on a chat message: Copy for its whole text, Copy selection for the text selected in the log.
 /// Opens on a right-click anywhere over `response`, even one that only senses hover (a markdown message).
 fn copy_menu(response: egui::Response, text: String) {
-    let right_clicked = response.contains_pointer() && response.ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary));
+    let ctx = response.ctx.clone();
+    let right_clicked = response.contains_pointer() && ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary));
     let open = right_clicked.then_some(egui::SetOpenCommand::Bool(true));
-    egui::Popup::menu(&response).open_memory(open).at_pointer_fixed().show(|ui| {
+    let menu = egui::Popup::menu(&response).open_memory(open).at_pointer_fixed().show(|ui| {
         if ui.button("Copy").clicked() {
             ui.ctx().copy_text(text);
         }
@@ -2495,9 +2493,15 @@ fn copy_menu(response: egui::Response, text: String) {
             ui.data_mut(|d| d.insert_temp(egui::Id::new(COPY_SELECTION), true));
         }
     });
+    if menu.is_some() {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(OPEN_MENU), true));
+    }
 }
 
 const COPY_SELECTION: &str = "copy_label_selection";
+
+/// Set by a chat entry whose menu is open, for the list to keep drawing it.
+const OPEN_MENU: &str = "chat_open_menu";
 
 /// Draws the chat log with its label text selection surviving a right-click: it cannot change while the right button is
 /// involved or a menu is open.
@@ -2555,7 +2559,8 @@ fn scroll_while_selecting(ui: &egui::Ui) {
         ui.data_mut(|d| d.insert_temp(id, pos.is_some_and(|p| view.contains(p))));
     }
     let from_log = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-    let Some(pos) = pos.filter(|_| down && from_log) else { return };
+    // Once a frame, also when the list lays itself out twice.
+    let Some(pos) = pos.filter(|_| down && from_log && ui.ctx().current_pass_index() == 0) else { return };
     let outside = if pos.y < view.top() {
         view.top() - pos.y
     } else if pos.y > view.bottom() {
@@ -2596,7 +2601,7 @@ mod tests {
 
     /// Every non-ASCII character in the string literals of the files that build UI text, skipping comment lines.
     fn ui_symbols() -> Vec<char> {
-        let sources = [include_str!("main.rs"), include_str!("runner.rs"), include_str!("history.rs"), include_str!("markdown.rs"), include_str!("sessions.rs"), include_str!("tasks.rs"), include_str!("handoff.rs"), include_str!("models.rs"), include_str!("presets.rs"), include_str!("usage_view.rs")];
+        let sources = [include_str!("main.rs"), include_str!("runner.rs"), include_str!("history.rs"), include_str!("markdown.rs"), include_str!("sessions.rs"), include_str!("tasks.rs"), include_str!("handoff.rs"), include_str!("models.rs"), include_str!("presets.rs"), include_str!("usage_view.rs"), include_str!("remote_view.rs"), include_str!("chat_log.rs")];
         let mut symbols: Vec<char> = sources
             .iter()
             .flat_map(|s| s.lines())
@@ -2763,13 +2768,16 @@ mod tests {
     }
 
     /// A chat log drawn without a window, to check what a mouse does to its text selection.
-    struct Log {
+    pub(crate) struct Log {
         ctx: egui::Context,
+        pub view: crate::chat_log::View,
+        pub size: egui::Vec2,
         time: f64,
+        /// How many entries were laid out for the last frame.
+        pub laid_out: usize,
         /// Every row of text painted last frame, with the position of its first letter's left edge.
-        text: Vec<(egui::Rect, String)>,
-        copied: Option<String>,
-        messages: Vec<String>,
+        pub text: Vec<(egui::Rect, String)>,
+        pub copied: Option<String>,
     }
 
     impl Log {
@@ -2782,8 +2790,14 @@ mod tests {
         }
 
         fn of(messages: &[&str]) -> Self {
-            let messages = messages.iter().map(|m| m.to_string()).collect();
-            let mut log = Log { ctx: egui::Context::default(), time: 0.0, text: vec![], copied: None, messages };
+            let entries = messages.iter().map(|m| super::Entry::Assistant(m.to_string()));
+            let view = crate::chat_log::View::past(&entries.collect());
+            Self::showing(view)
+        }
+
+        pub fn showing(view: crate::chat_log::View) -> Self {
+            let size = egui::vec2(420.0, 600.0);
+            let mut log = Log { ctx: egui::Context::default(), view, size, time: 0.0, laid_out: 0, text: vec![], copied: None };
             // Lay out twice: the scroll area knows its content size from the second frame.
             log.frame(vec![]);
             log.frame(vec![]);
@@ -2791,23 +2805,22 @@ mod tests {
         }
 
         /// Draws a frame and returns the selection rectangles painted in it.
-        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<egui::Rect> {
+        pub fn frame(&mut self, events: Vec<egui::Event>) -> Vec<egui::Rect> {
             self.time += 0.5;
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 600.0))),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
                 time: Some(self.time),
                 events,
                 ..Default::default()
             };
+            self.laid_out = 0;
             let output = self.ctx.run_ui(input, |ui| {
                 ui.label("A label outside the log");
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    super::keep_label_selection(ui, |ui| {
-                        for m in &self.messages {
-                            super::chat_entry(ui, "Dev", &super::Entry::Assistant(m.clone()), "", &Default::default());
-                        }
-                    });
-                });
+                let entry = |ui: &mut egui::Ui, entry: &super::Entry, sends: &super::Sends| {
+                    self.laid_out += 1;
+                    super::chat_entry(ui, "Dev", entry, "", sends);
+                };
+                self.view.show(ui, true, entry, |_| {});
             });
             self.text.clear();
             let fill = self.ctx.global_style().visuals.selection.bg_fill;
@@ -2832,20 +2845,20 @@ mod tests {
         }
 
         /// The middle of the first painted row containing `text`.
-        fn row(&self, text: &str) -> egui::Pos2 {
+        pub fn row(&self, text: &str) -> egui::Pos2 {
             self.text.iter().find(|(_, t)| t.contains(text)).unwrap_or_else(|| panic!("no {text:?} in {:?}", self.text)).0.center()
         }
 
-        fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        pub fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
             egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }
         }
 
-        fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        pub fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
             egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
         }
 
         /// Turns the mouse wheel by `delta` points over `at`, until the smooth scrolling is over.
-        fn scroll(&mut self, at: egui::Pos2, delta: egui::Vec2) {
+        pub fn scroll(&mut self, at: egui::Pos2, delta: egui::Vec2) {
             let (unit, phase) = (egui::MouseWheelUnit::Point, egui::TouchPhase::Move);
             self.frame(vec![egui::Event::PointerMoved(at)]);
             self.frame(vec![egui::Event::MouseWheel { unit, delta, phase, modifiers: Default::default() }]);
@@ -2854,13 +2867,13 @@ mod tests {
             }
         }
 
-        fn copy(&mut self) -> String {
+        pub fn copy(&mut self) -> String {
             self.frame(vec![egui::Event::Copy]);
             self.copied.clone().expect("something to copy")
         }
 
         /// Selects from `from` to `to` with the left button; returns the selection painted once it is released.
-        fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) -> Vec<egui::Rect> {
+        pub fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) -> Vec<egui::Rect> {
             use egui::{Event::PointerMoved, PointerButton::Primary};
             self.frame(vec![PointerMoved(from)]);
             self.frame(vec![Self::button(from, Primary, true)]);
