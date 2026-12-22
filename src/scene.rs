@@ -79,6 +79,8 @@ pub struct SceneInput {
     pub theme: Theme,
     /// The headers of groups 1.. (the remote teams), in order.
     pub headers: Vec<GroupHeader>,
+    /// The left press in progress is on a widget (a panel's resize handle, a window over the scene), not on the scene.
+    pub press_on_ui: bool,
 }
 
 /// The app's look: the scene's background and particles, and the palette the scene and the egui panels draw from.
@@ -837,6 +839,7 @@ fn to_world(cursor: Vec2, viewport: Rect, scale: f32, pan: Vec2) -> Vec2 {
 fn pointer(
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<&Camera, With<SceneCamera>>,
+    input: Res<SceneInput>,
     buttons: Res<ButtonInput<MouseButton>>,
     scroll: Res<AccumulatedMouseScroll>,
     time: Res<Time>,
@@ -868,6 +871,9 @@ fn pointer(
         if let Some(c) = inside {
             view.last = c;
         }
+    } else if input.press_on_ui {
+        // egui runs after this system, so it is known who got a press one frame later: before any drag of it.
+        view.press = None;
     }
     if let (Some(start), Some(c)) = (view.press, cursor)
         && buttons.pressed(MouseButton::Left)
@@ -1040,6 +1046,45 @@ mod tests {
         assert_eq!(to_world(viewport.center(), viewport, 2.0, Vec2::new(5.0, 7.0)), Vec2::new(5.0, 7.0));
         // 10 px right and 10 px down on screen, at 2 world units per pixel.
         assert_eq!(to_world(viewport.center() + Vec2::new(10.0, 10.0), viewport, 2.0, Vec2::ZERO), Vec2::new(20.0, -20.0));
+    }
+
+    #[test]
+    fn only_a_press_on_the_scene_pans_it() {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseScroll>()
+            .init_resource::<Time>()
+            .init_resource::<SceneInput>()
+            .init_resource::<SceneOutput>()
+            .insert_resource(Zoom(1.0))
+            .insert_resource(UserView { zoom: 1.0, pan: Vec2::ZERO, press: None, last: Vec2::ZERO, dragging: false })
+            .add_systems(Update, pointer);
+        let window = app.world_mut().spawn((Window::default(), PrimaryWindow)).id();
+        let mut camera = Camera::default();
+        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo { physical_size: UVec2::new(800, 600), scale_factor: 1.0 });
+        app.world_mut().spawn((camera, SceneCamera));
+
+        // Returns how far the drag panned. egui's verdict on a press comes after `pointer` has run for that frame.
+        let mut drag = |on_ui: bool| {
+            app.world_mut().resource_mut::<UserView>().pan = Vec2::ZERO;
+            for (i, x) in [700.0, 720.0, 760.0].into_iter().enumerate() {
+                app.world_mut().get_mut::<Window>(window).unwrap().set_physical_cursor_position(Some(bevy::math::DVec2::new(x, 300.0)));
+                let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+                buttons.clear();
+                if i == 0 {
+                    buttons.press(MouseButton::Left);
+                }
+                app.update();
+                app.world_mut().resource_mut::<SceneInput>().press_on_ui = on_ui;
+            }
+            app.world_mut().resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
+            app.update();
+            app.world().resource::<UserView>().pan
+        };
+        assert_eq!(drag(false), Vec2::new(-60.0, 0.0));
+        assert_eq!(drag(true), Vec2::ZERO);
+        // The verdict on the last press doesn't stick to the next one.
+        assert_eq!(drag(false), Vec2::new(-60.0, 0.0));
     }
 
     #[test]

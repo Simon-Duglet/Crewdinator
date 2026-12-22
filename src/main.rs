@@ -744,8 +744,11 @@ fn ui_system(
         f.installed = setup::is_installed();
     }
     notifications(&ctx, scene_rect, f);
+    if ctx.input(|i| i.pointer.primary_pressed()) {
+        scene.press_on_ui = press_on_ui(&ctx);
+    }
     if let Some(team) = f.store.teams.get_mut(f.selected) {
-        root.interact(scene_rect, egui::Id::new("scene"), egui::Sense::click())
+        root.interact(scene_rect, scene_id(), egui::Sense::click())
             .context_menu(|ui| scene_menu(ui, team, f.menu_on.as_deref(), &mut f.copied, &mut f.store.theme));
     }
 
@@ -764,6 +767,17 @@ fn ui_system(
 
     f.autosave();
     Ok(())
+}
+
+/// The egui widget that covers the scene.
+fn scene_id() -> egui::Id {
+    egui::Id::new("scene")
+}
+
+/// Whether a press at the pointer goes to a widget other than the scene. The rect alone can't tell: a panel's resize
+/// handle reaches a few points into the scene, and windows float over it.
+fn press_on_ui(ctx: &egui::Context) -> bool {
+    ctx.viewport(|v| v.hits.click.iter().chain(&v.hits.drag).any(|w| w.id != scene_id()))
 }
 
 fn legend(ctx: &egui::Context, rect: egui::Rect, empty: bool) {
@@ -2994,6 +3008,52 @@ mod tests {
             assert!(copied.trim_start().starts_with(start), "from {start:?}: {copied:?}");
             log.drag(to, from);
             assert_eq!(log.copy(), copied, "back to {start:?}");
+        }
+    }
+
+    #[test]
+    fn a_press_on_a_resize_handle_or_a_window_is_not_on_the_scene() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        let mut edge = 0.0;
+        // Laid out as `ui_system` does it: the scene is what the details panel leaves free.
+        let mut frame = |events| {
+            let mut on_ui = None;
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let panel = egui::Panel::right("details").resizable(true).default_size(470.0).size_range(340.0..=760.0).show(ui, |ui| {
+                    ui.allocate_rect(ui.available_rect_before_wrap(), egui::Sense::hover());
+                });
+                edge = panel.response.rect.left();
+                super::legend(ui.ctx(), screen.with_max_x(edge), false);
+                egui::Window::new("Setup").fixed_pos(egui::pos2(200.0, 200.0)).show(ui.ctx(), |ui| ui.label("Some text"));
+                if ui.input(|i| i.pointer.primary_pressed()) {
+                    on_ui = Some(super::press_on_ui(ui.ctx()));
+                }
+                ui.interact(screen.with_max_x(edge), super::scene_id(), egui::Sense::click());
+            });
+            output.drop_without_applying_deltas();
+            (on_ui, edge)
+        };
+        // Areas need a frame to learn their size before they are drawn in place.
+        frame(vec![]);
+        let (_, edge) = frame(vec![]);
+        let mut press = |x, y| {
+            let at = egui::pos2(x, y);
+            frame(vec![egui::Event::PointerMoved(at)]);
+            let (on_ui, _) = frame(vec![Log::button(at, egui::PointerButton::Primary, true)]);
+            frame(vec![Log::button(at, egui::PointerButton::Primary, false)]);
+            on_ui.expect("a press")
+        };
+        for (x, y, on_ui, what) in [
+            (edge - 3.0, 400.0, true, "the handle, on its scene side"),
+            (edge + 3.0, 400.0, true, "the handle, on its panel side"),
+            (220.0, 212.0, true, "a window"),
+            (edge - 20.0, 400.0, false, "the scene next to the handle"),
+            (100.0, 300.0, false, "the scene"),
+            (60.0, 18.0, false, "the hint over the scene"),
+            (50.0, 490.0, false, "the legend over the scene"),
+        ] {
+            assert_eq!(press(x, y), on_ui, "{what}");
         }
     }
 
