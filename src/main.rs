@@ -1491,14 +1491,17 @@ fn roles_editor(ui: &mut egui::Ui, team: &mut Team) {
     for (i, r) in team.roles.iter_mut().enumerate() {
         let before = r.name.trim().to_string();
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            // Wraps onto more lines when the panel is narrow, as the Agents cards do.
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Name");
                 ui.add(egui::TextEdit::singleline(&mut r.name).desired_width(180.0));
                 if r.name.trim() != before {
                     renamed = Some((before.clone(), r.name.trim().to_string()));
                 }
+                wrap_before_combo(ui, "Model", if r.model.is_empty() { "lead's" } else { &r.model });
                 ui.label("Model");
                 pick(ui, ("role_model", i), &mut r.model, &MODELS, "lead's");
+                wrap_before_combo(ui, "Effort", if r.effort.is_empty() { "lead's" } else { &r.effort });
                 ui.label("Effort");
                 pick(ui, ("role_effort", i), &mut r.effort, &EFFORTS, "lead's");
                 if ui.button("Delete").clicked() {
@@ -1523,7 +1526,7 @@ fn roles_editor(ui: &mut egui::Ui, team: &mut Team) {
     if let Some(i) = remove {
         team.roles.remove(i);
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.button("+ Role").clicked() {
             team.roles.push(team::TeamRole::new(&format!("Role {}", team.roles.len() + 1), ""));
         }
@@ -3054,6 +3057,37 @@ mod tests {
             (50.0, 490.0, false, "the legend over the scene"),
         ] {
             assert_eq!(press(x, y), on_ui, "{what}");
+        }
+    }
+
+    #[test]
+    fn role_and_agent_cards_fit_a_narrow_panel() {
+        let mut team = Team::new("T");
+        for (role, model, effort) in [("Developer", "", ""), ("Documentation writer", "sonnet", "high")] {
+            team.roles.push(crate::team::TeamRole { model: model.into(), effort: effort.into(), ..crate::team::TeamRole::new(role, "Prompt.") });
+        }
+        team.members.push(Member::new("Dev", Role::Developer));
+        team.members.push(Member { team_role: "Documentation writer".into(), ..Member::new("Writer", Role::Custom) });
+        // The details panel at its default and its minimum width, less its margins.
+        for width in [470.0, 340.0].map(|w| w - 16.0) {
+            for (tab, editor) in [("Roles", super::roles_editor as fn(&mut egui::Ui, &mut Team)), ("Agents", super::members_editor)] {
+                let ctx = egui::Context::default();
+                for _ in 0..3 {
+                    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1000.0));
+                    let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1000.0));
+                        editor(&mut ui.new_child(egui::UiBuilder::new().max_rect(rect)), &mut team);
+                    });
+                    output.drop_without_applying_deltas();
+                }
+                let controls: Vec<egui::Rect> = ctx.viewport(|v| {
+                    let widgets = v.prev_pass.widgets.layers().flat_map(|(_, w)| w).filter(|w| w.sense.senses_click());
+                    widgets.map(|w| w.rect).collect()
+                });
+                assert!(controls.len() > 10, "{tab}: {} controls", controls.len());
+                let widest = controls.iter().map(|r| r.right()).fold(0.0, f32::max);
+                assert!(widest <= width + 0.5, "{tab} at {width}: a control ends at {widest}");
+            }
         }
     }
 
