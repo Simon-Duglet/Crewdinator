@@ -1188,7 +1188,7 @@ pub fn tick(f: &mut crate::Factory, before: &Seats) {
         let Some(list) = f.board.list(team) else { continue };
         match f.links.links.get_mut(&team.id) {
             Some(Link::Master(m)) => master_tick(m, team, list, before, &mut f.running, &mut f.notifications),
-            Some(Link::Worker(w)) => worker_tick(w, team, list, before, &mut f.running, &mut f.tags),
+            Some(Link::Worker(w)) => worker_tick(w, team, list, before, &mut f.running, &mut f.tags, &mut f.ledger),
             _ => {}
         }
     }
@@ -1228,7 +1228,15 @@ fn master_tick(m: &mut MasterLink, team: &Team, list: &tasks::List, before: &Sea
     }
 }
 
-fn worker_tick(w: &mut WorkerLink, team: &Team, list: &tasks::List, before: &Seats, running: &mut crate::Running, tags: &mut HashMap<String, String>) {
+fn worker_tick(
+    w: &mut WorkerLink,
+    team: &Team,
+    list: &tasks::List,
+    before: &Seats,
+    running: &mut crate::Running,
+    tags: &mut HashMap<String, String>,
+    ledger: &mut crate::ledger::Ledger,
+) {
     let (connected, generation, inbox) = {
         let mut s = w.shared.lock().unwrap();
         (s.connected, s.generation, std::mem::take(&mut s.inbox))
@@ -1239,7 +1247,7 @@ fn worker_tick(w: &mut WorkerLink, team: &Team, list: &tasks::List, before: &Sea
                 w.tasks.push(QueueItem { id, subject, description, origin, status: QueueStatus::Claimed, claimed_by: None, result: None })
             }
             ToWorker::Command { command } => {
-                if let Err(text) = run_command(&w.config, team, command, running, tags) {
+                if let Err(text) = run_command(&w.config, team, command, running, tags, ledger) {
                     w.hold(&ToMaster::Error { text });
                 }
             }
@@ -1295,7 +1303,14 @@ fn worker_tick(w: &mut WorkerLink, team: &Team, list: &tasks::List, before: &Sea
     }
 }
 
-fn run_command(config: &Config, team: &Team, command: Command, running: &mut crate::Running, tags: &mut HashMap<String, String>) -> Result<(), String> {
+fn run_command(
+    config: &Config,
+    team: &Team,
+    command: Command,
+    running: &mut crate::Running,
+    tags: &mut HashMap<String, String>,
+    ledger: &mut crate::ledger::Ledger,
+) -> Result<(), String> {
     let machine = config.machine_name();
     if !config.allow_remote_control {
         return Err(format!("remote control is off for {} on {machine}", team.name));
@@ -1309,7 +1324,7 @@ fn run_command(config: &Config, team: &Team, command: Command, running: &mut cra
             Ok(())
         }
         Command::StopTeam => {
-            running.retain(|(t, _), _| *t != team.name);
+            ledger.stop(Some(&team.name), running);
             Ok(())
         }
         Command::MessageLead { text } => {
@@ -1616,6 +1631,24 @@ mod tests {
         let (code, body) = command("/remotes/win%20pc/My%20App/command", r#"{"action":"stop_team"}"#);
         assert!(code == 409 && body.contains("by hand"), "{body}");
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_team_the_master_stops_keeps_what_its_agents_used() {
+        use crate::ledger::tests::{Records, result};
+        let (lists, records) = (tasks::tests::Lists::new("remote-stop"), Records::new("remote-stop"));
+        let mut team = Team::new("T");
+        team.remote.allow_remote_control = true;
+        let (teams, mut ledger, mut board) = ([team.clone()], records.ledger(), lists.board());
+        let mut running = crate::Running::from([(("T".into(), team.lead_name()), crate::Agent::fake(61, "T-lead-ab12"))]);
+        ledger.collect(&teams, &running);
+        board.refresh(&teams, 0, &seats(&running), &HashMap::new());
+        ledger.refresh(&teams, 0, &board, &running, Instant::now(), |_| true);
+        running.values().for_each(|a| a.replay(Some(&result("l1", 0.25, 0.25))));
+        run_command(&team.remote, &team, Command::StopTeam, &mut running, &mut HashMap::new(), &mut ledger).unwrap();
+        assert!(running.is_empty());
+        let runs = records.read(&team).runs;
+        assert!(runs.len() == 1 && runs[0].end == crate::ledger::End::Stopped && (runs[0].total().cost_usd - 0.25).abs() < 1e-9);
     }
 
     #[test]

@@ -564,7 +564,7 @@ fn is_task((id, subject): &(String, String), task: &Task) -> bool {
 }
 
 // Session-start hooks may read while we write, so never expose a half-written file.
-fn write_atomic(path: &PathBuf, text: &str) -> io::Result<()> {
+pub fn write_atomic(path: &PathBuf, text: &str) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, text)?;
     fs::rename(tmp, path)

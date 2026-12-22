@@ -150,13 +150,47 @@ struct Shared {
     retry_at: Option<Instant>,
     /// The watchdog interrupted a stalled turn; the turn's end is then resumed like a connection error.
     interrupted: bool,
-    /// Tokens and cost of the whole session, from the latest `result`.
-    usage: Usage,
+    /// For its reports: see `Report`.
+    launch: u32,
+    resumed: bool,
+    /// The model of the last answer, subagents' aside.
+    model: String,
+    /// What the `result` events said the session used, until the ledger takes it.
+    reports: Vec<Report>,
+    /// The model answered since the last `result`, so tokens were used that no report has yet.
+    unreported: bool,
+    /// Subagents answered since the last `result`.
+    subagents: bool,
 }
 
-/// Token counts and cost of a session. Claude reports them cumulatively in every `result` event, and restores
-/// them on `--resume`, so the latest one is the session's total.
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
+/// Numbers the processes the app starts.
+static LAUNCHES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+fn next_launch() -> u32 {
+    LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a `result` event says its session used.
+#[derive(Clone, Debug)]
+pub struct Report {
+    pub session: String,
+    /// The process it comes from: another one may count from somewhere else.
+    pub launch: u32,
+    /// That process resumed a session, so `total` may include what came before it.
+    pub resumed: bool,
+    pub model: String,
+    /// Since the counters started; None when the event does not say.
+    pub total: Option<Usage>,
+    /// The turn that just ended, without its subagents and its cost.
+    pub turn: Usage,
+    /// The turn had subagents, so the counters grew by more than `turn`; Claude does not say by how much.
+    pub subagents: bool,
+}
+
+/// Token counts and cost. Claude reports them cumulatively in every `result` event. On `--resume` they go on from
+/// where the earlier process left them when it exited by itself or on SIGTERM; one that was killed left nothing, so
+/// they go on from an even earlier one, or from zero. Only `ledger` can tell what a session used in all.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     pub input: u64,
     pub output: u64,
@@ -173,7 +207,7 @@ impl Usage {
     /// Sums `modelUsage` over every model the session used (subagents can run on another model).
     fn from_result(event: &Value) -> Option<Self> {
         let models = event["modelUsage"].as_object()?;
-        let mut u = Usage { cost_usd: event["total_cost_usd"].as_f64().unwrap_or(0.0), ..Default::default() };
+        let mut u = Usage { cost_usd: event["total_cost_usd"].as_f64()?, ..Default::default() };
         for m in models.values() {
             let n = |k: &str| m[k].as_u64().unwrap_or(0);
             u.input += n("inputTokens");
@@ -182,6 +216,17 @@ impl Usage {
             u.cache_write += n("cacheCreationInputTokens");
         }
         Some(u)
+    }
+
+    fn of_turn(event: &Value) -> Self {
+        let n = |k: &str| event["usage"][k].as_u64().unwrap_or(0);
+        Usage {
+            input: n("input_tokens"),
+            output: n("output_tokens"),
+            cache_read: n("cache_read_input_tokens"),
+            cache_write: n("cache_creation_input_tokens"),
+            cost_usd: 0.0,
+        }
     }
 }
 
@@ -310,7 +355,8 @@ impl Agent {
         record(child.id(), &display);
         #[cfg(windows)]
         let job = Job::adopt(&child);
-        let shared = Arc::new(Mutex::new(Shared { status: Some(Status::Starting), model_flag: !launch.model.trim().is_empty(), ..Default::default() }));
+        let (launch_number, resumed) = (next_launch(), launch.resume.is_some());
+        let shared = Arc::new(Mutex::new(Shared { status: Some(Status::Starting), launch: launch_number, resumed, model_flag: !launch.model.trim().is_empty(), ..Default::default() }));
 
         let stdout = child.stdout.take().expect("piped stdout");
         let (s, r) = (shared.clone(), repaint.clone());
@@ -395,8 +441,17 @@ impl Agent {
         self.shared.lock().unwrap().thumbnail.clone()
     }
 
-    pub fn usage(&self) -> Usage {
-        self.shared.lock().unwrap().usage
+    /// Takes what Claude reported of the session's usage since the last call, and tells whether it used tokens that no
+    /// report has yet: lost to the app if it ends now. Both at once, since a report can come in at any time.
+    pub fn take_reports(&self) -> (Vec<Report>, bool) {
+        let mut shared = self.shared.lock().unwrap();
+        (std::mem::take(&mut shared.reports), shared.unreported)
+    }
+
+    /// The number of its process, and whether that resumed a session, as in its reports.
+    pub fn launch(&self) -> (u32, bool) {
+        let shared = self.shared.lock().unwrap();
+        (shared.launch, shared.resumed)
     }
 
     pub fn session_id(&self) -> Option<String> {
@@ -515,7 +570,7 @@ impl Agent {
 impl Agent {
     /// An agent without a process, for tests: `replay` stands in for what `claude` prints.
     pub fn fake(pid: u32, name: &str) -> Self {
-        let shared = Shared { status: Some(Status::Idle), stdin: Some(Box::new(std::io::sink())), ..Default::default() };
+        let shared = Shared { status: Some(Status::Idle), stdin: Some(Box::new(std::io::sink())), launch: next_launch(), ..Default::default() };
         NAMES.lock().unwrap().insert(pid, name.into());
         Self {
             pid,
@@ -527,6 +582,12 @@ impl Agent {
             _job: Job(0),
             fake: true,
         }
+    }
+
+    /// As one started with `--resume`.
+    pub fn resuming(self) -> Self {
+        self.shared.lock().unwrap().resumed = true;
+        self
     }
 
     /// Takes one line of the session's output; None is its end.
@@ -798,6 +859,15 @@ fn apply(shared: &mut Shared, event: &Value) {
             _ => {}
         },
         (Some("assistant"), _) => {
+            // Claude's own error messages carry the model "<synthetic>".
+            if let Some(model) = event["message"]["model"].as_str().filter(|m| !m.starts_with('<')) {
+                shared.unreported = true;
+                if event["parent_tool_use_id"].is_null() {
+                    shared.model = model.into();
+                } else {
+                    shared.subagents = true;
+                }
+            }
             for block in event["message"]["content"].as_array().into_iter().flatten() {
                 match block["type"].as_str() {
                     Some("text") => shared.entries.push(Entry::Assistant(block["text"].as_str().unwrap_or("").into())),
@@ -878,9 +948,17 @@ fn apply(shared: &mut Shared, event: &Value) {
             }
         }
         (Some("result"), _) => {
-            if let Some(u) = Usage::from_result(event) {
-                shared.usage = u;
-            }
+            let subagents = std::mem::take(&mut shared.subagents);
+            shared.reports.push(Report {
+                session: shared.session_id.clone().unwrap_or_default(),
+                launch: shared.launch,
+                resumed: shared.resumed,
+                model: shared.model.clone(),
+                total: Usage::from_result(event),
+                turn: Usage::of_turn(event),
+                subagents,
+            });
+            shared.unreported = false;
             shared.status = Some(Status::Idle);
             shared.running_tools.clear();
             handoff::unconfirm(&mut shared.entries, "The turn ended before Claude said whether it was sent.");
@@ -1054,8 +1132,9 @@ mod tests {
             "modelUsage":{"a":{"inputTokens":1,"outputTokens":2,"cacheReadInputTokens":3,"cacheCreationInputTokens":4},
                           "b":{"inputTokens":10,"outputTokens":20}}}));
         assert!(s.status == Some(Status::Idle));
-        assert_eq!(s.usage, Usage { input: 11, output: 22, cache_read: 3, cache_write: 4, cost_usd: 0.5 });
-        assert_eq!(s.usage.tokens(), 40);
+        let total = s.reports[0].total.unwrap();
+        assert_eq!(total, Usage { input: 11, output: 22, cache_read: 3, cache_write: 4, cost_usd: 0.5 });
+        assert_eq!(total.tokens(), 40);
         apply(&mut s, &json!({"type":"system","subtype":"task_started","task_id":"b1"}));
         assert!(s.status() == Status::Working);
         apply(&mut s, &json!({"type":"system","subtype":"task_notification","task_id":"b1","status":"completed"}));
@@ -1084,6 +1163,28 @@ mod tests {
         apply(&mut s, &json!({"type":"control_cancel_request","request_id":"q1"}));
         let ids: Vec<&str> = s.questions.iter().map(|q| q.request_id.as_str()).collect();
         assert_eq!(ids, ["q2"]);
+    }
+
+    #[test]
+    fn each_result_is_reported_once_with_the_model_that_answered() {
+        let agent = Agent::fake(30, "Dev-ab12");
+        let answer = |model: &str, parent: Value| agent.replay(Some(&json!({"type":"assistant","session_id":"s","parent_tool_use_id":parent,"message":{"model":model,"content":[]}}).to_string()));
+        answer("claude-opus-5-6", Value::Null);
+        answer("claude-haiku-5-5", json!("t1"));
+        answer("<synthetic>", Value::Null);
+        assert!(matches!(agent.take_reports(), (none, true) if none.is_empty()));
+        let usage = json!({"input_tokens":1,"output_tokens":2,"cache_read_input_tokens":3,"cache_creation_input_tokens":4});
+        agent.replay(Some(&json!({"type":"result","session_id":"s","total_cost_usd":0.1,"modelUsage":{},"usage":usage}).to_string()));
+        // Without the cost the event says nothing of the total: zero would read as an older event.
+        agent.replay(Some(r#"{"type":"result","session_id":"s","modelUsage":{}}"#));
+        let (reports, unreported) = agent.take_reports();
+        assert!(!unreported);
+        assert_eq!(reports.iter().map(|r| r.subagents).collect::<Vec<_>>(), [true, false]);
+        assert_eq!((reports[0].session.as_str(), reports[0].model.as_str(), reports[0].resumed), ("s", "claude-opus-5-6", false));
+        assert_eq!(reports[0].turn, Usage { input: 1, output: 2, cache_read: 3, cache_write: 4, cost_usd: 0.0 });
+        assert_eq!(reports.iter().map(|r| r.total.map(|t| t.cost_usd)).collect::<Vec<_>>(), [Some(0.1), None]);
+        assert!(agent.take_reports().0.is_empty());
+        assert_ne!(Agent::fake(31, "Dev-ab12").shared.lock().unwrap().launch, reports[0].launch);
     }
 
     #[test]

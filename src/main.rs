@@ -4,6 +4,7 @@
 mod attach;
 mod handoff;
 mod history;
+mod ledger;
 mod links;
 mod live;
 mod markdown;
@@ -23,6 +24,7 @@ mod setup;
 mod tasks;
 mod team;
 mod usage;
+mod usage_view;
 mod wizard;
 
 use bevy::camera::visibility::RenderLayers;
@@ -50,6 +52,7 @@ enum View {
     Routines,
     Secrets,
     Remote,
+    Usage,
     Chat,
 }
 
@@ -135,7 +138,15 @@ fn main() {
         .add_systems(Startup, setup_cameras)
         .add_systems(EguiPrimaryContextPass, (set_text_rendering, ui_system).chain())
         .add_systems(Update, set_window_icon)
+        .add_systems(Last, stop_agents_on_exit.after(bevy::window::ExitSystems))
         .run();
+}
+
+/// Stops every team when the app exits, so that what the agents used last is saved.
+fn stop_agents_on_exit(mut exit: MessageReader<AppExit>, mut factory: ResMut<Factory>) {
+    if exit.read().next().is_some() {
+        factory.stop(None);
+    }
 }
 
 /// Sets res/logo-256.png as the window icon once winit has created the window. Wayland ignores it and
@@ -245,6 +256,8 @@ struct Factory {
     routine_next: HashMap<(String, String, team::Schedule), i64>,
     planner: sessions::Planner,
     handoffs: handoff::Handoffs,
+    /// What each team's agents used.
+    ledger: ledger::Ledger,
     secret_form: SecretForm,
     /// The action being created or edited in the Actions tab's dialog.
     action_edit: Option<ActionEdit>,
@@ -311,12 +324,16 @@ impl Factory {
             sessions: live::read_sessions(),
             installed: setup::is_installed(),
             wizard: open_setup.then(wizard::Wizard::new),
-            ..Self::of(store, tasks::Board::new(dirs::home_dir().expect("no home directory").join(".claude/tasks")))
+            ..Self::of(
+                store,
+                tasks::Board::new(dirs::home_dir().expect("no home directory").join(".claude/tasks")),
+                ledger::Ledger::new(team::data_dir().join("usage")),
+            )
         }
     }
 
-    /// The app on `store` and `board`, with nothing running and nothing read yet.
-    fn of(store: Store, board: tasks::Board) -> Self {
+    /// The app on `store`, `board` and `ledger`, with nothing running and nothing read yet.
+    fn of(store: Store, board: tasks::Board, ledger: ledger::Ledger) -> Self {
         Self {
             store,
             saved: String::new(),
@@ -340,6 +357,7 @@ impl Factory {
             routine_next: HashMap::new(),
             planner: sessions::Planner::default(),
             handoffs: handoff::Handoffs::default(),
+            ledger,
             secret_form: SecretForm::default(),
             action_edit: None,
             action_run: None,
@@ -380,17 +398,29 @@ impl Factory {
     fn refresh_teams(&mut self) {
         // Before the task lists: what an agent did until it came to rest is then on them.
         let mut seats = sessions::seats(&self.running);
+        self.ledger.collect(&self.store.teams, &self.running);
         self.board.refresh(&self.store.teams, self.selected, &seats, &self.tags);
         self.record_sessions();
         self.handoffs.tick(&mut self.running, &self.tags, Instant::now(), Agent::registered);
         self.run_routines();
         // A message may have started a turn since.
         seats.iter_mut().for_each(|(k, s)| s.at_rest &= self.running[k].at_rest());
-        for r in self.planner.decide(&mut self.store, &self.board, &seats) {
+        let restarts = self.planner.decide(&mut self.store, &self.board, &seats);
+        self.ledger.refresh(&self.store.teams, self.selected, &self.board, &self.running, Instant::now(), Agent::registered);
+        for r in restarts {
             let Some(team) = self.store.teams.iter().find(|t| t.name == r.team) else { continue };
-            sessions::restart_seat(team, r, None, &mut self.running, &mut self.tags);
+            sessions::restart_seat(team, r, None, &mut self.running, &mut self.tags, &mut self.ledger);
         }
         remote::tick(self, &seats);
+    }
+
+    /// Stops the team called `team`, or all of them, after a last look at the tasks: some may be done since the last
+    /// refresh.
+    fn stop(&mut self, team: Option<&str>) {
+        self.ledger.collect(&self.store.teams, &self.running);
+        self.board.refresh(&self.store.teams, self.selected, &sessions::seats(&self.running), &self.tags);
+        self.ledger.refresh(&self.store.teams, self.selected, &self.board, &self.running, Instant::now(), Agent::registered);
+        self.ledger.stop(team, &mut self.running);
     }
 
     /// Displays another team.
@@ -405,7 +435,11 @@ impl Factory {
     /// Empties the displayed team's task list, or says what is still on it.
     fn clear_tasks(&mut self) {
         let Some(team) = self.store.teams.get(self.selected).cloned() else { return };
-        let problem = match self.planner.clear(&mut self.store, &mut self.board, &team) {
+        let cleared = self.planner.clear(&mut self.store, &mut self.board, &team);
+        if let Ok(left) = &cleared {
+            self.ledger.cleared(&team, left);
+        }
+        let problem = match cleared {
             Ok(left) if left.is_empty() => return,
             Ok(left) => format!("The task list was not fully cleared. Still on it: #{}", left.join(", #")),
             Err(e) => format!("The task list was not cleared: {e}"),
@@ -846,7 +880,7 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
         return;
     }
     f.selected = f.selected.min(f.store.teams.len() - 1);
-    // Wrapped: seven tabs overflow a narrow details panel.
+    // Wrapped: eight tabs overflow a narrow details panel.
     ui.horizontal_wrapped(|ui| {
         for (view, name) in [
             (View::Design, "Design"),
@@ -855,6 +889,7 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
             (View::Routines, "Routines"),
             (View::Secrets, "Secrets"),
             (View::Remote, "Remote link"),
+            (View::Usage, "Usage"),
             (View::Chat, "Chat"),
         ] {
             ui.selectable_value(&mut f.view, view, egui::RichText::new(name).heading());
@@ -863,6 +898,7 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
     ui.separator();
     let mut delete = false;
     let mut export = false;
+    let mut stop = false;
     let team = &mut f.store.teams[f.selected];
     match f.view {
         View::Design => {
@@ -909,6 +945,9 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
                 }
             });
         }
+        View::Usage => {
+            egui::ScrollArea::vertical().show(ui, |ui| usage_view::tab(ui, f.ledger.book(team), f.board.list(team).map(|l| &**l)));
+        }
         View::Chat if remote_view::parse(&f.chat_with).is_some() => {
             if let Some(status) = remote_view::panel(ui, remotes, &mut f.chat_with, &mut f.draft) {
                 f.status = status;
@@ -919,9 +958,11 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
                 running: &mut f.running,
                 tags: &mut f.tags,
                 handoffs: &mut f.handoffs,
+                ledger: &mut f.ledger,
                 chat_with: &mut f.chat_with,
                 draft: &mut f.draft,
                 attachments: &mut f.attachments,
+                stop: &mut stop,
             };
             chat_view(ui, team, chat, &mut f.history, &f.store.history, messages)
         }
@@ -934,12 +975,14 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
             Err(e) => format!("Export failed: {e}"),
         };
     }
-    if delete {
+    if stop || delete {
         let name = f.store.teams[f.selected].name.clone();
-        f.running.retain(|(t, _), _| *t != name);
+        f.stop(Some(&name));
+    }
+    if delete {
         let team = f.store.teams.remove(f.selected);
         if let Err(e) = secrets::remove_all(&secrets::Keychain, &team) {
-            f.status = format!("Deleted {name}, but not all of its secrets: {e}");
+            f.status = format!("Deleted {}, but not all of its secrets: {e}", team.name);
         }
         f.show_team(f.selected.saturating_sub(1));
     }
@@ -1907,61 +1950,23 @@ struct Chat<'a> {
     running: &'a mut Running,
     tags: &'a mut HashMap<String, String>,
     handoffs: &'a mut handoff::Handoffs,
+    ledger: &'a mut ledger::Ledger,
     chat_with: &'a mut String,
     draft: &'a mut String,
     attachments: &'a mut Vec<std::path::PathBuf>,
+    /// Set when Stop team is clicked.
+    stop: &'a mut bool,
 }
 
 /// Tallest the chat input grows before it scrolls inside.
 const CHAT_INPUT_MAX_HEIGHT: f32 = 160.0;
 
-/// "1.2M tok · $3.45" for a usage, with the token breakdown kept for the hover.
-fn usage_text(u: runner::Usage) -> String {
-    fn short(n: u64) -> String {
-        match n {
-            0..1_000 => n.to_string(),
-            1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
-            _ => format!("{:.1}M", n as f64 / 1e6),
-        }
-    }
-    format!("{} tok · ${:.2}", short(u.tokens()), u.cost_usd)
-}
-
-fn usage_detail(u: runner::Usage) -> String {
-    format!("input {}, output {}, cache read {}, cache write {}", u.input, u.output, u.cache_read, u.cache_write)
-}
-
-/// The selected agent's tokens and cost, and the team's total with a per-agent breakdown on hover.
-fn usage_line(ui: &mut egui::Ui, team: &Team, running: &Running, chat_with: &str) {
-    let lead = team.lead_name();
-    let names = std::iter::once(lead.clone()).chain(team.members.iter().map(|m| m.name.clone()));
-    let per_agent: Vec<(String, runner::Usage)> =
-        names.filter_map(|n| running.get(&(team.name.clone(), n.clone())).map(|a| (n, a.usage()))).collect();
-    let mut total = runner::Usage::default();
-    per_agent.iter().for_each(|(_, u)| total += *u);
-    ui.horizontal(|ui| {
-        if let Some((_, u)) = per_agent.iter().find(|(n, _)| n == chat_with) {
-            let who = if chat_with == lead { "Lead" } else { chat_with };
-            ui.label(egui::RichText::new(format!("{who}: {}", usage_text(*u))).weak()).on_hover_text(usage_detail(*u));
-            ui.separator();
-        }
-        let breakdown: Vec<String> = per_agent
-            .iter()
-            .map(|(n, u)| format!("{}: {}", if *n == lead { "Lead" } else { n }, usage_text(*u)))
-            .collect();
-        ui.label(egui::RichText::new(format!("Team: {}", usage_text(total))).weak())
-            .on_hover_text(format!("{}\n\n{}\n\nCounted from each session's start, resumed sessions included; updated after every turn.", breakdown.join("\n"), usage_detail(total)));
-    });
-}
-
 fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryView, past: &[PastSession], messages: &mut Vec<(String, String)>) {
-    let Chat { running, tags, handoffs, chat_with, draft, attachments } = chat;
+    let Chat { running, tags, handoffs, ledger, chat_with, draft, attachments, stop } = chat;
     let team_running = running.keys().any(|(t, _)| *t == team.name);
     ui.horizontal(|ui| {
         if team_running {
-            if ui.button("Stop team").clicked() {
-                running.retain(|(t, _), _| *t != team.name);
-            }
+            *stop = ui.button("Stop team").clicked();
         } else if ui.add_enabled(!team.members.is_empty(), egui::Button::new("Start team")).clicked() {
             start_team(team, running, tags);
         }
@@ -1994,7 +1999,8 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
         }
     });
     if team_running {
-        usage_line(ui, team, running, chat_with);
+        let session = running.get(&(team.name.clone(), chat_with.clone())).and_then(|a| a.session_id());
+        usage_view::line(ui, ledger.book(team), if *chat_with == lead { "Lead" } else { chat_with }, session.as_deref());
     }
     let key = (team.name.clone(), chat_with.clone());
     if hv.open {
@@ -2002,7 +2008,7 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
         if let Some((summary, entries)) = history_view(ui, team, &key.1, past, hv, live_id) {
             let why = "Reopened from the history".into();
             let restart = sessions::Restart { team: team.name.clone(), agent: key.1.clone(), resume: Some(summary.id), why, prompt: None };
-            sessions::restart_seat(team, restart, Some(entries), running, tags);
+            sessions::restart_seat(team, restart, Some(entries), running, tags, ledger);
             hv.open = false;
             hv.viewing = None;
         }
@@ -2590,7 +2596,7 @@ mod tests {
 
     /// Every non-ASCII character in the string literals of the files that build UI text, skipping comment lines.
     fn ui_symbols() -> Vec<char> {
-        let sources = [include_str!("main.rs"), include_str!("runner.rs"), include_str!("history.rs"), include_str!("markdown.rs"), include_str!("sessions.rs"), include_str!("tasks.rs"), include_str!("handoff.rs"), include_str!("models.rs"), include_str!("presets.rs")];
+        let sources = [include_str!("main.rs"), include_str!("runner.rs"), include_str!("history.rs"), include_str!("markdown.rs"), include_str!("sessions.rs"), include_str!("tasks.rs"), include_str!("handoff.rs"), include_str!("models.rs"), include_str!("presets.rs"), include_str!("usage_view.rs")];
         let mut symbols: Vec<char> = sources
             .iter()
             .flat_map(|s| s.lines())
@@ -2648,7 +2654,60 @@ mod tests {
 
     /// The app with teams A and B on temporary task lists, and nothing running.
     fn app(lists: &crate::tasks::tests::Lists) -> super::Factory {
-        super::Factory::of(Store { teams: vec![Team::new("A"), Team::new("B")], ..Store::default() }, lists.board())
+        app_with(lists, &crate::ledger::tests::Records::new("app"))
+    }
+
+    fn app_with(lists: &crate::tasks::tests::Lists, records: &crate::ledger::tests::Records) -> super::Factory {
+        super::Factory::of(Store { teams: vec![Team::new("A"), Team::new("B")], ..Store::default() }, lists.board(), records.ledger())
+    }
+
+    #[test]
+    fn what_agents_used_last_is_saved_when_the_app_exits() {
+        use bevy::prelude::*;
+        let lists = crate::tasks::tests::Lists::new("app-exit");
+        let records = crate::ledger::tests::Records::new("app-exit");
+        let mut f = app_with(&lists, &records);
+        let teams = f.store.teams.clone();
+        for (i, t) in teams.iter().enumerate() {
+            f.running.insert((t.name.clone(), t.lead_name()), crate::runner::Agent::fake(50 + i as u32, "lead"));
+        }
+        let end_turn = |f: &super::Factory, session: &str, total: f64| {
+            f.running.values().zip(["1", "2"]).for_each(|(a, n)| a.replay(Some(&crate::ledger::tests::result(&format!("{session}{n}"), total, 0.1))));
+        };
+        end_turn(&f, "s", 0.1);
+        f.refresh_teams();
+        end_turn(&f, "s", 0.2);
+        // Done since the last refresh too.
+        teams.iter().for_each(|t| lists.put(t, 1, "one", "completed", None));
+        let mut app = App::new();
+        app.insert_resource(f).add_systems(Last, super::stop_agents_on_exit);
+        app.update();
+        assert_eq!(app.world().resource::<super::Factory>().running.len(), 2);
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        assert!(app.world().resource::<super::Factory>().running.is_empty());
+        for t in &teams {
+            let runs = records.read(t).runs;
+            assert!(runs.len() == 1 && runs[0].end == crate::ledger::End::Stopped && (runs[0].total().cost_usd - 0.2).abs() < 1e-9, "{runs:?}");
+            assert_eq!(runs[0].completed.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_team_that_is_stopped_keeps_the_tasks_it_just_completed() {
+        let lists = crate::tasks::tests::Lists::new("app-stop");
+        let records = crate::ledger::tests::Records::new("app-stop");
+        let mut f = app_with(&lists, &records);
+        let team = f.store.teams[0].clone();
+        f.running.insert((team.name.clone(), team.lead_name()), crate::runner::Agent::fake(55, "lead"));
+        f.refresh_teams();
+        lists.put(&team, 1, "one", "completed", None);
+        // Cannot be read: the one above is complete all the same.
+        lists.write(&team, 2, "{\"id\":");
+        f.running.values().for_each(|a| a.replay(Some(&crate::ledger::tests::result("s", 0.5, 0.5))));
+        f.stop(Some("A"));
+        assert!(f.running.is_empty());
+        assert_eq!(records.read(&team).runs[0].cost_per_task(), Some(0.5));
     }
 
     #[test]

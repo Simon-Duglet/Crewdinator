@@ -231,7 +231,7 @@ pub fn unsent(log: &[Entry]) -> Vec<Attempt> {
 }
 
 /// How long the app waits for a teammate a message failed to reach before it leaves the retry to the user.
-const READY_TIMEOUT: Duration = Duration::from_secs(60);
+pub const READY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Delivers messages to the chats, and follows the ones that failed until their recipient can take another try.
 #[derive(Default)]

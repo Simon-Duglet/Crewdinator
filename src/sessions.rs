@@ -1,6 +1,7 @@
 //! The session manager: decides when an agent goes on to another session, and restarts it. The planner works only on
 //! what it is given, so it runs in tests without agents.
 use crate::Running;
+use crate::ledger::Ledger;
 use crate::runner::{Agent, Entry, Status};
 use crate::tasks::{Board, List, Task};
 use crate::team::{Store, Team};
@@ -276,12 +277,16 @@ fn reopened_prompt(task: &str, others: &[String]) -> String {
 /// Restarts one agent, the only way an agent is restarted. Its chat stays on screen, or `chat` replaces it (a past
 /// conversation), with the reason below. The rest of the team keeps running; if it was stopped, only this agent
 /// starts.
-pub fn restart_seat(team: &Team, r: Restart, chat: Option<Vec<Entry>>, running: &mut Running, tags: &mut HashMap<String, String>) {
+pub fn restart_seat(team: &Team, r: Restart, chat: Option<Vec<Entry>>, running: &mut Running, tags: &mut HashMap<String, String>, ledger: &mut Ledger) {
     let team_running = running.keys().any(|(t, _)| *t == team.name);
     let tag = tags.get(&team.name).filter(|_| team_running).cloned().unwrap_or_else(crate::new_tag);
     let key = (team.name.clone(), r.agent);
     let old = running.remove(&key);
     let mut chat = chat.or_else(|| old.as_ref().map(Agent::entries)).unwrap_or_default();
+    if let Some(old) = &old {
+        ledger.leave(&key, old);
+        ledger.restarted(team, &key.1);
+    }
     // Stop the old session first: two sessions must not share the name.
     drop(old);
     chat.push(Entry::Tool(r.why));
@@ -414,6 +419,23 @@ mod tests {
         w.rest("Dev", true);
         assert_eq!(w.refresh(), [("Dev".into(), None)]);
         assert_eq!(w.session_of("4"), Some("Dev 2"));
+    }
+
+    #[test]
+    fn a_restart_books_what_the_old_session_used_last() {
+        use crate::ledger::tests::{Records, result};
+        let (mut w, records) = (World::new("restart-usage"), Records::new("restart-usage"));
+        let (mut ledger, team, key) = (records.ledger(), w.store.teams[0].clone(), ("T".to_string(), "Gone".to_string()));
+        // No member of the team any more, so no process is started in its place.
+        let mut running = Running::from([(key.clone(), Agent::fake(60, "Gone-ab12"))]);
+        w.refresh();
+        ledger.collect(&w.store.teams, &running);
+        ledger.refresh(&w.store.teams, 0, &w.board, &running, std::time::Instant::now(), |_| true);
+        running[&key].replay(Some(&result("g1", 0.25, 0.25)));
+        let restart = Restart { team: "T".into(), agent: "Gone".into(), resume: None, why: String::new(), prompt: None };
+        restart_seat(&team, restart, None, &mut running, &mut HashMap::new(), &mut ledger);
+        assert!(running.is_empty());
+        assert!((ledger.book(&team).unwrap().runs[0].total().cost_usd - 0.25).abs() < 1e-9);
     }
 
     #[test]

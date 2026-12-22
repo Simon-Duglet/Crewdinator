@@ -16,7 +16,7 @@ talk to the lead, which hands the work to its teammates while you watch them wor
 - **Actions and routines.** Prompts you send to the lead with one click, or that are sent on a schedule.
 - **Secrets.** Passwords and tokens kept in the OS keychain, which agents fetch when they need one.
 - **Remote link.** Teams on several machines share one work queue.
-- **Usage.** Tokens and cost per agent and per team, and your Claude plan limits.
+- **Usage.** Tokens and cost per task, agent and role over every session of a run, and your Claude plan limits.
 
 Written in Rust with [Bevy](https://bevyengine.org) and [bevy_egui](https://github.com/vladbat00/bevy_egui).
 
@@ -63,7 +63,7 @@ Teams are saved as you edit them. **Export…** and **Import team…** move a te
   stopped. A node shows the task its agent is on, and sent messages fly along the links. Click a node to chat with that
   agent, scroll to zoom, drag to move. Right-click to add, copy or remove agents, or on empty space to change the
   **Theme**: Starfield, Fireflies, Snowfall, Ember or Daylight, which recolours the whole app.
-- **Details**: the Design, Roles, Actions, Routines, Secrets, Remote link and Chat tabs. The **Agents** and prompt
+- **Details**: the Design, Roles, Actions, Routines, Secrets, Remote link, Usage and Chat tabs. The **Agents** and prompt
   preview sections of the Design tab collapse.
 - **Tasks** (right): the team's shared task list. Tasks in progress come first, with who is on them; blocked ones
   show what they wait on. If a task file cannot be read, the last complete list stays, with the reason above it.
@@ -90,8 +90,8 @@ it has none). Give the lead the work, or talk to any agent directly from its own
   appears in the other agent's chat once Claude reports it as sent, which does not mean it was read. **Retry** asks the
   sender to send a failed one again once the other agent is ready; the app does so by itself when the message failed
   because that agent was restarting. One that is not confirmed may have arrived, so it is only sent again if you ask.
-- Under the agent tabs, the chat shows the tokens and cost of the selected agent and of the team. Hover for the
-  breakdown.
+- Under the agent tabs, the chat shows the tokens and cost of the selected agent's session, and of the team since
+  **Start team**. Hover for the breakdown.
 - **🕘 History** lists an agent's past conversations. Click one to read it, and **Reopen** to continue it.
 - **Stop team**, or closing the app, ends every session.
 
@@ -104,6 +104,21 @@ When an agent other than the lead completes a task, the app restarts it on a new
 carry the old context. If that task is reopened, the agent goes back to the session that completed it. A task is
 recognized by its number and subject together, so one that was renamed, or a new one with an old number, does not
 bring a session back.
+
+### Usage
+
+A run goes from **Start team** to **Stop team**, or until the app exits. The **Usage** tab shows the run and the
+earlier ones: the cost by task, agent and role, with every session the agents went through, restarted ones included.
+
+- An agent's turn counts for a task when it is the only one the agent had in progress, or completed, since its last
+  turn. The lead's turns and unclear ones are under **Shared**, so the parts always add up to the total.
+- **Cost per completed task** is the whole cost of the run over the tasks completed in it and not reopened since.
+- The time agents wait on other tasks, and on a teammate's restart, are counted apart.
+- **Partial data** means more may have been used than shown, and says why: a conversation from before the app kept
+  records was resumed, an agent or the app stopped during a turn, or a resumed conversation used subagents right away,
+  when nothing tells whether Claude kept its earlier counts.
+
+Costs are Claude Code's own estimates.
 
 ### Models and roles
 
@@ -193,6 +208,7 @@ tab to turn this off for a team.
 | Piece | Role |
 |---|---|
 | `~/.crewloom/teams.json` | The teams, theme, layout and session history. |
+| `~/.crewloom/usage/<team id>.json` | What each team's sessions used: ids, names and numbers, no message or task text. |
 | `~/.crewloom/remote/` | The remote queue, on a master. |
 | `~/.claude/tasks/crewloom-<team>/` | The team's shared task list, in Claude Code's own format. |
 | `~/.claude/projects/` | Claude Code's transcripts, which History reads. |
