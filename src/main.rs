@@ -2963,6 +2963,23 @@ mod tests {
     }
 
     #[test]
+    fn wide_tables_of_different_messages_scroll_apart() {
+        let table = |name: &str| format!("| Head |\n|---|\n| {name} {} |\n", "wide ".repeat(60));
+        // The short message fits, which used to hold every other one at its own offset, zero.
+        for last in [table("three"), "A short message.".into()] {
+            let mut log = Log::of(&[&table("one"), &table("two"), &last]);
+            let left = |log: &Log, name| log.text.iter().find(|(_, t)| t.starts_with(name)).unwrap().0;
+            let (one, two) = (left(&log, "one"), left(&log, "two"));
+            log.scroll(egui::pos2(100.0, one.center().y), egui::vec2(-80.0, 0.0));
+            assert_eq!(left(&log, "one").left(), one.left() - 80.0, "the table under the pointer scrolls");
+            assert_eq!(left(&log, "two"), two, "the other message's table stays");
+            // egui paints a warning over widgets that share an ID, in debug builds.
+            let clash = log.text.iter().find(|(_, t)| t.contains(" ID "));
+            assert!(clash.is_none(), "{clash:?}");
+        }
+    }
+
+    #[test]
     fn a_selection_starts_where_the_drag_did() {
         // Every label of these lines after the first is laid out from the left edge of the log, its first row indented
         // past the labels before it.

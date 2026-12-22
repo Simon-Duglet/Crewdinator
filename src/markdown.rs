@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 pub fn show(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let cache = ui.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<CommonMarkCache>>>(egui::Id::new("markdown_cache")).clone());
     let mut cache = cache.lock().unwrap();
-    ui.scope(|ui| {
+    // Each message needs its own ID: with a shared one its tables scroll with, or are held back by, those of the others.
+    ui.push_id(ui.next_auto_id(), |ui| {
         for (i, block) in split_tables(text).into_iter().enumerate() {
             ui.push_id(i, |ui| {
                 sideways(ui, |ui| match block {
