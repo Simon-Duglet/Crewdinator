@@ -5,6 +5,7 @@ than the part of a scroll area that is on screen, which the chat log needs to dr
 conversation. Stock egui drops the selection as soon as one end of it scrolls out of view.
 
 - `widgets/label.rs`: a selectable label out of view still goes through the selection while one is active.
+- `widgets/hyperlink.rs`: the same for links, whose text was missing from what was copied.
 - `text_selection/label_text_selection.rs`:
   - `LabelSelectionState::is_active(ctx)` and `LabelSelectionState::select_all(ctx, on)` (every label drawn while on is fully selected and copied), and `keep_selection(ctx, on)` (nothing changes or clears the selection, for while a context menu is open).
   - The right mouse button never changes the selection.

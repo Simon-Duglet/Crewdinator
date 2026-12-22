@@ -43,7 +43,11 @@ impl Widget for Link {
         response
             .widget_info(|| WidgetInfo::labeled(WidgetType::Link, ui.is_enabled(), galley.text()));
 
-        if ui.is_rect_visible(response.rect) {
+        // claude-factory patch: like a label, a link out of view still takes part in a selection that is going on.
+        let selects_out_of_view = ui.style().interaction.selectable_labels
+            && ui.is_visible()
+            && LabelSelectionState::is_active(ui.ctx());
+        if ui.is_rect_visible(response.rect) || selects_out_of_view {
             let color = ui.visuals().hyperlink_color;
             let visuals = ui.style().interact(&response);
 

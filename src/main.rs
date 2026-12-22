@@ -2793,6 +2793,20 @@ mod tests {
             egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }
         }
 
+        fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+            egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+        }
+
+        /// Turns the mouse wheel by `delta` points over `at`, until the smooth scrolling is over.
+        fn scroll(&mut self, at: egui::Pos2, delta: egui::Vec2) {
+            let (unit, phase) = (egui::MouseWheelUnit::Point, egui::TouchPhase::Move);
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            self.frame(vec![egui::Event::MouseWheel { unit, delta, phase, modifiers: Default::default() }]);
+            for _ in 0..5 {
+                self.frame(vec![]);
+            }
+        }
+
         fn copy(&mut self) -> String {
             self.frame(vec![egui::Event::Copy]);
             self.copied.clone().expect("something to copy")
@@ -2892,6 +2906,37 @@ mod tests {
                 assert!(overlap.width() < 0.5 || overlap.height() < 0.5, "{a:?} and {b:?} overlap");
             }
         }
+    }
+
+    #[test]
+    fn links_out_of_view_are_copied_too() {
+        use egui::{Key, Modifiers, vec2};
+        let long = "A line that fills the log.\n\n".repeat(60);
+        let mut log = Log::of(&["Before https://a.io/bare and [the docs](https://b.io/docs) after.", &long]);
+        let at = egui::pos2(200.0, 300.0);
+        let mut check = |select: &dyn Fn(&mut Log)| {
+            select(&mut log);
+            let in_view = log.copy();
+            assert!(in_view.contains("https://a.io/bare") && in_view.contains("the docs"), "{in_view:?}");
+            log.scroll(at, vec2(0.0, -600.0));
+            assert_eq!(log.copy(), in_view);
+            log.frame(vec![Log::key(Key::Escape, Modifiers::NONE)]);
+            log.frame(vec![]);
+            assert!(!log.text.iter().any(|(_, t)| t.contains("a.io")), "the link is still in view");
+            log.scroll(at, vec2(0.0, 600.0));
+        };
+        check(&|log| {
+            log.frame(vec![Log::key(Key::A, Modifiers::COMMAND)]);
+        });
+        check(&|log| {
+            let from = log.row("Before") - vec2(20.0, 0.0);
+            log.drag(from, at);
+        });
+        // From the link itself: the selection must outlive its first label leaving the view.
+        check(&|log| {
+            let link = log.text.iter().find(|(_, t)| t.contains("a.io")).unwrap().0;
+            log.drag(link.left_center() + vec2(1.0, 0.0), at);
+        });
     }
 
     #[test]
