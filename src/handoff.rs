@@ -210,10 +210,12 @@ fn read_result(block: &Value, copy: &Value) -> (SendState, String) {
     let text = parsed.as_ref().map_or_else(|| texts.join("\n"), |v| v["message"].as_str().unwrap_or("").into());
     let text = text.trim().trim_start_matches("<tool_use_error>").trim_end_matches("</tool_use_error>").to_string();
     let has = |words: &[&str]| words.iter().any(|w| text.to_lowercase().contains(w));
+    // Claude's own word for not knowing, as when the teammate's process does not answer.
+    let doubt = parsed.as_ref().is_some_and(|v| v["delivery"] == "unconfirmed");
     let state = match (parsed.and_then(|v| v["success"].as_bool()), block["is_error"] == true) {
-        (Some(true), false) => return (SendState::Sent, String::new()),
+        (Some(true), false) if !doubt => return (SendState::Sent, String::new()),
         // Claude's words when it lost the answer to a send it had made.
-        (Some(false), _) if !has(&["may have arrived"]) => SendState::Failed,
+        (Some(false), _) if !doubt && !has(&["may have arrived"]) => SendState::Failed,
         (None, true) if !has(&["may have arrived", "interrupt", "abort", "timed out", "timeout", "did not complete"]) => SendState::Failed,
         _ => SendState::Unconfirmed,
     };
@@ -649,6 +651,8 @@ mod tests {
         let failed = |message: &str| read(serde_json::json!({"content": json(serde_json::json!({"success": false, "message": message}))})).0;
         assert_eq!(failed("No agent named 'Timeout tester' is reachable."), Failed);
         assert_eq!(failed("The answer was lost, so the message may have arrived. Do not send it again"), Unconfirmed);
+        let doubt = serde_json::json!({"success": false, "message": "Failed to send to Bob-ab12.", "delivery": "unconfirmed"});
+        assert_eq!(read(serde_json::json!({"content": json(doubt)})), (Unconfirmed, "Failed to send to Bob-ab12.".into()));
         // Without readable text, the event's own copy of the result decides: in a stream, then in a transcript.
         for key in ["tool_use_result", "toolUseResult"] {
             let mut log: Log = [Entry::Send(Attempt { session: "s".into(), id: "m1".into(), to: "Bob".into(), text: "a".into(), retry_of: None })].into_iter().collect();
