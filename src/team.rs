@@ -357,6 +357,25 @@ pub struct Store {
     /// The team view's background.
     #[serde(default)]
     pub theme: crate::scene::Theme,
+    /// The side panels: open or collapsed, and their widths.
+    #[serde(default)]
+    pub layout: Layout,
+}
+
+/// The Teams (left) and Tasks (right) panels, kept across restarts. Widths are egui points.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Layout {
+    pub teams_open: bool,
+    pub teams_width: f32,
+    pub tasks_open: bool,
+    pub tasks_width: f32,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self { teams_open: true, teams_width: 190.0, tasks_open: true, tasks_width: 270.0 }
+    }
 }
 
 /// One conversation an agent had; its transcript is Claude Code's `<id>.jsonl`.
@@ -376,7 +395,7 @@ pub struct PastSession {
 
 impl Default for Store {
     fn default() -> Self {
-        Self { teams: Vec::new(), desktop_preview: true, history: Vec::new(), theme: Default::default() }
+        Self { teams: Vec::new(), desktop_preview: true, history: Vec::new(), theme: Default::default(), layout: Layout::default() }
     }
 }
 
@@ -500,6 +519,19 @@ fn write_atomic(path: &PathBuf, text: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_defaults_for_an_old_store_and_survives_a_round_trip() {
+        let old: Store = serde_json::from_str(r#"{"teams":[]}"#).unwrap();
+        assert_eq!(old.layout, Layout::default());
+        let partial: Store = serde_json::from_str(r#"{"teams":[],"layout":{"tasks_open":false}}"#).unwrap();
+        assert!(!partial.layout.tasks_open);
+        assert!(partial.layout.teams_open);
+        assert_eq!(partial.layout.tasks_width, 270.0);
+        let store = Store { layout: Layout { teams_open: false, teams_width: 222.0, tasks_open: true, tasks_width: 333.0 }, ..Store::default() };
+        let back: Store = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        assert_eq!(back.layout, store.layout);
+    }
 
     #[test]
     fn members_use_their_role_prompt_unless_overridden() {

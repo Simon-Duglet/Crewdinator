@@ -629,57 +629,83 @@ fn ui_system(
         .rect
         .height();
 
-    let left = egui::Panel::left("teams")
-        .default_size(190.0)
-        .show(&mut root, |ui| {
-            ui.heading("Teams");
-            for (i, t) in f.store.teams.iter().enumerate() {
-                let live = f.sessions.iter().filter(|s| uses_team(&f.store, s, &t.name)).count();
-                let mut label = t.name.clone();
-                if !t.enabled {
-                    label += " (off)";
-                }
-                if live > 0 {
-                    label += &format!("  ({live} live)");
-                }
-                if ui.selectable_label(f.selected == i, label).clicked() {
-                    f.selected = i;
-                }
-            }
-            ui.separator();
-            if ui.button("+ New team").clicked() {
-                f.store.teams.push(Team::new(&format!("Team {}", f.store.teams.len() + 1)));
-                f.selected = f.store.teams.len() - 1;
-            }
-            if ui.button("Import team…").clicked()
-                && let Some(path) = pick_file(false, "")
-            {
-                f.status = match f.store.import(&path) {
-                    Ok(i) => {
-                        f.selected = i;
-                        format!("Imported {}", f.store.teams[i].name)
+    // A collapsed panel leaves a strip with the button that opens it again. Widths come back from the store on
+    // startup; after that egui keeps them, and the store copies egui's settled width (it skips it mid-drag).
+    let left = if !f.store.layout.teams_open {
+        collapsed_strip(&mut root, egui::Panel::left("teams_strip"), "▶", "Show the teams panel", &mut f.store.layout.teams_open)
+    } else {
+        let width = egui::Panel::left("teams")
+            .default_size(f.store.layout.teams_width)
+            .size_range(140.0..=400.0)
+            .show(&mut root, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Teams");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("◀").on_hover_text("Collapse the teams panel").clicked() {
+                            f.store.layout.teams_open = false;
+                        }
+                    });
+                });
+                for (i, t) in f.store.teams.iter().enumerate() {
+                    let live = f.sessions.iter().filter(|s| uses_team(&f.store, s, &t.name)).count();
+                    let mut label = t.name.clone();
+                    if !t.enabled {
+                        label += " (off)";
                     }
-                    Err(e) => format!("Import failed: {e}"),
-                };
-            }
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), usage_panel);
-            ui.allocate_rect(ui.available_rect_before_wrap(), egui::Sense::hover());
-        })
-        .response
-        .rect
-        .width();
+                    if live > 0 {
+                        label += &format!("  ({live} live)");
+                    }
+                    if ui.selectable_label(f.selected == i, label).clicked() {
+                        f.selected = i;
+                    }
+                }
+                ui.separator();
+                if ui.button("+ New team").clicked() {
+                    f.store.teams.push(Team::new(&format!("Team {}", f.store.teams.len() + 1)));
+                    f.selected = f.store.teams.len() - 1;
+                }
+                if ui.button("Import team…").clicked()
+                    && let Some(path) = pick_file(false, "")
+                {
+                    f.status = match f.store.import(&path) {
+                        Ok(i) => {
+                            f.selected = i;
+                            format!("Imported {}", f.store.teams[i].name)
+                        }
+                        Err(e) => format!("Import failed: {e}"),
+                    };
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), usage_panel);
+                ui.allocate_rect(ui.available_rect_before_wrap(), egui::Sense::hover());
+            })
+            .response
+            .rect
+            .width();
+        if let Some(state) = egui::PanelState::load(&ctx, "teams".into()) {
+            f.store.layout.teams_width = state.size().x.round();
+        }
+        width
+    };
 
-    let task_panel = egui::Panel::right("tasks")
-        .resizable(true)
-        .default_size(270.0)
-        .size_range(200.0..=480.0)
-        .show(&mut root, |ui| {
-            task_panel(ui, f, remotes.as_ref());
-            ui.allocate_rect(ui.available_rect_before_wrap(), egui::Sense::hover());
-        })
-        .response
-        .rect
-        .width();
+    let task_panel = if !f.store.layout.tasks_open {
+        collapsed_strip(&mut root, egui::Panel::right("tasks_strip"), "◀", "Show the tasks panel", &mut f.store.layout.tasks_open)
+    } else {
+        let width = egui::Panel::right("tasks")
+            .resizable(true)
+            .default_size(f.store.layout.tasks_width)
+            .size_range(200.0..=480.0)
+            .show(&mut root, |ui| {
+                task_panel(ui, f, remotes.as_ref());
+                ui.allocate_rect(ui.available_rect_before_wrap(), egui::Sense::hover());
+            })
+            .response
+            .rect
+            .width();
+        if let Some(state) = egui::PanelState::load(&ctx, "tasks".into()) {
+            f.store.layout.tasks_width = state.size().x.round();
+        }
+        width
+    };
 
     // Capped so a long line in the chat can never push the panel over the scene.
     let right = egui::Panel::right("details")
@@ -766,6 +792,9 @@ fn legend(ctx: &egui::Context, rect: egui::Rect, empty: bool) {
         .fixed_pos(rect.left_top() + egui::vec2(14.0, 10.0))
         .interactable(false)
         .show(ctx, |ui| {
+            // An area keeps the width it last had, so without this the hint runs over the details panel once a side
+            // panel reopens and the scene narrows.
+            ui.set_max_width((rect.width() - 28.0).max(0.0));
             ui.weak(if empty { "Create a team with \"+ New team\"." } else { "Click an agent to chat with it. Scroll to zoom, drag to move." });
         });
 }
@@ -1020,8 +1049,37 @@ fn ellipsize(text: &str, max: usize) -> String {
     if text.chars().count() <= max { text.into() } else { format!("{}…", text.chars().take(max - 1).collect::<String>()) }
 }
 
+/// What a collapsed side panel leaves: a narrow strip with the button that opens it again. Returns its width.
+fn collapsed_strip(root: &mut egui::Ui, panel: egui::Panel, icon: &str, hover: &str, open: &mut bool) -> f32 {
+    panel
+        .resizable(false)
+        .exact_size(30.0)
+        .show(root, |ui| {
+            if ui.button(icon).on_hover_text(hover).clicked() {
+                *open = true;
+            }
+            ui.allocate_rect(ui.available_rect_before_wrap(), egui::Sense::hover());
+        })
+        .response
+        .rect
+        .width()
+}
+
+/// The tasks panel's collapse button, at the right end of its header row.
+fn collapse_tasks(ui: &mut egui::Ui, open: &mut bool) {
+    if ui.small_button("▶").on_hover_text("Collapse the tasks panel").clicked() {
+        *open = false;
+    }
+}
+
 fn task_panel(ui: &mut egui::Ui, f: &mut Factory, remotes: Option<&remote::Remotes>) {
-    let Some(team) = f.store.teams.get(f.selected) else { return };
+    let Some(team) = f.store.teams.get(f.selected) else {
+        ui.horizontal(|ui| {
+            ui.heading("Tasks");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| collapse_tasks(ui, &mut f.store.layout.tasks_open));
+        });
+        return;
+    };
     let team_name = team.name.clone();
     // A right panel that lays out wider than itself is drawn under the details panel, cut on the left: wrap
     // everything, rows and long paths included.
@@ -1036,6 +1094,7 @@ fn task_panel(ui: &mut egui::Ui, f: &mut Factory, remotes: Option<&remote::Remot
             if !list.is_empty() {
                 ui.weak(format!("{}/{} done", list.iter().filter(|t| t.done()).count(), list.len()));
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| collapse_tasks(ui, &mut f.store.layout.tasks_open));
         });
         ui.weak(format!("{remote_team} on {machine}, read-only"));
         ui.separator();
@@ -1054,6 +1113,7 @@ fn task_panel(ui: &mut egui::Ui, f: &mut Factory, remotes: Option<&remote::Remot
             ui.weak(format!("{done}/{} done", f.tasks.len()));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            collapse_tasks(ui, &mut f.store.layout.tasks_open);
             if !f.tasks.is_empty() && ui.small_button("Clear").on_hover_text("Delete every task of this team's list").clicked() {
                 tasks::clear(&list_id);
                 f.tasks.clear();
