@@ -114,7 +114,7 @@ struct ViewportLabelSelectionState {
     /// claude-factory patch: every label drawn while this is set is fully selected.
     select_all: bool,
 
-    /// claude-factory patch: a press does not clear the selection while this is set (a context menu is in use).
+    /// claude-factory patch: the selection cannot change while this is set (a context menu is in use).
     keep_selection: bool,
 
     /// Painted selections this frame.
@@ -194,8 +194,9 @@ impl LabelSelectionState {
         }
     }
 
-    /// claude-factory patch: while `on`, a press outside the labels (e.g. on a context menu item) or Esc does not clear
-    /// the selection. Set it every frame; it is not remembered.
+    /// claude-factory patch: while `on`, neither the pointer nor the keyboard changes or clears the selection, so a
+    /// context menu can work on it. Set it every frame, before drawing the labels; it is
+    /// not remembered.
     pub fn keep_selection(ctx: &Context, on: bool) {
         let plugin = ctx.plugin::<Self>();
         let mut plugin = plugin.lock();
@@ -305,9 +306,10 @@ impl ViewportLabelSelectionState {
         let clicked_something_else = ui.input(|i| i.pointer.any_pressed()) && !self.any_hovered;
         let delected_everything = pressed_escape || clicked_something_else;
 
-        if delected_everything && !self.keep_selection {
+        if delected_everything && !self.is_frozen(ui) {
             self.selection = None;
         }
+        self.keep_selection = false;
 
         if ui.input(|i| i.pointer.any_released()) {
             self.is_dragging = false;
@@ -325,6 +327,13 @@ impl ViewportLabelSelectionState {
 
     fn has_selection(&self) -> bool {
         self.selection.is_some()
+    }
+
+    /// claude-factory patch: must the selection stay as it is this frame? The right button never changes it.
+    fn is_frozen(&self, ui: &Ui) -> bool {
+        use crate::PointerButton::Secondary;
+        self.keep_selection
+            || ui.input(|i| i.pointer.button_down(Secondary) || i.pointer.button_released(Secondary))
     }
 
     fn copy_text(&mut self, new_galley_rect: Rect, galley: &Galley, cursor_range: &CCursorRange) {
@@ -379,6 +388,7 @@ impl ViewportLabelSelectionState {
         response: &Response,
         global_from_galley: TSTransform,
         galley: &Galley,
+        frozen: bool,
     ) -> TextCursorState {
         let Some(selection) = &mut self.selection else {
             // Nothing selected.
@@ -398,6 +408,7 @@ impl ViewportLabelSelectionState {
             multi_widget_text_select || selection.primary.widget_id == response.id;
 
         if self.is_dragging
+            && !frozen
             && may_select_widget
             && let Some(pointer_pos) = ui.ctx().pointer_interact_pos()
         {
@@ -599,15 +610,19 @@ impl ViewportLabelSelectionState {
             return indices;
         }
 
-        self.is_dragging |= response.is_pointer_button_down_on(); // we don't want the initial latency of drag vs click decision
+        // claude-factory patch: decided before anything is painted, so not even one frame shows another selection.
+        let frozen = self.is_frozen(ui);
+
+        self.is_dragging |= !frozen && response.is_pointer_button_down_on(); // we don't want the initial latency of drag vs click decision
 
         let old_selection = self.selection;
 
-        let mut cursor_state = self.cursor_for(ui, response, global_from_galley, galley);
+        let mut cursor_state = self.cursor_for(ui, response, global_from_galley, galley, frozen);
 
         let old_range = cursor_state.range(galley);
 
-        if let Some(pointer_pos) = ui.ctx().pointer_interact_pos()
+        if !frozen
+            && let Some(pointer_pos) = ui.ctx().pointer_interact_pos()
             && response.contains_pointer()
         {
             let cursor_at_pointer =
@@ -623,7 +638,8 @@ impl ViewportLabelSelectionState {
             let galley_rect = global_from_galley * Rect::from_min_size(Pos2::ZERO, galley.size());
             self.selection_bbox_this_frame |= galley_rect;
 
-            if let Some(selection) = &self.selection
+            if !frozen
+                && let Some(selection) = &self.selection
                 && selection.primary.widget_id == response.id
             {
                 process_selection_key_events(ui.ctx(), galley, response.id, &mut cursor_range);

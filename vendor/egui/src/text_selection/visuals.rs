@@ -44,6 +44,12 @@ pub fn paint_text_selection(
     let max = galley.layout_from_cursor(max);
 
     for ri in min.row..=max.row {
+        // claude-factory patch: a first row without glyphs does not know its leading space. Its newline would be shown
+        // at the left edge, over the text that a previous label put there.
+        let indent = match galley.job.sections.first() {
+            Some(section) if ri == 0 && galley.rows[0].glyphs.is_empty() => section.leading_space,
+            _ => 0.0,
+        };
         let placed_row = &mut galley.rows[ri];
         let row = Arc::make_mut(&mut placed_row.row);
 
@@ -63,7 +69,7 @@ pub fn paint_text_selection(
             row.size.x + newline_size
         };
 
-        let rect = Rect::from_min_max(pos2(left, 0.0), pos2(right, row.size.y));
+        let rect = Rect::from_min_max(pos2(indent + left, 0.0), pos2(indent + right, row.size.y));
         let mesh = &mut row.visuals.mesh;
 
         if !row.glyphs.is_empty() {

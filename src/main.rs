@@ -2535,37 +2535,24 @@ fn copy_menu(response: egui::Response, text: String) {
 
 const COPY_SELECTION: &str = "copy_label_selection";
 
-/// Draws the chat log with its label text selection surviving a right-click. egui drops the selection on any press,
-/// so while the right button is involved or a menu is open, the selection from the last quiet frame is put back.
+/// Draws the chat log with its label text selection surviving a right-click: it cannot change while the right button is
+/// involved or a menu is open.
 /// Also: Ctrl+A selects the whole log, off-screen text included, until the next click or Esc; and a drag that
 /// leaves the log scrolls it, so the selection can grow past the edge.
 fn keep_label_selection(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     use egui::{Event, PointerButton::Secondary, text_selection::LabelSelectionState};
-    let (snapshot, copy) = (egui::Id::new("label_selection_snapshot"), egui::Id::new(COPY_SELECTION));
-    let copying = ui.data_mut(|d| d.remove_temp::<bool>(copy)).unwrap_or(false);
+    let copying = ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(COPY_SELECTION))).unwrap_or(false);
     if copying {
         // Labels gather the selected text on a Copy event; egui copies it at the end of the pass, after any TextEdit.
         ui.input_mut(|i| i.events.push(Event::Copy));
     }
     let keep = ui.input(|i| i.pointer.button_down(Secondary) || i.pointer.button_released(Secondary)) || egui::Popup::is_any_open(ui.ctx());
-    // egui clears the selection at the end of the pass on a press that is not on a label, such as one on the menu's Copy selection.
     LabelSelectionState::keep_selection(ui.ctx(), keep);
     let all = select_all_state(ui, keep);
     LabelSelectionState::select_all(ui.ctx(), all);
     add(ui);
     LabelSelectionState::select_all(ui.ctx(), false);
     scroll_while_selecting(ui);
-    let plugin = ui.ctx().plugin::<LabelSelectionState>();
-    if keep {
-        if let Some(saved) = ui.data(|d| d.get_temp::<LabelSelectionState>(snapshot)) {
-            *plugin.lock() = saved;
-        }
-        // The snapshot has the flag off; egui looks at it at the end of the pass.
-        LabelSelectionState::keep_selection(ui.ctx(), true);
-    } else {
-        let now = plugin.lock().clone();
-        ui.data_mut(|d| d.insert_temp(snapshot, now));
-    }
 }
 
 const SELECT_ALL: &str = "chat_select_all";
@@ -2726,6 +2713,174 @@ mod tests {
         assert_eq!(slash_query("a/b"), None);
         assert_eq!(slash_query("/simplify "), None);
         assert_eq!(slash_query(""), None);
+    }
+
+    /// A chat log drawn without a window, to check what a mouse does to its text selection.
+    struct Log {
+        ctx: egui::Context,
+        time: f64,
+        /// Every row of text painted last frame, with the position of its first letter's left edge.
+        text: Vec<(egui::Rect, String)>,
+        copied: Option<String>,
+    }
+
+    impl Log {
+        const MESSAGE: &str = "Task #35 (QA of the master lead) is now marked completed. I haven't seen a QA result for it, \
+            so I'm treating this as your decision to close it, not as a test pass.\n\nClosing it unblocks #36, which commits \
+            the work to master and launches the Build action.\n\nAsk https://a.io when done.";
+
+        fn new() -> Self {
+            let mut log = Log { ctx: egui::Context::default(), time: 0.0, text: vec![], copied: None };
+            // Lay out twice: the scroll area knows its content size from the second frame.
+            log.frame(vec![]);
+            log.frame(vec![]);
+            log
+        }
+
+        /// Draws a frame and returns the selection rectangles painted in it.
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<egui::Rect> {
+            self.time += 0.5;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 600.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let output = self.ctx.run_ui(input, |ui| {
+                ui.label("A label outside the log");
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    super::keep_label_selection(ui, |ui| {
+                        for _ in 0..2 {
+                            super::chat_entry(ui, "Dev", &super::Entry::Assistant(Self::MESSAGE.into()), "");
+                        }
+                    });
+                });
+            });
+            self.text.clear();
+            let fill = self.ctx.global_style().visuals.selection.bg_fill;
+            let mut selected = vec![];
+            for shape in &output.shapes {
+                let egui::Shape::Text(t) = &shape.shape else { continue };
+                for row in &t.galley.rows {
+                    let at = t.pos.to_vec2() + row.pos.to_vec2();
+                    if !row.glyphs.is_empty() {
+                        self.text.push((row.rect_without_leading_space().translate(t.pos.to_vec2()), row.text()));
+                    }
+                    let corners: Vec<_> = row.visuals.mesh.vertices.iter().filter(|v| v.color == fill).map(|v| v.pos + at).collect();
+                    selected.extend(corners.chunks(4).map(egui::Rect::from_points).filter(|r| r.width() > 0.0));
+                }
+            }
+            self.copied = output.platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            });
+            output.drop_without_applying_deltas();
+            selected
+        }
+
+        /// The middle of the first painted row containing `text`.
+        fn row(&self, text: &str) -> egui::Pos2 {
+            self.text.iter().find(|(_, t)| t.contains(text)).unwrap_or_else(|| panic!("no {text:?} in {:?}", self.text)).0.center()
+        }
+
+        fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+            egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }
+        }
+
+        /// Selects from `from` to `to` with the left button; returns the selection painted once it is released.
+        fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) -> Vec<egui::Rect> {
+            use egui::{Event::PointerMoved, PointerButton::Primary};
+            self.frame(vec![PointerMoved(from)]);
+            self.frame(vec![Self::button(from, Primary, true)]);
+            self.frame(vec![PointerMoved(from.lerp(to, 0.5))]);
+            self.frame(vec![PointerMoved(to)]);
+            self.frame(vec![Self::button(to, Primary, false)]);
+            self.frame(vec![])
+        }
+    }
+
+    #[test]
+    fn a_right_click_never_repaints_the_selection() {
+        use egui::{Event::PointerMoved, Key, PointerButton::Secondary, vec2};
+        let mut log = Log::new();
+        let (from, to) = (log.row("Task #35"), log.row("Closing it"));
+        let selected = log.drag(from, to);
+        assert!(selected.len() > 3, "{selected:?}");
+        // Inside the selection, outside it, on a label outside the log, and on no label at all.
+        for at in [log.row("seen"), log.row("Ask"), log.row("outside the log"), egui::pos2(200.0, 590.0)] {
+            assert_eq!(log.frame(vec![PointerMoved(at)]), selected, "hover at {at}");
+            assert_eq!(log.frame(vec![Log::button(at, Secondary, true)]), selected, "press at {at}");
+            let shaken = at + vec2(3.0, 2.0);
+            assert_eq!(log.frame(vec![PointerMoved(shaken)]), selected, "held at {at}");
+            assert_eq!(log.frame(vec![Log::button(shaken, Secondary, false)]), selected, "release at {at}");
+            for _ in 0..3 {
+                assert_eq!(log.frame(vec![]), selected, "menu open at {at}");
+            }
+            let esc = |pressed| egui::Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+            if egui::Popup::is_any_open(&log.ctx) {
+                assert_eq!(log.frame(vec![esc(true)]), selected, "menu closing at {at}");
+                assert_eq!(log.frame(vec![esc(false)]), selected, "menu closed at {at}");
+            }
+            assert_eq!(log.frame(vec![]), selected, "after {at}");
+        }
+    }
+
+    #[test]
+    fn the_selection_can_be_copied_and_dropped() {
+        use egui::{Event, Key, PointerButton::{Primary, Secondary}};
+        let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let mut log = Log::new();
+        let (from, to, seen, below) = (log.row("Task #35"), log.row("Closing it"), log.row("seen"), egui::pos2(200.0, 590.0));
+        log.drag(from, to);
+        log.frame(vec![Event::Copy]);
+        let copied = log.copied.clone().expect("Ctrl+C copies");
+        assert!(copied.contains("decision to close it, not as a test pass.") && !copied.contains("Task #35 (QA"), "{copied:?}");
+
+        // The menu's Copy selection copies the same text, on the frame after the click.
+        log.frame(vec![Event::PointerMoved(seen)]);
+        log.frame(vec![Log::button(seen, Secondary, true)]);
+        log.frame(vec![Log::button(seen, Secondary, false)]);
+        log.frame(vec![]);
+        log.frame(vec![Event::Copy]);
+        assert_eq!(log.copied.as_ref(), Some(&copied), "Ctrl+C with the menu open");
+        let item = log.row("Copy selection");
+        log.frame(vec![Event::PointerMoved(item)]);
+        log.frame(vec![Log::button(item, Primary, true)]);
+        log.frame(vec![Log::button(item, Primary, false)]);
+        let after = log.frame(vec![]);
+        assert_eq!(log.copied, Some(copied));
+        assert!(!after.is_empty(), "the selection outlives the menu");
+
+        // Esc and a click drop it.
+        log.frame(vec![key(Key::Escape, Default::default())]);
+        assert!(log.frame(vec![]).is_empty(), "Esc");
+        assert!(!log.drag(from, to).is_empty());
+        log.frame(vec![Event::PointerMoved(below)]);
+        log.frame(vec![Log::button(below, Primary, true)]);
+        log.frame(vec![Log::button(below, Primary, false)]);
+        assert!(log.frame(vec![]).is_empty(), "click");
+
+        // Ctrl+A takes both messages, and a right-click leaves that alone too.
+        let all = log.frame(vec![key(Key::A, egui::Modifiers::COMMAND)]);
+        log.frame(vec![Event::PointerMoved(seen)]);
+        assert_eq!(log.frame(vec![Log::button(seen, Secondary, true)]), all);
+        assert_eq!(log.frame(vec![Log::button(seen, Secondary, false)]), all);
+        log.frame(vec![Event::Copy]);
+        assert_eq!(log.copied.as_ref().map(|t| t.matches("Closing it unblocks").count()), Some(2));
+    }
+
+    #[test]
+    fn the_selection_never_covers_text_outside_it() {
+        let mut log = Log::new();
+        let (from, to) = (log.row("Task #35"), log.row("Closing it"));
+        let selected = log.drag(from, to);
+        // Rows of one message do not overlap, so neither may the highlights: one painted by a later label hides text.
+        for (i, a) in selected.iter().enumerate() {
+            for b in &selected[i + 1..] {
+                let overlap = a.intersect(*b);
+                assert!(overlap.width() < 0.5 || overlap.height() < 0.5, "{a:?} and {b:?} overlap");
+            }
+        }
     }
 }
 
