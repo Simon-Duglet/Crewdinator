@@ -420,7 +420,6 @@ impl Agent {
         self.shared.lock().unwrap().commands.clone()
     }
 
-    #[cfg(test)]
     pub fn pid(&self) -> u32 {
         self.pid
     }
