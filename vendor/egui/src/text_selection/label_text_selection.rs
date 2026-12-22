@@ -424,10 +424,17 @@ impl ViewportLabelSelectionState {
             let has_reached_secondary =
                 self.has_reached_secondary || response.id == selection.secondary.widget_id;
 
-            // claude-factory patch: a pointer dragged out of the scroll area is still over the label's text as laid out.
-            let new_primary = if response.contains_pointer() || galley_rect.contains(pointer_pos) {
+            // claude-factory patch: a pointer dragged out of the scroll area is still over the label's text as laid out,
+            // but not when it is over the indentation of the first row: other labels of that line are there.
+            let pointer_in_galley = galley_from_global * pointer_pos;
+            let indentation = galley.job.sections.first().map_or(0.0, |s| s.leading_space);
+            let in_indentation = pointer_in_galley.x < indentation
+                && galley.rows.first().is_some_and(|row| pointer_in_galley.y < row.rect().bottom());
+            let over_text = galley_rect.contains(pointer_pos) && !in_indentation;
+
+            let new_primary = if response.contains_pointer() || over_text {
                 // Dragging into this widget - easy case:
-                Some(galley.cursor_from_pos((galley_from_global * pointer_pos).to_vec2()))
+                Some(galley.cursor_from_pos(pointer_in_galley.to_vec2()))
             } else if is_in_same_column
                 && !self.has_reached_primary
                 && selection.primary.pos.y <= selection.secondary.pos.y

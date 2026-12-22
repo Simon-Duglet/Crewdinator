@@ -2722,6 +2722,7 @@ mod tests {
         /// Every row of text painted last frame, with the position of its first letter's left edge.
         text: Vec<(egui::Rect, String)>,
         copied: Option<String>,
+        messages: Vec<String>,
     }
 
     impl Log {
@@ -2730,7 +2731,12 @@ mod tests {
             the work to master and launches the Build action.\n\nAsk https://a.io when done.";
 
         fn new() -> Self {
-            let mut log = Log { ctx: egui::Context::default(), time: 0.0, text: vec![], copied: None };
+            Self::of(&[Self::MESSAGE, Self::MESSAGE])
+        }
+
+        fn of(messages: &[&str]) -> Self {
+            let messages = messages.iter().map(|m| m.to_string()).collect();
+            let mut log = Log { ctx: egui::Context::default(), time: 0.0, text: vec![], copied: None, messages };
             // Lay out twice: the scroll area knows its content size from the second frame.
             log.frame(vec![]);
             log.frame(vec![]);
@@ -2750,8 +2756,8 @@ mod tests {
                 ui.label("A label outside the log");
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     super::keep_label_selection(ui, |ui| {
-                        for _ in 0..2 {
-                            super::chat_entry(ui, "Dev", &super::Entry::Assistant(Self::MESSAGE.into()), "");
+                        for m in &self.messages {
+                            super::chat_entry(ui, "Dev", &super::Entry::Assistant(m.clone()), "");
                         }
                     });
                 });
@@ -2785,6 +2791,11 @@ mod tests {
 
         fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
             egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }
+        }
+
+        fn copy(&mut self) -> String {
+            self.frame(vec![egui::Event::Copy]);
+            self.copied.clone().expect("something to copy")
         }
 
         /// Selects from `from` to `to` with the left button; returns the selection painted once it is released.
@@ -2880,6 +2891,24 @@ mod tests {
                 let overlap = a.intersect(*b);
                 assert!(overlap.width() < 0.5 || overlap.height() < 0.5, "{a:?} and {b:?} overlap");
             }
+        }
+    }
+
+    #[test]
+    fn a_selection_starts_where_the_drag_did() {
+        // Every label of these lines after the first is laid out from the left edge of the log, its first row indented
+        // past the labels before it.
+        let message = "Before https://a.io and `code` after, which goes on for long enough to need a second row.\n\nOne line.\n\nThe end.";
+        let mut log = Log::of(&[message, "Next message."]);
+        let to = log.row("Next message");
+        for start in ["Before", "https://a.io", "code", "after", "One line", "The end"] {
+            // On the left half of the first letter.
+            let from = log.text.iter().find(|(_, t)| t.trim_start().starts_with(start)).unwrap().0.left_center() + egui::vec2(1.0, 0.0);
+            log.drag(from, to);
+            let copied = log.copy();
+            assert!(copied.trim_start().starts_with(start), "from {start:?}: {copied:?}");
+            log.drag(to, from);
+            assert_eq!(log.copy(), copied, "back to {start:?}");
         }
     }
 }
