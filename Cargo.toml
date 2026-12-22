@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.95"
 description = "Desktop app for designing and running Claude Code agent teams"
 license = "MIT"
-repository = "https://github.com/Simon-Duglet/claude-factory"
+repository = "https://github.com/Simon-Duglet/Crewloom"
 
 [dependencies]
 dirs = "7.0.0"
