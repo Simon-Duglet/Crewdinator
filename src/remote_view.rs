@@ -219,6 +219,7 @@ mod tests {
             master_team: "Main".into(),
             last_seen: 1_000,
             tasks: Vec::new(),
+            stale: None,
             members: vec![member("Dev", "Developer", true), member("Win team-lead", "Team lead", false)],
         }
     }

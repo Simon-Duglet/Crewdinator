@@ -66,7 +66,8 @@ Teams are saved as you edit them. **Export…** and **Import team…** move a te
 - **Details**: the Design, Roles, Actions, Routines, Secrets, Remote link and Chat tabs. The **Agents** and prompt
   preview sections of the Design tab collapse.
 - **Tasks** (right): the team's shared task list. Tasks in progress come first, with who is on them; blocked ones
-  show what they wait on. **Clear** empties the list.
+  show what they wait on. If a task file cannot be read, the last complete list stays, with the reason above it.
+  **Clear** empties the list, and names the tasks it could not delete.
 
 The Teams and Tasks panels collapse with the arrow in their header. Whether they are open, and their widths, are
 kept across restarts.
@@ -96,7 +97,9 @@ teams can both have a "Developer".
 ### Fresh sessions
 
 When an agent other than the lead completes a task, the app restarts it on a new session, so the next task does not
-carry the old context. If that task is reopened, the agent goes back to the session that completed it.
+carry the old context. If that task is reopened, the agent goes back to the session that completed it. A task is
+recognized by its number and subject together, so one that was renamed, or a new one with an old number, does not
+bring a session back.
 
 ### Models and roles
 

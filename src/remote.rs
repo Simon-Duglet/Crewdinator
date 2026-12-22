@@ -4,6 +4,7 @@
 //! Everything runs on std threads; the UI side is `tick`, called once a second.
 
 use crate::runner::{Entry, Status};
+use crate::sessions::{Seats, seats};
 use crate::tasks;
 use crate::team::Team;
 use serde::{Deserialize, Serialize};
@@ -145,6 +146,8 @@ pub struct RemoteSnapshot {
     /// When the master last heard from the worker, in ms since the epoch.
     pub last_seen: u64,
     pub tasks: Vec<tasks::Task>,
+    /// Why `tasks` may be out of date, if the worker could not read its whole list.
+    pub stale: Option<String>,
     /// The lead first (role "Team lead"), then the members.
     pub members: Vec<RemoteMember>,
     /// The worker's team is started.
@@ -187,6 +190,7 @@ impl Hub {
                     connected: false,
                     last_seen: 0,
                     tasks: Vec::new(),
+                    stale: None,
                     members: Vec::new(),
                     running: false,
                     remote_control: false,
@@ -229,6 +233,8 @@ pub enum ToMaster {
     Status { idle: bool },
     Snapshot {
         tasks: Vec<tasks::Task>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stale: Option<String>,
         members: Vec<RemoteMember>,
         #[serde(default)]
         running: bool,
@@ -765,10 +771,11 @@ fn on_frame(frame: ToMaster, machine: &str, team: &str, master_team: &str, maste
     match frame {
         ToMaster::Hello { .. } => {}
         ToMaster::Status { idle } => master.lock().unwrap().set_idle(machine, idle),
-        ToMaster::Snapshot { tasks, members, running, remote_control } => {
+        ToMaster::Snapshot { tasks, stale, members, running, remote_control } => {
             let mut h = hub.0.lock().unwrap();
             let s = h.snapshot(machine, team, master_team);
             s.tasks = tasks;
+            s.stale = stale;
             s.members = members;
             s.running = running;
             s.remote_control = remote_control;
@@ -1134,15 +1141,15 @@ impl Links {
     }
 }
 
-/// The team's lead is running, no agent of it is mid-turn or waiting on the user, and its task list has nothing
-/// pending or in progress.
-fn team_idle(team: &Team, running: &crate::Running) -> bool {
-    let lead = running.get(&(team.name.clone(), team.lead_name()));
-    if lead.is_none_or(|a| a.status() == Status::Exited) {
-        return false;
-    }
-    running.iter().filter(|((t, _), _)| *t == team.name).all(|(_, a)| a.status() == Status::Exited || a.at_rest())
-        && !tasks::read(&team.task_list_id()).iter().any(|t| t.status == "pending" || t.in_progress())
+/// The team's lead is running, no agent of it is mid-turn or waiting on the user, and its task list is up to date and
+/// has nothing pending or in progress. The agents must also have been at rest `before` the list was read: what one
+/// did in a turn that ended after that may not be on it.
+fn team_idle(team: &Team, before: &Seats, now: &Seats, list: &tasks::List) -> bool {
+    let done = |s: &crate::sessions::Seat| s.exited || s.at_rest;
+    now.get(&(team.name.clone(), team.lead_name())).is_some_and(|s| !s.exited)
+        && now.iter().filter(|((t, _), _)| *t == team.name).all(|(k, s)| done(s) && before.get(k).is_some_and(done))
+        && list.stale.is_none()
+        && !list.tasks.iter().any(|t| t.status == "pending" || t.in_progress())
 }
 
 fn members_of(team: &Team, running: &crate::Running) -> Vec<RemoteMember> {
@@ -1163,14 +1170,17 @@ fn members_of(team: &Team, running: &crate::Running) -> Vec<RemoteMember> {
 }
 
 /// Runs every team's link for one UI tick: claims and delivers tasks, reports completions, shows the workers'
-/// notifications, and on a worker, streams the team's state and runs the master's commands.
-pub fn tick(f: &mut crate::Factory) {
+/// notifications, and on a worker, streams the team's state and runs the master's commands. `before` is what the
+/// agents were doing before the task lists were read.
+pub fn tick(f: &mut crate::Factory, before: &Seats) {
     f.links.sync(&f.store.teams);
     let teams = f.store.teams.clone();
     for team in &teams {
+        // Read at every refresh for a team with a link.
+        let Some(list) = f.board.list(team) else { continue };
         match f.links.links.get_mut(&team.id) {
-            Some(Link::Master(m)) => master_tick(m, team, &mut f.running, &mut f.notifications),
-            Some(Link::Worker(w)) => worker_tick(w, team, &mut f.running, &mut f.tags),
+            Some(Link::Master(m)) => master_tick(m, team, list, before, &mut f.running, &mut f.notifications),
+            Some(Link::Worker(w)) => worker_tick(w, team, list, before, &mut f.running, &mut f.tags),
             _ => {}
         }
     }
@@ -1180,8 +1190,8 @@ fn running_lead<'a>(team: &Team, running: &'a mut crate::Running) -> Option<&'a 
     running.get_mut(&(team.name.clone(), team.lead_name())).filter(|a| a.status() != Status::Exited)
 }
 
-fn master_tick(m: &mut MasterLink, team: &Team, running: &mut crate::Running, notifications: &mut Vec<(String, String)>) {
-    let idle = team_idle(team, running);
+fn master_tick(m: &mut MasterLink, team: &Team, list: &tasks::List, before: &Seats, running: &mut crate::Running, notifications: &mut Vec<(String, String)>) {
+    let idle = team_idle(team, before, &seats(running), list);
     let (claimed, events) = {
         let mut s = m.state.lock().unwrap();
         (if idle { s.claim_local() } else { None }, std::mem::take(&mut s.events))
@@ -1210,7 +1220,7 @@ fn master_tick(m: &mut MasterLink, team: &Team, running: &mut crate::Running, no
     }
 }
 
-fn worker_tick(w: &mut WorkerLink, team: &Team, running: &mut crate::Running, tags: &mut HashMap<String, String>) {
+fn worker_tick(w: &mut WorkerLink, team: &Team, list: &tasks::List, before: &Seats, running: &mut crate::Running, tags: &mut HashMap<String, String>) {
     let (connected, generation, inbox) = {
         let mut s = w.shared.lock().unwrap();
         (s.connected, s.generation, std::mem::take(&mut s.inbox))
@@ -1243,22 +1253,14 @@ fn worker_tick(w: &mut WorkerLink, team: &Team, running: &mut crate::Running, ta
         w.sent_snapshot = None;
         w.sent_entries.clear();
     }
-    let idle = w.tasks.is_empty() && team_idle(team, running);
+    let idle = w.tasks.is_empty() && team_idle(team, before, &seats(running), list);
     if w.sent_idle != Some(idle) {
         w.push(&ToMaster::Status { idle });
         w.sent_idle = Some(idle);
     }
-    let tag = tags.get(&team.name).cloned().unwrap_or_default();
-    let mut list = tasks::read(&team.task_list_id());
-    for t in &mut list {
-        if let Some(owner) = &mut t.owner
-            && let Some(name) = crate::seat_of(team, owner, &tag)
-        {
-            *owner = name;
-        }
-    }
     let snapshot = ToMaster::Snapshot {
-        tasks: list,
+        tasks: list.tasks.clone(),
+        stale: list.stale.clone(),
         members: members_of(team, running),
         running: running.keys().any(|(t, _)| *t == team.name),
         remote_control: w.config.allow_remote_control,
@@ -1428,6 +1430,37 @@ mod tests {
     }
 
     #[test]
+    fn a_team_is_idle_only_on_an_up_to_date_list_read_after_its_agents_came_to_rest() {
+        let mut team = Team::new("T");
+        team.members.push(crate::team::Member::new("Dev", crate::team::Role::Developer));
+        // As (at rest, exited) of the lead and of Dev.
+        let seats = |lead: (bool, bool), dev: (bool, bool)| -> Seats {
+            let seat = |(at_rest, exited)| crate::sessions::Seat { pid: 1, session: None, at_rest, exited };
+            [("T-lead", seat(lead)), ("Dev", seat(dev))].into_iter().map(|(n, s)| (("T".to_string(), n.to_string()), s)).collect()
+        };
+        let (rest, busy, exited) = ((true, false), (false, false), (false, true));
+        let list = |status: &str, stale: Option<&str>| tasks::List {
+            tasks: vec![serde_json::from_value(serde_json::json!({ "id": "1", "subject": "s", "status": status })).unwrap()],
+            version: 1,
+            stale: stale.map(Into::into),
+            ..Default::default()
+        };
+        let done = list("completed", None);
+        let idle = |before: Seats, now: Seats| team_idle(&team, &before, &now, &done);
+        assert!(idle(seats(rest, rest), seats(rest, rest)));
+        assert!(idle(seats(rest, exited), seats(rest, exited)));
+        // The turn that ended after the list was read may have added tasks to it.
+        assert!(!idle(seats(busy, rest), seats(rest, rest)));
+        assert!(!idle(seats(rest, busy), seats(rest, exited)));
+        assert!(!idle(Seats::new(), seats(rest, rest)), "started since");
+        assert!(!idle(seats(rest, rest), seats(busy, rest)), "given a task since");
+        assert!(!idle(seats(exited, rest), seats(exited, rest)) && !idle(Seats::new(), Seats::new()), "no lead");
+        for list in [list("completed", Some("2.json: bad")), list("pending", None), list("in_progress", None)] {
+            assert!(!team_idle(&team, &seats(rest, rest), &seats(rest, rest), &list), "{list:?}");
+        }
+    }
+
+    #[test]
     fn idle_workers_get_tasks_once_each() {
         let mut m = master();
         let (tx1, rx1) = mpsc::channel();
@@ -1591,6 +1624,7 @@ mod tests {
             ToMaster::Status { idle: true },
             ToMaster::Snapshot {
                 tasks: vec![serde_json::from_str(r#"{"id":"1","subject":"s","status":"pending","blockedBy":[]}"#).unwrap()],
+                stale: None,
                 members: vec![RemoteMember { name: "Dev".into(), role: "Developer".into(), busy: true, activity: "Bash: cargo build".into() }],
                 running: true,
                 remote_control: false,
@@ -1619,6 +1653,21 @@ mod tests {
             assert_eq!(serde_json::from_str::<ToWorker>(&serde_json::to_string(f).unwrap()).unwrap(), *f);
         }
         assert_eq!(serde_json::to_value(&to_worker[2]).unwrap(), serde_json::json!({ "type": "command", "action": "message_lead", "text": "hello" }));
+    }
+
+    #[test]
+    fn snapshots_of_older_peers_are_understood_and_the_reverse() {
+        // What a 0.2.1 worker sends.
+        let old = r#"{"type":"snapshot","tasks":[{"id":"1","subject":"s","description":"","status":"pending","owner":null,"blockedBy":[]}],"members":[],"running":true,"remote_control":false}"#;
+        let frame: ToMaster = serde_json::from_str(old).unwrap();
+        assert!(matches!(&frame, ToMaster::Snapshot { tasks, stale: None, .. } if tasks[0].metadata.is_null()));
+        // A whole list without metadata goes out as it always did; what is new is only in extra keys.
+        assert_eq!(serde_json::to_string(&frame).unwrap(), old);
+        let ToMaster::Snapshot { tasks, members, running, remote_control, .. } = frame else { unreachable!() };
+        let partial = ToMaster::Snapshot { tasks, stale: Some("2.json: bad".into()), members, running, remote_control };
+        let hub = Remotes::default();
+        on_frame(serde_json::from_str(&serde_json::to_string(&partial).unwrap()).unwrap(), "win", "T", "Main", &Mutex::new(master()), &hub);
+        assert_eq!((hub.snapshots()[0].tasks.len(), hub.snapshots()[0].stale.as_deref()), (1, Some("2.json: bad")));
     }
 
     #[test]

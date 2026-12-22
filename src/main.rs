@@ -15,6 +15,7 @@ mod remote_view;
 mod runner;
 mod scene;
 mod secrets;
+mod sessions;
 mod setup;
 mod tasks;
 mod team;
@@ -215,8 +216,8 @@ struct Factory {
     selected: usize,
     status: String,
     sessions: Vec<live::Session>,
-    /// The selected team's shared task list, refreshed with the live sessions.
-    tasks: Vec<tasks::Task>,
+    /// The teams' shared task lists, refreshed with the live sessions.
+    board: tasks::Board,
     last_poll: Instant,
     installed: bool,
     view: View,
@@ -238,14 +239,7 @@ struct Factory {
     answers: HashMap<String, Vec<(Vec<bool>, String)>>,
     /// When each enabled routine fires next, by (team, routine name, schedule) so an edit reschedules it.
     routine_next: HashMap<(String, String, team::Schedule), i64>,
-    /// For each member: the completed tasks it owned when its session started, by (team, agent). A completed task
-    /// not in it ends the session.
-    finished_seen: HashMap<(String, String), std::collections::HashSet<String>>,
-    /// Whether each task of a running team was completed at the last poll, by (team, task id).
-    task_done: HashMap<(String, String), bool>,
-    /// Reopened tasks whose owner gets back the session that completed them once at rest: by (team, agent),
-    /// the (task id, session id).
-    resume_for: HashMap<(String, String), (String, String)>,
+    planner: sessions::Planner,
     secret_form: SecretForm,
     /// The action being created or edited in the Actions tab's dialog.
     action_edit: Option<ActionEdit>,
@@ -305,14 +299,26 @@ impl Factory {
             Err(e) => format!("Could not write the mod to {}: {e}", setup::mod_dir()),
         };
         Self {
-            store,
             saved,
-            selected: 0,
             status,
             sessions: live::read_sessions(),
-            tasks: Vec::new(),
-            last_poll: Instant::now(),
             installed: setup::is_installed(),
+            wizard: open_setup.then(wizard::Wizard::new),
+            ..Self::of(store, tasks::Board::new(dirs::home_dir().expect("no home directory").join(".claude/tasks")))
+        }
+    }
+
+    /// The app on `store` and `board`, with nothing running and nothing read yet.
+    fn of(store: Store, board: tasks::Board) -> Self {
+        Self {
+            store,
+            saved: String::new(),
+            selected: 0,
+            status: String::new(),
+            sessions: Vec::new(),
+            board,
+            last_poll: Instant::now(),
+            installed: false,
             view: View::Design,
             running: Running::new(),
             tags: HashMap::new(),
@@ -325,13 +331,11 @@ impl Factory {
             notifications: Vec::new(),
             answers: HashMap::new(),
             routine_next: HashMap::new(),
-            finished_seen: HashMap::new(),
-            task_done: HashMap::new(),
-            resume_for: HashMap::new(),
+            planner: sessions::Planner::default(),
             secret_form: SecretForm::default(),
             action_edit: None,
             action_run: None,
-            wizard: open_setup.then(wizard::Wizard::new),
+            wizard: None,
             links: remote::Links::default(),
             remote_form: remote::Form::default(),
         }
@@ -350,28 +354,53 @@ impl Factory {
     }
 
     fn poll_live(&mut self) {
-        if self.last_poll.elapsed() >= Duration::from_secs(1) {
+        if self.poll_due() {
             self.sessions = live::read_sessions();
-            self.tasks = self.store.teams.get(self.selected).map(|t| tasks::read(&t.task_list_id())).unwrap_or_default();
-            // Agents set themselves as owner under their tagged session name, of this launch or an earlier one.
-            if let Some(team) = self.store.teams.get(self.selected) {
-                let tag = self.tags.get(&team.name).map_or("", String::as_str);
-                for task in &mut self.tasks {
-                    if let Some(owner) = &mut task.owner
-                        && let Some(name) = seat_of(team, owner, tag)
-                    {
-                        *owner = name;
-                    }
-                }
-            }
-            self.record_sessions();
-            self.run_routines();
-            self.track_tasks();
-            self.fresh_sessions();
-            self.resume_reopened();
-            remote::tick(self);
+            self.refresh_teams();
             self.last_poll = Instant::now();
         }
+    }
+
+    fn poll_due(&self) -> bool {
+        // A team just switched to, renamed or cleared has no list yet: read it now, not at the next second.
+        let unread = self.store.teams.get(self.selected).is_some_and(|t| self.board.list(t).is_none());
+        unread || self.last_poll.elapsed() >= Duration::from_secs(1)
+    }
+
+    /// Reads the task lists, once, and does what follows from them.
+    fn refresh_teams(&mut self) {
+        // Before the task lists: what an agent did until it came to rest is then on them.
+        let mut seats = sessions::seats(&self.running);
+        self.board.refresh(&self.store.teams, self.selected, &seats, &self.tags);
+        self.record_sessions();
+        self.run_routines();
+        // A message may have started a turn since.
+        seats.iter_mut().for_each(|(k, s)| s.at_rest &= self.running[k].at_rest());
+        for r in self.planner.decide(&mut self.store, &self.board, &seats) {
+            let Some(team) = self.store.teams.iter().find(|t| t.name == r.team) else { continue };
+            sessions::restart_seat(team, r, None, &mut self.running, &mut self.tags);
+        }
+        remote::tick(self, &seats);
+    }
+
+    /// Displays another team.
+    fn show_team(&mut self, index: usize) {
+        self.selected = index;
+        // A remote agent of the team left behind would keep its own team's tasks and chat on screen.
+        if remote_view::parse(&self.chat_with).is_some() {
+            self.chat_with.clear();
+        }
+    }
+
+    /// Empties the displayed team's task list, or says what is still on it.
+    fn clear_tasks(&mut self) {
+        let Some(team) = self.store.teams.get(self.selected).cloned() else { return };
+        let problem = match self.planner.clear(&mut self.store, &mut self.board, &team) {
+            Ok(left) if left.is_empty() => return,
+            Ok(left) => format!("The task list was not fully cleared. Still on it: #{}", left.join(", #")),
+            Err(e) => format!("The task list was not cleared: {e}"),
+        };
+        self.notifications.push((team.name, problem));
     }
 
     /// Sends each due routine's prompt to its team's lead. A run that finds the lead stopped is skipped, not queued,
@@ -404,125 +433,13 @@ impl Factory {
         self.routine_next = live;
     }
 
-    /// Records the session that completes each task, and when a completed task is reopened, queues its owner's
-    /// return to that session.
-    fn track_tasks(&mut self) {
-        let mut completed = Vec::new();
-        for team in &self.store.teams {
-            if !self.running.keys().any(|(t, _)| *t == team.name) {
-                continue;
-            }
-            let tag = self.tags.get(&team.name).cloned().unwrap_or_default();
-            for task in tasks::read(&team.task_list_id()) {
-                let was = self.task_done.insert((team.name.clone(), task.id.clone()), task.done());
-                match (was, task.done()) {
-                    (Some(false), true) => {
-                        if let Some(name) = task.owner.as_deref().and_then(|o| seat_of(team, o, &tag))
-                            && name != team.lead_name()
-                            && let Some(id) = self.running.get(&(team.name.clone(), name)).and_then(|a| a.session_id())
-                        {
-                            completed.push((team.name.clone(), id, task.id.clone()));
-                        }
-                    }
-                    (Some(true), false) => {
-                        if let Some((agent, id)) = resume_target(&self.store, team, &task, &tag) {
-                            self.resume_for.insert((team.name.clone(), agent), (task.id.clone(), id));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for (team, id, task) in completed {
-            self.store.record_task(&team, &id, &task);
-        }
-    }
-
-    /// Restarts each member whose reopened task is queued in `resume_for` on the session that completed it, once
-    /// the member is at rest, and points it at the task: the lead's message may come while it restarts and fail.
-    fn resume_reopened(&mut self) {
-        let keys: Vec<(String, String)> = self.resume_for.keys().cloned().collect();
-        for key in keys {
-            let (task, id) = self.resume_for[&key].clone();
-            // Completed again or deleted before the owner got to rest: nothing left to resume for.
-            if self.task_done.get(&(key.0.clone(), task.clone())) != Some(&false) {
-                self.resume_for.remove(&key);
-                continue;
-            }
-            let Some(agent) = self.running.get(&key) else { continue };
-            if !agent.at_rest() {
-                continue;
-            }
-            self.resume_for.remove(&key);
-            if agent.session_id().as_deref() == Some(id.as_str()) {
-                continue;
-            }
-            let Some(team) = self.store.teams.iter().find(|t| t.name == key.0) else { continue };
-            let tag = self.tags.get(&key.0).cloned().unwrap_or_else(new_tag);
-            let Some(old) = self.running.remove(&key) else { continue };
-            let mut earlier = old.entries();
-            // Stop the old session first: two sessions must not share the name.
-            drop(old);
-            earlier.push(Entry::Tool(format!("Task #{task} reopened: back on the session that completed it")));
-            if let Some(mut agent) = start_seat(team, &key.1, &tag, Some(&id)) {
-                agent.preload(earlier);
-                agent.send(&reopened_prompt(&task), &[]);
-                // Its completed tasks are counted again from now, so finishing this one starts a fresh session.
-                self.finished_seen.remove(&key);
-                self.running.insert(key, agent);
-            }
-        }
-    }
-
-    /// Restarts each member on a new session under the same name once a task it owns is newly completed and it has
-    /// finished its turn, so the next task doesn't pay for the old context. Its chat stays on screen.
-    fn fresh_sessions(&mut self) {
-        let mut restart = Vec::new();
-        let mut lists: HashMap<String, Vec<tasks::Task>> = HashMap::new();
-        for ((team_name, name), agent) in &self.running {
-            let Some(team) = self.store.teams.iter().find(|t| t.name == *team_name) else { continue };
-            if team.members.iter().all(|m| m.name != *name) {
-                continue;
-            }
-            let key = (team_name.clone(), name.clone());
-            let tag = self.tags.get(team_name).cloned().unwrap_or_default();
-            let list = lists.entry(team_name.clone()).or_insert_with(|| tasks::read(&team.task_list_id()));
-            let done: std::collections::HashSet<String> = list
-                .iter()
-                .filter(|t| t.done() && t.owner.as_deref().is_some_and(|o| owned_by(o, name, &tag)))
-                .map(|t| t.id.clone())
-                .collect();
-            let seen = self.finished_seen.entry(key.clone()).or_insert_with(|| done.clone());
-            // A reopened task counts as new when it is completed again.
-            seen.retain(|id| done.contains(id));
-            if done.is_subset(seen) || !agent.at_rest() {
-                continue;
-            }
-            *seen = done;
-            restart.push(key);
-        }
-        for (team_name, name) in restart {
-            let Some(team) = self.store.teams.iter().find(|t| t.name == team_name) else { continue };
-            let tag = self.tags.get(&team_name).cloned().unwrap_or_else(new_tag);
-            let Some(old) = self.running.remove(&(team_name.clone(), name.clone())) else { continue };
-            let mut earlier = old.entries();
-            // Stop the old session first: two sessions must not share the name.
-            drop(old);
-            earlier.push(Entry::Tool("Task completed: new session for the next task".into()));
-            if let Some(agent) = start_seat(team, &name, &tag, None) {
-                agent.preload(earlier);
-                self.running.insert((team_name, name), agent);
-            }
-        }
-    }
-
     /// Saves each running agent's session to the store's history, with its first message once it has one.
     fn record_sessions(&mut self) {
         for ((team, name), agent) in &self.running {
             let Some(id) = agent.session_id() else { continue };
             let i = self.store.history.iter().position(|h| h.id == id).unwrap_or_else(|| {
                 let started_at = history::now();
-                self.store.history.push(PastSession { team: team.clone(), agent: name.clone(), id, started_at, preview: String::new(), tasks: Vec::new() });
+                self.store.history.push(PastSession { team: team.clone(), agent: name.clone(), id, started_at, preview: String::new(), completed: Vec::new() });
                 self.store.history.len() - 1
             });
             let past = &mut self.store.history[i];
@@ -646,6 +563,7 @@ fn ui_system(
                         }
                     });
                 });
+                let mut selected = f.selected;
                 for (i, t) in f.store.teams.iter().enumerate() {
                     let live = f.sessions.iter().filter(|s| uses_team(&f.store, s, &t.name)).count();
                     let mut label = t.name.clone();
@@ -655,25 +573,28 @@ fn ui_system(
                     if live > 0 {
                         label += &format!("  ({live} live)");
                     }
-                    if ui.selectable_label(f.selected == i, label).clicked() {
-                        f.selected = i;
+                    if ui.selectable_label(selected == i, label).clicked() {
+                        selected = i;
                     }
                 }
                 ui.separator();
                 if ui.button("+ New team").clicked() {
                     f.store.teams.push(Team::new(&format!("Team {}", f.store.teams.len() + 1)));
-                    f.selected = f.store.teams.len() - 1;
+                    selected = f.store.teams.len() - 1;
                 }
                 if ui.button("Import team…").clicked()
                     && let Some(path) = pick_file(false, "")
                 {
                     f.status = match f.store.import(&path) {
                         Ok(i) => {
-                            f.selected = i;
+                            selected = i;
                             format!("Imported {}", f.store.teams[i].name)
                         }
                         Err(e) => format!("Import failed: {e}"),
                     };
+                }
+                if selected != f.selected {
+                    f.show_team(selected);
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), usage_panel);
                 ui.allocate_rect(ui.available_rect_before_wrap(), egui::Sense::hover());
@@ -758,7 +679,7 @@ fn ui_system(
     scene.selected = if f.view == View::Chat { f.chat_with.clone() } else { String::new() };
     if let Some(team) = f.store.teams.get(f.selected) {
         let sessions: Vec<&live::Session> = f.sessions.iter().filter(|s| uses_team(&f.store, s, &team.name)).collect();
-        scene.nodes = node_specs(team, &f.running, &sessions, &f.tasks);
+        scene.nodes = node_specs(team, &f.running, &sessions, f.board.list(team).map_or(&[], |l| &l.tasks));
         let (remote_nodes, headers) = remote_view::scene(&remote_view::shown(team, remotes.as_ref()));
         scene.nodes.extend(remote_nodes);
         scene.headers = headers;
@@ -994,7 +915,7 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
         if let Err(e) = secrets::remove_all(&secrets::Keychain, &team) {
             f.status = format!("Deleted {name}, but not all of its secrets: {e}");
         }
-        f.selected = f.selected.saturating_sub(1);
+        f.show_team(f.selected.saturating_sub(1));
     }
 }
 
@@ -1094,7 +1015,6 @@ fn task_panel(ui: &mut egui::Ui, f: &mut Factory, remotes: Option<&remote::Remot
         });
         return;
     };
-    let team_name = team.name.clone();
     // A right panel that lays out wider than itself is drawn under the details panel, cut on the left: wrap
     // everything, rows and long paths included.
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
@@ -1102,7 +1022,10 @@ fn task_panel(ui: &mut egui::Ui, f: &mut Factory, remotes: Option<&remote::Remot
     if f.view == View::Chat
         && let Some((machine, remote_team, _)) = remote_view::parse(&f.chat_with)
     {
-        let list = remotes.and_then(|r| r.snapshots().into_iter().find(|s| s.machine == machine && s.team == remote_team)).map(|s| s.tasks).unwrap_or_default();
+        let (list, stale) = remotes
+            .and_then(|r| r.snapshots().into_iter().find(|s| s.machine == machine && s.team == remote_team))
+            .map(|s| (s.tasks, s.stale))
+            .unwrap_or_default();
         ui.horizontal(|ui| {
             ui.heading("Tasks");
             if !list.is_empty() {
@@ -1112,40 +1035,62 @@ fn task_panel(ui: &mut egui::Ui, f: &mut Factory, remotes: Option<&remote::Remot
         });
         ui.weak(format!("{remote_team} on {machine}, read-only"));
         ui.separator();
-        if list.is_empty() {
-            ui.label("No tasks on that team's list.");
-        } else {
+        stale_note(ui, stale.as_deref());
+        if !list.is_empty() {
             task_list(ui, &list);
+        } else if stale.is_none() {
+            ui.label("No tasks on that team's list.");
         }
         return;
     }
-    let list_id = team.task_list_id();
+    let list = f.board.list(team).cloned();
+    let can_clear = f.board.can_clear(team);
+    let mut clear = false;
     ui.horizontal(|ui| {
         ui.heading("Tasks");
-        let done = f.tasks.iter().filter(|t| t.done()).count();
-        if !f.tasks.is_empty() {
-            ui.weak(format!("{done}/{} done", f.tasks.len()));
+        let tasks = list.as_ref().map_or(&[][..], |l| &l.tasks);
+        if !tasks.is_empty() {
+            ui.weak(format!("{}/{} done", tasks.iter().filter(|t| t.done()).count(), tasks.len()));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             collapse_tasks(ui, &mut f.store.layout.tasks_open);
-            if !f.tasks.is_empty() && ui.small_button("Clear").on_hover_text("Delete every task of this team's list").clicked() {
-                tasks::clear(&list_id);
-                f.tasks.clear();
-                // The ids start over: a new task #1 must not resume the session that did the old one.
-                let name = team_name.clone();
-                f.store.forget_tasks(&name);
-                f.task_done.retain(|(t, _), _| *t != name);
-                f.resume_for.retain(|(t, _), _| *t != name);
+            // Also for an unreadable list: clearing it is a way out.
+            if !tasks.is_empty() || list.as_ref().is_some_and(|l| l.stale.is_some()) {
+                clear = ui
+                    .add_enabled(can_clear, egui::Button::new("Clear").small())
+                    .on_hover_text("Delete every task of this team's list")
+                    .on_disabled_hover_text("The last Clear failed. Available again once the whole list can be read.")
+                    .clicked();
             }
         });
     });
-    ui.weak(format!("Shared list ~/.claude/tasks/{list_id}"));
+    ui.weak(format!("Shared list ~/.claude/tasks/{}", team.task_list_id()));
     ui.separator();
-    if f.tasks.is_empty() {
-        ui.label("No tasks yet. The lead plans the work here once you give it something to do.");
-        return;
+    if clear {
+        f.clear_tasks();
     }
-    task_list(ui, &f.tasks);
+    team_list(ui, list.as_deref());
+}
+
+/// The displayed team's own list, or that it is not read yet.
+fn team_list(ui: &mut egui::Ui, list: Option<&tasks::List>) {
+    stale_note(ui, list.and_then(|l| l.stale.as_deref()));
+    match list {
+        Some(l) if !l.tasks.is_empty() => task_list(ui, &l.tasks),
+        Some(l) if l.version > 0 => {
+            ui.label("No tasks yet. The lead plans the work here once you give it something to do.");
+        }
+        _ => {
+            ui.label("Loading…");
+        }
+    }
+}
+
+/// Says that a task list may be out of date, and why.
+fn stale_note(ui: &mut egui::Ui, stale: Option<&str>) {
+    if let Some(why) = stale {
+        ui.colored_label(state_color(ui, NodeState::Failed), format!("Not up to date, part of the list cannot be read: {why}"));
+    }
 }
 
 /// The task cards: what is being worked on first, then what is waiting, then what is done.
@@ -2032,7 +1977,9 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
     if hv.open {
         let live_id = running.get(&key).and_then(|a| a.session_id());
         if let Some((summary, entries)) = history_view(ui, team, &key.1, past, hv, live_id) {
-            reopen(team, &key.1, &summary.id, entries, running, tags);
+            let why = "Reopened from the history".into();
+            let restart = sessions::Restart { team: team.name.clone(), agent: key.1.clone(), resume: Some(summary.id), why, prompt: None };
+            sessions::restart_seat(team, restart, Some(entries), running, tags);
             hv.open = false;
             hv.viewing = None;
         }
@@ -2352,16 +2299,6 @@ fn lead_mcp_args(team: &Team) -> Vec<String> {
     queue_mcp::launch_args(&url, &token.unwrap_or_default(), &team.remote.machine_name(), team.remote.mode == remote::Mode::Master)
 }
 
-/// The member to restart and the session to resume when `task` of `team` is reopened: the session that completed
-/// it, unless the task now belongs to someone else.
-fn resume_target(store: &Store, team: &Team, task: &tasks::Task, tag: &str) -> Option<(String, String)> {
-    let past = store.task_session(&team.name, &task.id)?;
-    if task.owner.as_deref().is_some_and(|o| !owned_by(o, &past.agent, tag)) || team.members.iter().all(|m| m.name != past.agent) {
-        return None;
-    }
-    Some((past.agent.clone(), past.id.clone()))
-}
-
 /// Whether a task owner's session name is member `name`'s, under the current launch `tag` or an earlier one: a task
 /// keeps the name its owner had when it was taken, across app and team restarts.
 fn owned_by(owner: &str, name: &str, tag: &str) -> bool {
@@ -2371,30 +2308,6 @@ fn owned_by(owner: &str, name: &str, tag: &str) -> bool {
 /// The lead or member of `team` a task owner names, under any launch tag.
 fn seat_of(team: &Team, owner: &str, tag: &str) -> Option<String> {
     std::iter::once(team.lead_name()).chain(team.members.iter().map(|m| m.name.clone())).find(|n| owned_by(owner, n, tag))
-}
-
-/// The first message of a session resumed for its reopened task.
-fn reopened_prompt(task: &str) -> String {
-    format!(
-        "[Crewloom] Task #{task}, which you completed in this session, was reopened for a follow-up, so you are \
-         back on this session. TaskGet #{task}: its description says what to change. The lead may also message you \
-         about it; do not wait for that message, work from the task and report back as usual."
-    )
-}
-
-/// Restarts one agent on a past session, showing that session's conversation first. The rest of the team keeps
-/// running; if it was stopped, only this agent starts.
-fn reopen(team: &Team, name: &str, id: &str, earlier: Vec<Entry>, running: &mut Running, tags: &mut HashMap<String, String>) {
-    let team_running = running.keys().any(|(t, _)| *t == team.name);
-    let tag = tags.get(&team.name).filter(|_| team_running).cloned().unwrap_or_else(new_tag);
-    let key = (team.name.clone(), name.to_string());
-    // Stop the current session first: two sessions must not share the name.
-    running.remove(&key);
-    if let Some(agent) = start_seat(team, name, &tag, Some(id)) {
-        agent.preload(earlier);
-        running.insert(key, agent);
-    }
-    tags.insert(team.name.clone(), tag);
 }
 
 /// The History mode of the chat panel. Returns the conversation to reopen, with its entries, when asked.
@@ -2640,7 +2553,7 @@ fn scroll_while_selecting(ui: &egui::Ui) {
 
 #[cfg(test)]
 mod tests {
-    use super::{font_definitions, owned_by, question_answers, resume_target, seat_of, slash_query};
+    use super::{font_definitions, owned_by, question_answers, seat_of, slash_query};
     use crate::team::{Member, PastSession, Role, Store, Team};
     use bevy_egui::egui;
 
@@ -2663,37 +2576,9 @@ mod tests {
         assert_eq!(seat_of(&team, "Someone-71d1", "ab12"), None);
     }
 
-    #[test]
-    fn reopening_a_task_resumes_the_session_that_completed_it() {
-        let mut team = Team::new("T");
-        team.members.push(Member::new("Dev", Role::Developer));
-        team.members.push(Member::new("QA", Role::Qa));
-        let past = |agent: &str, id: &str| PastSession { team: "T".into(), agent: agent.into(), id: id.into(), started_at: 0, preview: String::new(), tasks: Vec::new() };
-        let mut store = Store { history: vec![past("Dev", "d1"), past("Dev", "d2"), past("QA", "q1")], ..Store::default() };
-        store.record_task("T", "d1", "1");
-        store.record_task("T", "q1", "2");
-        let task = |id: &str, owner: Option<&str>| crate::tasks::Task {
-            id: id.into(),
-            subject: String::new(),
-            description: String::new(),
-            status: "pending".into(),
-            owner: owner.map(Into::into),
-            blocked_by: Vec::new(),
-        };
-        let pick = |t| resume_target(&store, &team, &t, "ab12");
-        assert_eq!(pick(task("1", Some("Dev-ab12"))), Some(("Dev".into(), "d1".into())));
-        assert_eq!(pick(task("1", None)), Some(("Dev".into(), "d1".into())));
-        assert_eq!(pick(task("2", Some("QA-ab12"))), Some(("QA".into(), "q1".into())));
-        // Taken under an earlier launch's tag, before the app or the team was restarted.
-        assert_eq!(pick(task("1", Some("Dev-71d1"))), Some(("Dev".into(), "d1".into())));
-        // Handed to someone else, or never completed by a recorded session: nothing to resume.
-        assert_eq!(pick(task("1", Some("QA-ab12"))), None);
-        assert_eq!(pick(task("3", Some("Dev-ab12"))), None);
-    }
-
     /// Every non-ASCII character in the string literals of the files that build UI text, skipping comment lines.
     fn ui_symbols() -> Vec<char> {
-        let sources = [include_str!("main.rs"), include_str!("runner.rs"), include_str!("history.rs"), include_str!("markdown.rs")];
+        let sources = [include_str!("main.rs"), include_str!("runner.rs"), include_str!("history.rs"), include_str!("markdown.rs"), include_str!("sessions.rs"), include_str!("tasks.rs")];
         let mut symbols: Vec<char> = sources
             .iter()
             .flat_map(|s| s.lines())
@@ -2726,6 +2611,62 @@ mod tests {
             .filter(|c| faces.iter().all(|f| f.charmap().map(*c).is_none()))
             .collect();
         assert!(missing.is_empty(), "drawn as empty boxes: {missing}");
+    }
+
+    #[test]
+    fn a_task_list_says_when_it_is_not_read_or_not_up_to_date() {
+        use crate::tasks::{List, Task};
+        let shown = |list: Option<&List>| {
+            let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| super::team_list(ui, list));
+            let texts = output.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None });
+            let text = texts.collect::<Vec<_>>().join("\n");
+            output.drop_without_applying_deltas();
+            text
+        };
+        let task: Task = serde_json::from_str(r#"{"id":"1","subject":"Fix login","status":"pending"}"#).unwrap();
+        let (tasks, stale) = (vec![task], Some("2.json: bad".to_string()));
+        assert_eq!(shown(None), "Loading…");
+        let unread = shown(Some(&List { stale: stale.clone(), ..List::default() }));
+        assert!(unread.contains("2.json: bad") && unread.contains("Loading…"), "{unread}");
+        let partial = shown(Some(&List { tasks: tasks.clone(), version: 1, stale, ..List::default() }));
+        assert!(partial.contains("2.json: bad") && partial.contains("#1 Fix login"), "{partial}");
+        assert!(shown(Some(&List { version: 2, ..List::default() })).starts_with("No tasks yet"));
+        assert!(!shown(Some(&List { tasks, version: 3, ..List::default() })).contains("Not up to date"));
+    }
+
+    /// The app with teams A and B on temporary task lists, and nothing running.
+    fn app(lists: &crate::tasks::tests::Lists) -> super::Factory {
+        super::Factory::of(Store { teams: vec![Team::new("A"), Team::new("B")], ..Store::default() }, lists.board())
+    }
+
+    #[test]
+    fn a_refresh_goes_through_the_planner() {
+        let lists = crate::tasks::tests::Lists::new("app-planner");
+        let mut f = app(&lists);
+        lists.put(&f.store.teams[0], 1, "one", "completed", None);
+        let past = |completed| PastSession { team: "A".into(), agent: "Dev".into(), id: "d1".into(), started_at: 0, preview: String::new(), completed };
+        f.store.history.push(past(vec![("1".into(), "one".into()), ("2".into(), "deleted".into())]));
+        f.refresh_teams();
+        assert_eq!(f.store.history[0].completed, [("1".to_string(), "one".to_string())]);
+    }
+
+    #[test]
+    fn switching_teams_reads_the_new_teams_list_at_once_and_leaves_a_remote_agent() {
+        let lists = crate::tasks::tests::Lists::new("app-switch");
+        let mut f = app(&lists);
+        f.refresh_teams();
+        f.last_poll = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        assert!(!f.poll_due());
+        f.chat_with = crate::remote_view::key("win", "Workers", "Dev");
+        f.show_team(1);
+        assert_eq!((f.selected, f.chat_with.as_str()), (1, ""));
+        assert!(f.poll_due());
+        f.refresh_teams();
+        assert!(!f.poll_due());
+        // An agent of the app's own teams is left to the chat, which knows whether the new team has it.
+        f.chat_with = "Dev".into();
+        f.show_team(0);
+        assert_eq!(f.chat_with, "Dev");
     }
 
     #[test]

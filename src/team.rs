@@ -1,3 +1,4 @@
+use crate::tasks::Task;
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::PathBuf};
 
@@ -429,9 +430,10 @@ pub struct PastSession {
     pub started_at: i64,
     /// The first message, on one line.
     pub preview: String,
-    /// Ids of the tasks this session completed, so reopening one resumes it.
+    /// The tasks this session completed, as (id, subject), so reopening one resumes it. Versions up to 0.2.1 saved
+    /// ids only, as `tasks`: an id can be reused, so those are not trusted and not read.
     #[serde(default)]
-    pub tasks: Vec<String>,
+    pub completed: Vec<(String, String)>,
 }
 
 impl Default for Store {
@@ -488,25 +490,26 @@ impl Store {
         filled
     }
 
-    /// Notes that session `id` completed `task` of `team`. A task completed again belongs to its latest session.
-    pub fn record_task(&mut self, team: &str, id: &str, task: &str) {
+    /// Notes that session `id` completed `task` of `team`; None when it is not known which one did. A task completed
+    /// again belongs to its latest session.
+    pub fn record_task(&mut self, team: &str, id: Option<&str>, task: &Task) {
         for h in self.history.iter_mut().filter(|h| h.team == team) {
-            h.tasks.retain(|t| t != task);
+            h.completed.retain(|c| !is_task(c, task));
         }
-        if let Some(h) = self.history.iter_mut().find(|h| h.id == id) {
-            h.tasks.push(task.into());
+        if let Some(h) = self.history.iter_mut().find(|h| Some(h.id.as_str()) == id) {
+            h.completed.push((task.id.clone(), task.subject.clone()));
         }
     }
 
     /// The session that completed `task` of `team`.
-    pub fn task_session(&self, team: &str, task: &str) -> Option<&PastSession> {
-        self.history.iter().find(|h| h.team == team && h.tasks.iter().any(|t| t == task))
+    pub fn task_session(&self, team: &str, task: &Task) -> Option<&PastSession> {
+        self.history.iter().find(|h| h.team == team && h.completed.iter().any(|c| is_task(c, task)))
     }
 
-    /// Forgets which sessions completed `team`'s tasks, for when its list is emptied and the ids start over.
-    pub fn forget_tasks(&mut self, team: &str) {
+    /// Forgets which sessions completed `team`'s tasks, except those still on its `list`: their ids may be reused.
+    pub fn keep_tasks(&mut self, team: &str, list: &[Task]) {
         for h in self.history.iter_mut().filter(|h| h.team == team) {
-            h.tasks.clear();
+            h.completed.retain(|c| list.iter().any(|t| is_task(c, t)));
         }
     }
 
@@ -548,6 +551,11 @@ impl Store {
             })
             .max_by_key(|t| t.directory.trim().len())
     }
+}
+
+/// Whether a remembered (id, subject) is `task`: the id alone may be a later task's.
+fn is_task((id, subject): &(String, String), task: &Task) -> bool {
+    *id == task.id && *subject == task.subject
 }
 
 // Session-start hooks may read while we write, so never expose a half-written file.
@@ -748,32 +756,48 @@ mod tests {
     fn stores_with_the_old_fresh_session_option_still_load() {
         let old = r#"{"teams":[{"name":"Old","enabled":true,"directory":"","rules":"","members":[],"roles":[
             {"name":"QA","prompt":"q","fresh_session":true},{"name":"Dev","prompt":"d","fresh_session":false}]}],
-            "history":[{"team":"Old","agent":"Dev","id":"s1","started_at":5,"preview":"hi"}]}"#;
+            "history":[{"team":"Old","agent":"Dev","id":"s1","started_at":5,"preview":"hi"},
+            {"team":"Old","agent":"Dev","id":"s2","started_at":6,"preview":"","tasks":["3","4"]}]}"#;
         let store: Store = serde_json::from_str(old).unwrap();
         let roles = &store.teams[0].roles;
         assert_eq!((roles[0].name.as_str(), roles[0].prompt.as_str(), roles[1].prompt.as_str()), ("QA", "q", "d"));
         assert_eq!((store.history[0].id.as_str(), store.history[0].preview.as_str()), ("s1", "hi"));
-        assert!(store.history[0].tasks.is_empty());
+        // Ids alone do not tell which task they were: remembering them would resume a session for a reused id.
+        assert!(store.history.iter().all(|h| h.completed.is_empty()));
+        assert!(store.task_session("Old", &task("3", "")).is_none());
         assert!(!serde_json::to_string(&store).unwrap().contains("fresh_session"));
+    }
+
+    fn task(id: &str, subject: &str) -> Task {
+        serde_json::from_value(serde_json::json!({ "id": id, "subject": subject, "status": "completed" })).unwrap()
     }
 
     #[test]
     fn records_which_session_completed_a_task() {
-        let past = |team: &str, id: &str| PastSession { team: team.into(), agent: "Dev".into(), id: id.into(), started_at: 0, preview: String::new(), tasks: Vec::new() };
+        let past = |team: &str, id: &str| PastSession { team: team.into(), agent: "Dev".into(), id: id.into(), started_at: 0, preview: String::new(), completed: Vec::new() };
         let mut store = Store { history: vec![past("T", "s1"), past("T", "s2"), past("U", "u1")], ..Store::default() };
-        store.record_task("T", "s1", "3");
-        store.record_task("U", "u1", "3");
-        assert_eq!(store.task_session("T", "3").map(|h| h.id.as_str()), Some("s1"));
-        assert_eq!(store.task_session("U", "3").map(|h| h.id.as_str()), Some("u1"));
+        let three = task("3", "Fix login");
+        let session = |store: &Store, team: &str, t: &Task| store.task_session(team, t).map(|h| h.id.clone());
+        store.record_task("T", Some("s1"), &three);
+        store.record_task("U", Some("u1"), &three);
+        assert_eq!(session(&store, "T", &three).as_deref(), Some("s1"));
+        assert_eq!(session(&store, "U", &three).as_deref(), Some("u1"));
+        assert_eq!(session(&store, "T", &task("3", "Another task")), None, "a reused id is not the same task");
         // Completed again by a later session: that one is resumed next time.
-        store.record_task("T", "s2", "3");
-        assert_eq!(store.task_session("T", "3").map(|h| h.id.as_str()), Some("s2"));
-        assert!(store.history[0].tasks.is_empty());
+        store.record_task("T", Some("s2"), &three);
+        assert_eq!(session(&store, "T", &three).as_deref(), Some("s2"));
+        assert!(store.history[0].completed.is_empty());
         let saved: Store = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
-        assert_eq!(saved.task_session("T", "3").map(|h| h.id.as_str()), Some("s2"));
-        store.forget_tasks("T");
-        assert!(store.task_session("T", "3").is_none());
-        assert!(store.task_session("U", "3").is_some());
+        assert_eq!(session(&saved, "T", &three).as_deref(), Some("s2"));
+        // Still on the list: kept. Gone from it, or its id now another task's: forgotten.
+        store.keep_tasks("T", &[task("1", "x"), three.clone()]);
+        assert!(session(&store, "T", &three).is_some());
+        store.keep_tasks("T", &[task("3", "Another task")]);
+        assert!(session(&store, "T", &three).is_none());
+        assert!(session(&store, "U", &three).is_some());
+        // Completed again, nobody knows by which session: the earlier one is not it.
+        store.record_task("U", None, &three);
+        assert!(session(&store, "U", &three).is_none());
     }
 
     fn field(key: &str, kind: FieldKind) -> ActionField {
