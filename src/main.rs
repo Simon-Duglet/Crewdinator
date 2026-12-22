@@ -8,7 +8,9 @@ mod links;
 mod live;
 mod markdown;
 mod mcp;
+mod models;
 mod os;
+mod presets;
 mod prompt;
 mod queue_mcp;
 mod remote;
@@ -248,6 +250,8 @@ struct Factory {
     action_edit: Option<ActionEdit>,
     /// The action whose fields are being filled in before it is sent.
     action_run: Option<ActionRun>,
+    /// The Roles tab's recommended models, while they are previewed.
+    preset: Option<presets::Preview>,
     /// The setup wizard, while it is open.
     wizard: Option<wizard::Wizard>,
     /// Each team's link to Crewloom on another machine.
@@ -339,6 +343,7 @@ impl Factory {
             secret_form: SecretForm::default(),
             action_edit: None,
             action_run: None,
+            preset: None,
             wizard: None,
             links: remote::Links::default(),
             remote_form: remote::Form::default(),
@@ -869,7 +874,15 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
             });
         }
         View::Roles => {
-            egui::ScrollArea::vertical().show(ui, |ui| roles_editor(ui, team));
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Roles");
+                    if ui.button("Recommended models…").on_hover_text("See a model and effort for each role, and apply them if you like them").clicked() {
+                        f.preset = Some(presets::Preview::open(team, &f.running));
+                    }
+                });
+                roles_editor(ui, team);
+            });
         }
         View::Actions => {
             egui::ScrollArea::vertical().show(ui, |ui| actions_tab(ui, team, &mut f.action_edit, &mut f.action_run));
@@ -914,6 +927,7 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
         }
     }
     action_dialogs(ui.ctx(), f, messages);
+    presets::dialog(ui.ctx(), &mut f.preset, &mut f.store.teams);
     if export && let Some(path) = pick_file(true, &format!("{}.json", f.store.teams[f.selected].name)) {
         f.status = match Store::export(&f.store.teams[f.selected], &path) {
             Ok(()) => format!("Exported to {}", path.display()),
@@ -1448,7 +1462,6 @@ fn pick(ui: &mut egui::Ui, id: impl egui::AsIdSalt, value: &mut String, options:
 
 fn roles_editor(ui: &mut egui::Ui, team: &mut Team) {
     let servers = mcp::available_cached(&team.working_dir());
-    ui.heading("Roles");
     ui.weak("Default prompts for this team's agents. An agent uses its role's prompt, model and effort here, and follows edits to them, unless \"Override role prompt\" is ticked on it in Design. A role named Developer, QA or Reviewer replaces that built-in role's prompt.");
     let mut remove = None;
     let mut renamed = None;
@@ -1500,10 +1513,7 @@ fn roles_editor(ui: &mut egui::Ui, team: &mut Team) {
             if !team.roles.iter().any(|r| r.name == builtin.label())
                 && ui.button(format!("+ {}", builtin.label())).on_hover_text("Copy the built-in role").clicked()
             {
-                team.roles.push(team::TeamRole {
-                    summary: builtin.default_summary().into(),
-                    ..team::TeamRole::new(builtin.label(), builtin.default_instructions())
-                });
+                team.roles.push(team::TeamRole::builtin(builtin));
             }
         }
     });
@@ -2580,7 +2590,7 @@ mod tests {
 
     /// Every non-ASCII character in the string literals of the files that build UI text, skipping comment lines.
     fn ui_symbols() -> Vec<char> {
-        let sources = [include_str!("main.rs"), include_str!("runner.rs"), include_str!("history.rs"), include_str!("markdown.rs"), include_str!("sessions.rs"), include_str!("tasks.rs"), include_str!("handoff.rs")];
+        let sources = [include_str!("main.rs"), include_str!("runner.rs"), include_str!("history.rs"), include_str!("markdown.rs"), include_str!("sessions.rs"), include_str!("tasks.rs"), include_str!("handoff.rs"), include_str!("models.rs"), include_str!("presets.rs")];
         let mut symbols: Vec<char> = sources
             .iter()
             .flat_map(|s| s.lines())

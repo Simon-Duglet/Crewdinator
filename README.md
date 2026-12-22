@@ -114,6 +114,10 @@ The **Roles** tab holds the team's own roles. An agent follows its role's prompt
 **Override role prompt** is ticked on it. A role named Developer, QA or Reviewer replaces the built-in one. A role can
 also limit which MCP servers its agents load, from their next start.
 
+**Recommended models…** in that tab previews a starting model and effort for the lead and each role, chosen by the
+role's name, and marks what the installed Claude Code does not offer. **Apply** changes only the settings it lists: an
+agent's own picks, the prompts, the summaries and the MCP servers stay.
+
 An agent's **Summary** is the one line its teammates get about it. The lead and the agent itself get the full prompt.
 Without a summary, teammates only see the role's name.
 

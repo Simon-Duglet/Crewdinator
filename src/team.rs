@@ -169,6 +169,11 @@ impl TeamRole {
     pub fn new(name: &str, prompt: &str) -> Self {
         Self { name: name.into(), prompt: prompt.into(), summary: String::new(), model: String::new(), effort: String::new(), mcp_servers: None }
     }
+
+    /// A copy of a built-in role: its agents run as before.
+    pub fn builtin(role: Role) -> Self {
+        Self { summary: role.default_summary().into(), ..Self::new(role.label(), role.default_instructions()) }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

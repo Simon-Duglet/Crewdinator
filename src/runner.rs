@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 /// Set on every agent the app starts, so the SessionStart hook does not add the lead prompt on top of the agent's own.
 pub const AGENT_ENV: &str = "CREWLOOM_AGENT";
+/// Answered right away with the session's slash commands and models; the `init` event waits for the first turn.
+pub const INITIALIZE: &str = r#"{"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}"#;
 /// What agents of Claude Factory, the app's earlier name, carry instead; their Xephyrs are still stopped.
 #[cfg(unix)]
 const LEGACY_AGENT_ENV: &str = "CLAUDE_FACTORY_AGENT=1";
@@ -130,6 +132,10 @@ struct Shared {
     stdin: Option<Box<dyn Write + Send>>,
     /// Slash commands (skills included) the session accepts, as (name, description).
     commands: Vec<(String, String)>,
+    /// The models the session's Claude Code offers; empty until it says, and with `model_flag`.
+    models: Vec<crate::models::Model>,
+    /// Started with `--model`, which Claude Code adds to its list even when it does not know that model.
+    model_flag: bool,
     /// Claude's id for this conversation, from the first event that carries it.
     session_id: Option<String>,
     /// Tasks (background Bash, subagents) started but not yet notified as finished; the agent is waiting on them.
@@ -304,7 +310,7 @@ impl Agent {
         record(child.id(), &display);
         #[cfg(windows)]
         let job = Job::adopt(&child);
-        let shared = Arc::new(Mutex::new(Shared { status: Some(Status::Starting), ..Default::default() }));
+        let shared = Arc::new(Mutex::new(Shared { status: Some(Status::Starting), model_flag: !launch.model.trim().is_empty(), ..Default::default() }));
 
         let stdout = child.stdout.take().expect("piped stdout");
         let (s, r) = (shared.clone(), repaint.clone());
@@ -343,11 +349,9 @@ impl Agent {
             }
         });
 
-        // `initialize` answers right away with the session's slash commands; the `init` event waits for the first turn.
         let mut stdin = child.stdin.take();
         if let Some(w) = stdin.as_mut() {
-            let req = json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize" } });
-            let _ = writeln!(w, "{req}").and_then(|_| w.flush());
+            let _ = writeln!(w, "{INITIALIZE}").and_then(|_| w.flush());
         }
         shared.lock().unwrap().stdin = stdin.map(|w| Box::new(w) as _);
         Ok(Self {
@@ -418,6 +422,10 @@ impl Agent {
 
     pub fn commands(&self) -> Vec<(String, String)> {
         self.shared.lock().unwrap().commands.clone()
+    }
+
+    pub fn models(&self) -> Vec<crate::models::Model> {
+        self.shared.lock().unwrap().models.clone()
     }
 
     pub fn pid(&self) -> u32 {
@@ -855,6 +863,9 @@ fn apply(shared: &mut Shared, event: &Value) {
                     .filter_map(|c| Some((c["name"].as_str()?.into(), c["description"].as_str().unwrap_or("").into())))
                     .collect();
             }
+            if !shared.model_flag && let Some(models) = crate::models::listed(event) {
+                shared.models = models;
+            }
         }
         (Some("system"), Some("task_started")) => {
             if let Some(id) = event["task_id"].as_str() {
@@ -1007,6 +1018,19 @@ pub fn tool_summary(block: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_it_was_started_with_does_not_count_as_offered() {
+        let mut answer = crate::models::tests::answer();
+        let custom = json!({ "value": "opuss", "resolvedModel": "opuss", "description": "Custom model", "supportedEffortLevels": ["high"] });
+        answer["response"]["response"]["models"].as_array_mut().unwrap().push(custom);
+        let mut s = Shared { model_flag: true, ..Default::default() };
+        apply(&mut s, &answer);
+        assert!(s.models.is_empty());
+        let mut s = Shared::default();
+        apply(&mut s, &crate::models::tests::answer());
+        assert_eq!(s.models.len(), 6);
+    }
 
     #[test]
     fn tracks_turns_and_messages() {
