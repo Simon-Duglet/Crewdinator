@@ -65,6 +65,17 @@ impl TextCursorState {
     ) -> bool {
         let text = galley.text();
 
+        // claude-factory patch: the right button never changes a selection, so a context menu can work on it.
+        // It still places the cursor when nothing is selected.
+        let (secondary_pressed, secondary_in_use) = ui.input(|i| {
+            let button = crate::PointerButton::Secondary;
+            let pressed = i.pointer.button_pressed(button);
+            (pressed, pressed || i.pointer.button_down(button) || i.pointer.button_released(button))
+        });
+        if secondary_in_use && self.range(galley).is_some_and(|r| !r.is_empty()) {
+            return secondary_pressed && response.hovered();
+        }
+
         if response.double_clicked() {
             // Select word:
             let ccursor_range = select_word_at(text, cursor_at_pointer);

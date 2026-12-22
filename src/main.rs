@@ -2054,22 +2054,7 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
                 .auto_shrink([false, true])
                 .show(ui, |ui| ui.add(edit))
                 .inner;
-            response.context_menu(|ui| {
-                let selected = egui::TextEdit::load_state(ui.ctx(), edit_id)
-                    .and_then(|s| s.cursor.char_range())
-                    .map(|r| r.slice_str(draft).to_string())
-                    .filter(|t| !t.is_empty());
-                if ui.add_enabled(selected.is_some(), egui::Button::new("Copy")).clicked()
-                    && let Some(t) = selected
-                {
-                    ui.ctx().copy_text(t);
-                }
-                if ui.button("Paste").clicked() {
-                    // Done next frame by `paste_attachments`, once the input has its focus back.
-                    ui.memory_mut(|m| m.request_focus(edit_id));
-                    ui.data_mut(|d| d.insert_temp(edit_id.with("menu_paste"), true));
-                }
-            });
+            input_menu(&response, draft);
             skill_popup(ui, &response, draft, picked);
             let enter = response.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
             if (ui.button("Send").clicked() || enter) && !(draft.trim().is_empty() && attachments.is_empty()) {
@@ -2097,6 +2082,26 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
                 ui.weak(format!("{} is working…", key.1));
             }
         });
+}
+
+/// Right-click menu of the chat input: Copy for its selected text, and Paste.
+fn input_menu(response: &egui::Response, draft: &str) {
+    response.context_menu(|ui| {
+        let selected = egui::TextEdit::load_state(ui.ctx(), response.id)
+            .and_then(|s| s.cursor.char_range())
+            .map(|r| r.slice_str(draft).to_string())
+            .filter(|t| !t.is_empty());
+        if ui.add_enabled(selected.is_some(), egui::Button::new("Copy")).clicked()
+            && let Some(t) = selected
+        {
+            ui.ctx().copy_text(t);
+        }
+        if ui.button("Paste").clicked() {
+            // Done next frame by `paste_attachments`, once the input has its focus back.
+            ui.memory_mut(|m| m.request_focus(response.id));
+            ui.data_mut(|d| d.insert_temp(response.id.with("menu_paste"), true));
+        }
+    });
 }
 
 /// On Ctrl+V or the context menu's Paste in the chat input, turns copied files or a raw image into attachments
@@ -2955,6 +2960,64 @@ mod tests {
             log.drag(to, from);
             assert_eq!(log.copy(), copied, "back to {start:?}");
         }
+    }
+
+    #[test]
+    fn a_right_click_in_the_input_keeps_its_selection() {
+        use egui::{Event::PointerMoved, PointerButton::{Primary, Secondary}};
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("input");
+        let mut draft = String::from("some words to copy");
+        let mut frame = |events| {
+            let mut copied = None;
+            let output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let response = ui.add(egui::TextEdit::multiline(&mut draft).id(id));
+                super::input_menu(&response, &draft);
+            });
+            let mut items = vec![];
+            for s in &output.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    items.push((t.galley.text().to_string(), t.visual_bounding_rect().center()));
+                }
+            }
+            for c in &output.platform_output.commands {
+                if let egui::OutputCommand::CopyText(t) = c {
+                    copied = Some(t.clone());
+                }
+            }
+            output.drop_without_applying_deltas();
+            (items, copied)
+        };
+        let range = || egui::TextEdit::load_state(&ctx, id).and_then(|s| s.cursor.char_range()).unwrap().as_sorted_char_range();
+        let at = |x| egui::pos2(x, 20.0);
+        frame(vec![]);
+        frame(vec![PointerMoved(at(15.0))]);
+        frame(vec![Log::button(at(15.0), Primary, true)]);
+        frame(vec![PointerMoved(at(80.0))]);
+        frame(vec![Log::button(at(80.0), Primary, false)]);
+        let selected = range();
+        assert!(selected.start < selected.end);
+        // On the selected text, moving a little while the button is down.
+        frame(vec![PointerMoved(at(40.0))]);
+        frame(vec![Log::button(at(40.0), Secondary, true)]);
+        frame(vec![PointerMoved(at(44.0))]);
+        frame(vec![Log::button(at(44.0), Secondary, false)]);
+        frame(vec![]);
+        assert_eq!(range(), selected);
+        let (items, _) = frame(vec![]);
+        let copy = items.iter().find(|(t, _)| t == "Copy").expect("the menu is open").1;
+        frame(vec![PointerMoved(copy)]);
+        frame(vec![Log::button(copy, Primary, true)]);
+        let (_, copied) = frame(vec![Log::button(copy, Primary, false)]);
+        let want: String = "some words to copy".chars().skip(selected.start.0).take(selected.end.0 - selected.start.0).collect();
+        assert_eq!(copied, Some(want));
+        // With nothing selected it still moves the caret, which is where Paste puts the text.
+        frame(vec![Log::button(at(15.0), Primary, true)]);
+        frame(vec![Log::button(at(15.0), Primary, false)]);
+        let caret = range();
+        frame(vec![PointerMoved(at(80.0))]);
+        frame(vec![Log::button(at(80.0), Secondary, true)]);
+        assert!(range().start > caret.start);
     }
 }
 
