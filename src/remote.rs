@@ -551,8 +551,8 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
     Ok(Request { method, path, headers, body })
 }
 
-/// The queue routes: (status code, JSON body).
-fn http(master: &Mutex<Master>, req: &Request) -> (u16, String) {
+/// The queue routes, and the master lead's view and control of its worker teams: (status code, JSON body).
+fn http(master: &Mutex<Master>, hub: &Remotes, req: &Request) -> (u16, String) {
     let error = |code: u16, text: &str| (code, serde_json::json!({ "error": text }).to_string());
     let token = master.lock().unwrap().token.clone();
     if req.header("authorization").strip_prefix("Bearer ").is_none_or(|t| t.trim() != token) {
@@ -580,8 +580,85 @@ fn http(master: &Mutex<Master>, req: &Request) -> (u16, String) {
             Ok(()) => (200, "{}".into()),
             Err(e) => error(404, &e),
         },
+        ("GET", ["remotes"]) => (200, remote_teams(master, hub).to_string()),
+        ("POST", ["remotes", machine, team, "command"]) => {
+            let (machine, team) = (percent_decode(machine), percent_decode(team));
+            let command: Command = match serde_json::from_value(body.clone()) {
+                Ok(c) => c,
+                Err(e) => return error(400, &format!("bad command (action must be start_team, stop_team or message_lead): {e}")),
+            };
+            if matches!(&command, Command::MessageLead { text } if text.trim().is_empty()) {
+                return error(400, "text is required");
+            }
+            let Some(snapshot) = hub.snapshots().into_iter().find(|s| s.machine == machine && s.team == team && s.connected) else {
+                return error(404, &format!("{team} on {machine} is not connected"));
+            };
+            if !snapshot.remote_control {
+                return error(409, &format!("remote control is off for {team} on {machine}: the user has to run it there by hand"));
+            }
+            match hub.send_command(&machine, &team, command) {
+                Ok(()) => (200, serde_json::json!({ "sent": true }).to_string()),
+                Err(e) => error(404, &e),
+            }
+        }
         _ => error(404, "no such route"),
     }
+}
+
+/// What GET /remotes returns: every worker team the master has heard from, with the queue task it holds.
+fn remote_teams(master: &Mutex<Master>, hub: &Remotes) -> serde_json::Value {
+    let (snapshots, open): (Vec<RemoteSnapshot>, Vec<(String, String)>) = {
+        let h = hub.0.lock().unwrap();
+        (h.snapshots.clone(), h.senders.keys().cloned().collect())
+    };
+    let m = master.lock().unwrap();
+    let now = now_ms();
+    let list: Vec<serde_json::Value> = snapshots
+        .iter()
+        .map(|s| {
+            let connected = open.iter().any(|(machine, team)| *machine == s.machine && *team == s.team)
+                && now.saturating_sub(s.last_seen) < SILENCE_LIMIT.as_millis() as u64;
+            let idle = connected && m.workers.get(&s.machine).is_some_and(|w| w.tx.is_some() && w.idle);
+            let task = m
+                .queue
+                .items
+                .iter()
+                .find(|i| i.status == QueueStatus::Claimed && i.claimed_by.as_deref() == Some(s.machine.as_str()))
+                .map(|i| serde_json::json!({ "id": i.id, "subject": i.subject }));
+            serde_json::json!({
+                "machine": s.machine,
+                "team": s.team,
+                "connected": connected,
+                "running": s.running,
+                "idle": idle,
+                "remote_control": s.remote_control,
+                "members": s.members,
+                "task": task,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(list)
+}
+
+/// Undoes %XX escapes in a path segment (team and machine names may hold spaces).
+fn percent_decode(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(b)) => {
+                out.push(b);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn respond(stream: &mut TcpStream, (code, body): (u16, String)) {
@@ -589,6 +666,7 @@ fn respond(stream: &mut TcpStream, (code, body): (u16, String)) {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        409 => "Conflict",
         _ => "Not Found",
     };
     let _ = write!(stream, "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -634,7 +712,7 @@ fn handle(mut stream: TcpStream, master: &Mutex<Master>, hub: &Remotes, stop: &A
         let ws = WebSocket::from_raw_socket(stream, tungstenite::protocol::Role::Server, None);
         link(ws, master, hub, stop);
     } else {
-        let reply = http(master, &req);
+        let reply = http(master, hub, &req);
         respond(&mut stream, reply);
     }
 }
@@ -1426,25 +1504,84 @@ mod tests {
     #[test]
     fn http_routes_follow_the_contract() {
         let m = Mutex::new(master());
-        assert_eq!(http(&m, &request("GET", "/queue", None, "")).0, 401);
-        assert_eq!(http(&m, &request("GET", "/queue", Some("wrong"), "")).0, 401);
-        let (code, body) = http(&m, &request("POST", "/queue", Some("secret"), r#"{"subject":"Fix it","description":"details","origin":"main"}"#));
+        let hub = Remotes::default();
+        assert_eq!(http(&m, &hub, &request("GET", "/queue", None, "")).0, 401);
+        assert_eq!(http(&m, &hub, &request("GET", "/queue", Some("wrong"), "")).0, 401);
+        let (code, body) = http(&m, &hub, &request("POST", "/queue", Some("secret"), r#"{"subject":"Fix it","description":"details","origin":"main"}"#));
         assert_eq!((code, body.as_str()), (200, r#"{"id":"q-1"}"#));
-        let (code, body) = http(&m, &request("GET", "/queue", Some("secret"), ""));
+        let (code, body) = http(&m, &hub, &request("GET", "/queue", Some("secret"), ""));
         assert_eq!(code, 200);
         let list: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
             list,
             serde_json::json!([{ "id": "q-1", "subject": "Fix it", "description": "details", "origin": "main", "status": "queued", "claimed_by": null, "result": null }])
         );
-        let (code, _) = http(&m, &request("POST", "/queue/q-1/complete", Some("secret"), r#"{"machine":"win","result":"branch fix-it"}"#));
+        let (code, _) = http(&m, &hub, &request("POST", "/queue/q-1/complete", Some("secret"), r#"{"machine":"win","result":"branch fix-it"}"#));
         assert_eq!(code, 200);
-        let list: serde_json::Value = serde_json::from_str(&http(&m, &request("GET", "/queue", Some("secret"), "")).1).unwrap();
+        let list: serde_json::Value = serde_json::from_str(&http(&m, &hub, &request("GET", "/queue", Some("secret"), "")).1).unwrap();
         assert_eq!((list[0]["status"].as_str(), list[0]["claimed_by"].as_str(), list[0]["result"].as_str()), (Some("done"), Some("win"), Some("branch fix-it")));
-        assert_eq!(http(&m, &request("POST", "/queue/q-9/complete", Some("secret"), "{}")).0, 404);
-        assert_eq!(http(&m, &request("POST", "/queue", Some("secret"), "{}")).0, 400);
+        assert_eq!(http(&m, &hub, &request("POST", "/queue/q-9/complete", Some("secret"), "{}")).0, 404);
+        assert_eq!(http(&m, &hub, &request("POST", "/queue", Some("secret"), "{}")).0, 400);
         let events = &m.lock().unwrap().events;
         assert!(matches!(&events[..], [MasterEvent::Completed { machine, .. }] if machine == "win"));
+    }
+
+    #[test]
+    fn the_master_lead_lists_and_commands_its_worker_teams() {
+        let m = Mutex::new(master());
+        let hub = Remotes::default();
+        let get = |hub: &Remotes| -> serde_json::Value { serde_json::from_str(&http(&m, hub, &request("GET", "/remotes", Some("secret"), "")).1).unwrap() };
+        assert_eq!(http(&m, &hub, &request("GET", "/remotes", None, "")).0, 401);
+        assert_eq!(get(&hub), serde_json::json!([]));
+        // A worker team connects, stopped, with remote control on; one task is queued.
+        let (tx, rx) = mpsc::channel();
+        m.lock().unwrap().connect("win pc", tx.clone());
+        {
+            let mut h = hub.0.lock().unwrap();
+            h.senders.insert(("win pc".into(), "My App".into()), tx);
+            let s = h.snapshot("win pc", "My App", "Main");
+            s.connected = true;
+            s.last_seen = now_ms();
+            s.remote_control = true;
+            s.members = vec![RemoteMember { name: "My App-lead".into(), role: "Team lead".into(), busy: false, activity: "stopped".into() }];
+        }
+        let id = m.lock().unwrap().add("queued", "d", "main");
+        let list = get(&hub);
+        assert_eq!(
+            (&list[0]["machine"], &list[0]["team"], &list[0]["connected"], &list[0]["running"], &list[0]["idle"], &list[0]["remote_control"], &list[0]["task"]),
+            (&"win pc".into(), &"My App".into(), &true.into(), &false.into(), &false.into(), &true.into(), &serde_json::Value::Null)
+        );
+        assert_eq!(list[0]["members"][0]["activity"], "stopped");
+
+        let command = |path: &str, body: &str| http(&m, &hub, &request("POST", path, Some("secret"), body));
+        assert_eq!(command("/remotes/win%20pc/My%20App/command", r#"{"action":"start_team"}"#).0, 200);
+        let frame: ToWorker = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(frame, ToWorker::Command { command: Command::StartTeam });
+        assert_eq!(command("/remotes/win%20pc/My%20App/command", r#"{"action":"message_lead","text":"go"}"#).0, 200);
+        assert!(matches!(serde_json::from_str(&rx.try_recv().unwrap()).unwrap(), ToWorker::Command { command: Command::MessageLead { text } } if text == "go"));
+        assert_eq!(command("/remotes/win%20pc/My%20App/command", r#"{"action":"message_lead"}"#).0, 400);
+        assert_eq!(command("/remotes/win%20pc/My%20App/command", r#"{"action":"explode"}"#).0, 400);
+        assert_eq!(command("/remotes/mac/My%20App/command", r#"{"action":"start_team"}"#).0, 404);
+
+        // Once started and idle it gets the task, and the listing shows it holding it.
+        m.lock().unwrap().set_idle("win pc", true);
+        assert!(matches!(serde_json::from_str(&rx.try_recv().unwrap()).unwrap(), ToWorker::Task { id: got, .. } if got == id));
+        hub.0.lock().unwrap().snapshot("win pc", "My App", "Main").running = true;
+        let list = get(&hub);
+        assert_eq!((&list[0]["running"], &list[0]["task"]["id"], &list[0]["task"]["subject"]), (&true.into(), &id.clone().into(), &"queued".into()));
+
+        // Remote control off: the lead is told to have the user do it.
+        hub.0.lock().unwrap().snapshot("win pc", "My App", "Main").remote_control = false;
+        let (code, body) = command("/remotes/win%20pc/My%20App/command", r#"{"action":"stop_team"}"#);
+        assert!(code == 409 && body.contains("by hand"), "{body}");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn path_segments_are_percent_decoded() {
+        assert_eq!(percent_decode("My%20App"), "My App");
+        assert_eq!(percent_decode("caf%C3%A9-1"), "café-1");
+        assert_eq!(percent_decode("100%"), "100%");
     }
 
     #[test]

@@ -154,7 +154,14 @@ fn remote_section(team: &Team) -> String {
              team has none of your context: the repository, to branch from origin/master, what to change, and the \
              acceptance criteria. Tell the user it was queued.\n\
              - A message starting \"[Remote task <id> completed by ...]\" is the result of work you queued: review \
-             the branch it names, merge it if it meets the acceptance criteria, and report to the user.\n",
+             the branch it names, merge it if it meets the acceptance criteria, and report to the user.\n\
+             - Queued work only moves when a worker team is started and idle. After `queue_task`, or whenever \
+             `queue_status` shows queued tasks, call `remote_teams`. If a connected team is stopped (`running` false) \
+             and has `remote_control` on, call `start_remote_team`: once its lead is up and idle it claims the next \
+             queued task on its own. If its `remote_control` is off, tell the user that team has to be started by hand \
+             on its machine. If a started team stays without a task for a few minutes while tasks are still queued, \
+             nudge its lead with `message_remote_lead`. Stop a worker team (`stop_remote_team`) only when the user \
+             asks.\n",
         );
     }
     out.push_str(
@@ -248,6 +255,9 @@ mod tests {
         let master = render_lead(&team, "");
         assert!(master.contains("call `queue_task`") && master.contains("[Remote task <id> completed by ...]"));
         assert!(master.contains("[Remote task <id> from ...]"));
+        assert!(master.contains("call `remote_teams`") && master.contains("`start_remote_team`") && master.contains("`message_remote_lead`"));
+        assert!(master.contains("started by hand"));
+        assert!(!worker.contains("remote_teams") && !worker.contains("start_remote_team"));
         assert!(!render_member(&team, &team.members[0], "").contains("Remote queue"));
     }
 

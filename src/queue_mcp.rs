@@ -1,5 +1,6 @@
 //! `crewloom queue-mcp`: a stdio MCP server that gives a team lead the remote work queue on the master's Crewloom.
-//! Configured by CREWLOOM_QUEUE_URL (`http://host:port`), CREWLOOM_QUEUE_TOKEN and CREWLOOM_MACHINE.
+//! Configured by CREWLOOM_QUEUE_URL (`http://host:port`), CREWLOOM_QUEUE_TOKEN and CREWLOOM_MACHINE. With
+//! CREWLOOM_QUEUE_ROLE=master (the master team's lead) it also lists, starts and messages the worker teams.
 //! Hand-written JSON-RPC (one message per line) and a plain HTTP/1.1 client: no async runtime, works on Windows.
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
@@ -34,6 +35,7 @@ pub fn run() -> i32 {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     let queue = Http { url: env("CREWLOOM_QUEUE_URL"), token: env("CREWLOOM_QUEUE_TOKEN") };
     let machine = env("CREWLOOM_MACHINE");
+    let master = env("CREWLOOM_QUEUE_ROLE") == "master";
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -42,7 +44,7 @@ pub fn run() -> i32 {
             continue;
         }
         let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => handle(&request, &queue, &machine),
+            Ok(request) => handle(&request, &queue, &machine, master),
             Err(e) => Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } })),
         };
         if let Some(reply) = reply
@@ -54,8 +56,8 @@ pub fn run() -> i32 {
     0
 }
 
-/// The reply to one JSON-RPC message; None for notifications.
-pub fn handle(request: &Value, queue: &dyn Queue, machine: &str) -> Option<Value> {
+/// The reply to one JSON-RPC message; None for notifications. `master`: also offer the worker-team tools.
+pub fn handle(request: &Value, queue: &dyn Queue, machine: &str, master: bool) -> Option<Value> {
     let id = request.get("id")?.clone();
     let method = request["method"].as_str().unwrap_or("");
     let result = match method {
@@ -66,10 +68,10 @@ pub fn handle(request: &Value, queue: &dyn Queue, machine: &str) -> Option<Value
             "serverInfo": { "name": "crewloom-queue", "version": env!("CARGO_PKG_VERSION") },
         }),
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools() }),
+        "tools/list" => json!({ "tools": tools(master) }),
         "tools/call" => {
             let params = &request["params"];
-            let (text, failed) = match call_tool(params["name"].as_str().unwrap_or(""), &params["arguments"], queue, machine) {
+            let (text, failed) = match call_tool(params["name"].as_str().unwrap_or(""), &params["arguments"], queue, machine, master) {
                 Ok(text) => (text, false),
                 Err(e) => (e, true),
             };
@@ -80,8 +82,8 @@ pub fn handle(request: &Value, queue: &dyn Queue, machine: &str) -> Option<Value
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
-fn tools() -> Value {
-    json!([
+fn tools(master: bool) -> Value {
+    let mut tools = json!([
         {
             "name": "queue_task",
             "description": "Queue a piece of work for whichever team PC frees up first. The description must be self-contained: \
@@ -113,10 +115,58 @@ fn tools() -> Value {
             "description": "List the remote queue: every task with its status (queued, claimed, done), who claimed it and its result.",
             "inputSchema": { "type": "object", "properties": {} },
         },
-    ])
+    ]);
+    if master {
+        let team = json!({
+            "type": "object",
+            "properties": {
+                "machine": { "type": "string", "description": "The worker's machine, as `remote_teams` lists it." },
+                "team": { "type": "string", "description": "The worker's team, as `remote_teams` lists it." },
+            },
+            "required": ["machine", "team"],
+        });
+        let mut message = team.clone();
+        message["properties"]["text"] = json!({ "type": "string", "description": "What to tell that team's lead." });
+        message["required"] = json!(["machine", "team", "text"]);
+        let extra = json!([
+            {
+                "name": "remote_teams",
+                "description": "List the worker teams linked to this master: whether each is connected, running (started) and \
+                    idle (ready for the next queued task), whether it accepts remote control, its members and what they are \
+                    doing, and the queued task it holds, if any.",
+                "inputSchema": { "type": "object", "properties": {} },
+            },
+            {
+                "name": "start_remote_team",
+                "description": "Start a stopped worker team. Once its lead is up and idle it claims the next queued task on its own. \
+                    Needs remote control on for that worker.",
+                "inputSchema": team,
+            },
+            {
+                "name": "stop_remote_team",
+                "description": "Stop a worker team. Only when the user asks for it: a task it holds goes back to the queue only after 10 minutes.",
+                "inputSchema": team,
+            },
+            {
+                "name": "message_remote_lead",
+                "description": "Send a message to a running worker team's lead, e.g. to nudge it about a queued task.",
+                "inputSchema": message,
+            },
+        ]);
+        tools.as_array_mut().unwrap().extend(extra.as_array().unwrap().iter().cloned());
+    }
+    tools
 }
 
-fn call_tool(name: &str, args: &Value, queue: &dyn Queue, machine: &str) -> Result<String, String> {
+/// Escapes a path segment (team and machine names may hold spaces).
+fn percent_encode(segment: &str) -> String {
+    segment
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
+fn call_tool(name: &str, args: &Value, queue: &dyn Queue, machine: &str, master: bool) -> Result<String, String> {
     let arg = |k: &str| match &args[k] {
         Value::String(s) if !s.trim().is_empty() => Ok(s.clone()),
         Value::Number(n) => Ok(n.to_string()),
@@ -145,6 +195,24 @@ fn call_tool(name: &str, args: &Value, queue: &dyn Queue, machine: &str) -> Resu
             let reply = queue.call("GET", "/queue", None)?;
             let list = reply.as_array().ok_or_else(|| format!("unexpected reply from the queue: {reply}"))?;
             Ok(if list.is_empty() { "The queue is empty.".into() } else { serde_json::to_string_pretty(list).unwrap_or_default() })
+        }
+        "remote_teams" if master => {
+            let reply = queue.call("GET", "/remotes", None)?;
+            let list = reply.as_array().ok_or_else(|| format!("unexpected reply from the master: {reply}"))?;
+            Ok(if list.is_empty() { "No worker team has connected to this master.".into() } else { serde_json::to_string_pretty(list).unwrap_or_default() })
+        }
+        "start_remote_team" | "stop_remote_team" | "message_remote_lead" if master => {
+            let (worker, team) = (arg("machine")?, arg("team")?);
+            let (body, done) = match name {
+                "start_remote_team" => (
+                    json!({ "action": "start_team" }),
+                    format!("Asked {team} on {worker} to start. Once its lead is up and idle it claims the next queued task; follow it with `remote_teams`."),
+                ),
+                "stop_remote_team" => (json!({ "action": "stop_team" }), format!("Asked {team} on {worker} to stop.")),
+                _ => (json!({ "action": "message_lead", "text": arg("text")? }), format!("Message sent to the lead of {team} on {worker}.")),
+            };
+            queue.call("POST", &format!("/remotes/{}/{}/command", percent_encode(&worker), percent_encode(&team)), Some(&body))?;
+            Ok(done)
         }
         _ => Err(format!("unknown tool {name}")),
     }
@@ -205,12 +273,14 @@ fn parse_response(raw: &[u8]) -> Result<(u16, String), String> {
 }
 
 /// The `claude` flags that add this server to a lead's session, next to its other servers.
-pub fn launch_args(url: &str, token: &str, machine: &str) -> Vec<String> {
+/// `master`: the master team's lead, which also gets the worker-team tools.
+pub fn launch_args(url: &str, token: &str, machine: &str, master: bool) -> Vec<String> {
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "crewloom".into());
     let config = json!({ "mcpServers": { "crewloom-queue": {
         "command": exe,
         "args": ["queue-mcp"],
-        "env": { "CREWLOOM_QUEUE_URL": url, "CREWLOOM_QUEUE_TOKEN": token, "CREWLOOM_MACHINE": machine },
+        "env": { "CREWLOOM_QUEUE_URL": url, "CREWLOOM_QUEUE_TOKEN": token, "CREWLOOM_MACHINE": machine,
+            "CREWLOOM_QUEUE_ROLE": if master { "master" } else { "worker" } },
     } } });
     vec!["--mcp-config".into(), config.to_string()]
 }
@@ -236,7 +306,7 @@ mod tests {
 
     fn call(queue: &Fake, name: &str, args: Value) -> Value {
         let request = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": name, "arguments": args } });
-        let reply = handle(&request, queue, "pc-1").unwrap();
+        let reply = handle(&request, queue, "pc-1", true).unwrap();
         assert_eq!(reply["id"], 7);
         reply["result"].clone()
     }
@@ -244,15 +314,15 @@ mod tests {
     #[test]
     fn initializes_and_lists_tools() {
         let q = Fake::default();
-        let init = handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } }), &q, "m").unwrap();
+        let init = handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } }), &q, "m", false).unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
         assert!(init["result"]["capabilities"]["tools"].is_object());
-        assert_eq!(handle(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &q, "m"), None);
-        let list = handle(&json!({ "jsonrpc": "2.0", "id": "a", "method": "tools/list" }), &q, "m").unwrap();
+        assert_eq!(handle(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &q, "m", false), None);
+        let list = handle(&json!({ "jsonrpc": "2.0", "id": "a", "method": "tools/list" }), &q, "m", false).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["queue_task", "complete_task", "queue_status"]);
         assert_eq!(list["id"], "a");
-        let unknown = handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list" }), &q, "m").unwrap();
+        let unknown = handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list" }), &q, "m", false).unwrap();
         assert_eq!(unknown["error"]["code"], -32601);
     }
 
@@ -298,6 +368,58 @@ mod tests {
         assert!(text.contains("\"status\": \"queued\""));
         let empty = Fake { reply: Some(Ok(json!([]))), ..Default::default() };
         assert_eq!(call(&empty, "queue_status", json!({}))["content"][0]["text"], "The queue is empty.");
+    }
+
+    #[test]
+    fn only_the_master_lead_gets_the_worker_team_tools() {
+        let q = Fake::default();
+        let names = |master| -> Vec<String> {
+            let list = handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }), &q, "m", master).unwrap();
+            list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(names(true), ["queue_task", "complete_task", "queue_status", "remote_teams", "start_remote_team", "stop_remote_team", "message_remote_lead"]);
+        assert!(!names(false).iter().any(|n| n.contains("remote")));
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "start_remote_team", "arguments": { "machine": "win", "team": "T" } } });
+        let refused = handle(&request, &q, "m", false).unwrap();
+        assert_eq!(refused["result"]["isError"], true);
+        assert!(q.calls.borrow().is_empty(), "a worker lead reaches nothing");
+    }
+
+    #[test]
+    fn remote_team_tools_call_the_master() {
+        let q = Fake::default();
+        assert_eq!(call(&q, "start_remote_team", json!({ "machine": "win pc", "team": "My App" }))["isError"], false);
+        assert_eq!(call(&q, "stop_remote_team", json!({ "machine": "win", "team": "T" }))["isError"], false);
+        let sent = call(&q, "message_remote_lead", json!({ "machine": "win", "team": "T", "text": "q-2 is waiting" }));
+        assert_eq!(sent["isError"], false);
+        assert_eq!(call(&q, "message_remote_lead", json!({ "machine": "win", "team": "T" }))["isError"], true);
+        assert_eq!(call(&q, "start_remote_team", json!({ "machine": "win" }))["isError"], true);
+        let calls = q.calls.borrow();
+        assert_eq!(calls.len(), 3);
+        assert_eq!((calls[0].0.as_str(), calls[0].1.as_str()), ("POST", "/remotes/win%20pc/My%20App/command"));
+        assert_eq!(calls[0].2, Some(json!({ "action": "start_team" })));
+        assert_eq!(calls[1].2, Some(json!({ "action": "stop_team" })));
+        assert_eq!((calls[2].1.as_str(), calls[2].2.clone()), ("/remotes/win/T/command", Some(json!({ "action": "message_lead", "text": "q-2 is waiting" }))));
+    }
+
+    #[test]
+    fn remote_teams_lists_the_workers() {
+        let q = Fake { reply: Some(Ok(json!([{ "machine": "win", "team": "T", "running": false, "remote_control": true }]))), ..Default::default() };
+        let text = call(&q, "remote_teams", json!({}))["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(text.contains("\"remote_control\": true") && text.contains("\"running\": false"));
+        assert_eq!(q.calls.borrow()[0].1, "/remotes");
+        let none = Fake { reply: Some(Ok(json!([]))), ..Default::default() };
+        assert_eq!(call(&none, "remote_teams", json!({}))["content"][0]["text"], "No worker team has connected to this master.");
+    }
+
+    #[test]
+    fn launch_args_name_the_role() {
+        let env = |master| {
+            let args = launch_args("http://h:1", "t", "m", master);
+            let config: Value = serde_json::from_str(&args[1]).unwrap();
+            config["mcpServers"]["crewloom-queue"]["env"]["CREWLOOM_QUEUE_ROLE"].as_str().unwrap().to_string()
+        };
+        assert_eq!((env(true).as_str(), env(false).as_str()), ("master", "worker"));
     }
 
     #[test]
