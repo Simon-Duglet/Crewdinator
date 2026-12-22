@@ -76,14 +76,14 @@ pub fn render_member(team: &Team, me: &Member, tag: &str) -> String {
          they ask for something. Do not spawn subagents to play a teammate's role.\n",
     );
     let _ = writeln!(out, "- **{}**: Team lead. Assigns work; report back to it when you finish.", tagged(&team.lead_name(), tag));
-    {
-        for m in team.members.iter().filter(|m| m.name.trim() != me.name.trim()) {
-            let _ = write!(out, "- **{}**: {}", tagged(m.name.trim(), tag), m.role_label());
-            if !m.prompt(&team.roles).trim().is_empty() {
-                let _ = write!(out, ". {}", m.prompt(&team.roles).trim());
-            }
-            out.push('\n');
+    // Only a summary of what each does: their full instructions are in their own prompt and the lead's.
+    for m in team.members.iter().filter(|m| m.name.trim() != me.name.trim()) {
+        let _ = write!(out, "- **{}**: {}", tagged(m.name.trim(), tag), m.role_label());
+        let summary = m.role_summary(&team.roles).trim();
+        if !summary.is_empty() {
+            let _ = write!(out, ". {summary}");
         }
+        out.push('\n');
     }
     out
 }
@@ -203,6 +203,86 @@ mod tests {
         assert!(lead.contains("PushNotification") && !text.contains("PushNotification"));
         assert!(lead.contains("AskUserQuestion") && !text.contains("AskUserQuestion"));
         assert!(lead.contains("- **Alice**: Developer") && lead.contains("- **Bob**: QA"));
+    }
+
+    /// Ten members in ten roles, each role's prompt 1,000 common words (about as many tokens) that hold its own noun
+    /// 100 times. The last role has no summary.
+    fn ten_role_team() -> (Team, [&'static str; 10]) {
+        let nouns = ["apple", "river", "table", "window", "garden", "bridge", "camera", "engine", "forest", "market"];
+        let mut team = Team::new("Big Team");
+        team.rules = "Never create PRs.".into();
+        for (i, noun) in nouns.into_iter().enumerate() {
+            let mut role = crate::team::TeamRole::new(&format!("Role {i}"), &vec![format!("Always check the {noun} part of the app with care"); 100].join(" "));
+            assert_eq!(role.prompt.split_whitespace().count(), 1000);
+            if i < 9 {
+                role.summary = format!("Does job {i} and reports what it found to the lead.");
+            }
+            team.members.push(Member { team_role: role.name.clone(), ..Member::new(&format!("Agent {i}"), Role::Custom) });
+            team.roles.push(role);
+        }
+        (team, nouns)
+    }
+
+    #[test]
+    fn full_role_text_is_only_in_the_lead_prompt_and_its_owners() {
+        let (team, nouns) = ten_role_team();
+        let members: Vec<String> = team.members.iter().map(|m| render_member(&team, m, "x1")).collect();
+        for (i, noun) in nouns.iter().enumerate() {
+            let prompt = &team.roles[i].prompt;
+            for lead in [render_lead(&team, "x1"), render(&team)] {
+                assert_eq!((lead.matches(prompt.as_str()).count(), lead.matches(noun).count()), (1, 100), "role {i} in the lead's");
+            }
+            for (j, text) in members.iter().enumerate() {
+                let expected = if i == j { (1, 100) } else { (0, 0) };
+                assert_eq!((text.matches(prompt.as_str()).count(), text.matches(noun).count()), expected, "role {i} in prompt {j}");
+            }
+        }
+        for (j, text) in members.iter().enumerate() {
+            assert!(text.contains("Never create PRs.") && text.contains("Shared task list") && text.contains("- **Big-Team-lead-x1**: Team lead"));
+            assert!(text.contains(&format!("You are **Agent {j}-x1**, the Role {j} of this team.")));
+            for i in 0..10 {
+                let line = if i == 9 { "- **Agent 9-x1**: Role 9\n".into() } else { format!("- **Agent {i}-x1**: Role {i}. {}\n", team.roles[i].summary) };
+                assert_eq!(text.matches(&line).count(), usize::from(i != j), "peer {i} in prompt {j}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_concise_roster_halves_the_prompts_of_a_big_team() {
+        let (team, _) = ten_role_team();
+        // Before summaries, a member's prompt gave each peer's full prompt after its role.
+        let old_member = |me: &Member| {
+            let mut text = render_member(&team, me, "x1");
+            for m in team.members.iter().filter(|m| m.name != me.name) {
+                let start = format!("- **{}-x1**: {}", m.name, m.role_label());
+                let summary = m.role_summary(&team.roles);
+                let now = if summary.is_empty() { format!("{start}\n") } else { format!("{start}. {summary}\n") };
+                assert_eq!(text.matches(&now).count(), 1);
+                text = text.replace(&now, &format!("{start}. {}\n", m.prompt(&team.roles)));
+            }
+            text
+        };
+        let lead = render_lead(&team, "x1").chars().count();
+        let old = lead + team.members.iter().map(|m| old_member(m).chars().count()).sum::<usize>();
+        let new = lead + team.members.iter().map(|m| render_member(&team, m, "x1").chars().count()).sum::<usize>();
+        println!("eleven complete prompts: {old} characters before, {new} now ({:.1}% fewer)", 100.0 * (old - new) as f64 / old as f64);
+        assert!(new * 2 <= old, "{old} -> {new}");
+    }
+
+    #[test]
+    fn teammates_get_the_summary_of_an_overridden_prompt() {
+        let mut team = Team::new("T");
+        team.members.push(Member::new("Alice", Role::Developer));
+        let mut bob = Member { override_prompt: true, instructions: "Test on Windows only.".into(), ..Member::new("Bob", Role::Qa) };
+        team.members.push(bob.clone());
+        let text = render_member(&team, &team.members[0], "");
+        assert!(text.contains("- **Bob**: QA\n") && !text.contains("Windows"));
+        bob.summary = " Tests on Windows. ".into();
+        team.members[1] = bob;
+        assert!(render_member(&team, &team.members[0], "").contains("- **Bob**: QA. Tests on Windows.\n"));
+        assert!(render_member(&team, &team.members[1], "").contains("the QA of this team. Test on Windows only."));
+        assert!(render_member(&team, &team.members[1], "").contains(&format!("- **Alice**: Developer. {}\n", Role::Developer.default_summary())));
+        assert!(render_lead(&team, "").contains("- **Bob**: QA. Test on Windows only.\n"));
     }
 
     #[test]

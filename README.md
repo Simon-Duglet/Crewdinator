@@ -107,6 +107,9 @@ The **Roles** tab holds the team's own roles. An agent follows its role's prompt
 **Override role prompt** is ticked on it. A role named Developer, QA or Reviewer replaces the built-in one. A role can
 also limit which MCP servers its agents load, from their next start.
 
+An agent's **Summary** is the one line its teammates get about it. The lead and the agent itself get the full prompt.
+Without a summary, teammates only see the role's name.
+
 ### Actions
 
 A prompt with optional fields (text, multiline text or checkbox). Write `{{key}}` in the prompt where a field's value
@@ -186,7 +189,7 @@ tab to turn this off for a team.
 | `mod/hooks/register.js` | Writes a terminal session's agents to `~/.crewloom/live/<session>.json` every 2 s, for the team view. |
 
 Each agent is a `claude -p` process that the app talks to over stream-json. Its system prompt holds the team rules, its
-role and the names of its teammates.
+role, and the name, role and summary of each teammate.
 
 The usage limits come from the endpoint behind Claude Code's `/usage`. The app reads it every 90 seconds with `curl`
 and your Claude Code login.

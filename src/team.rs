@@ -29,6 +29,16 @@ impl Role {
             Role::Custom => "",
         }
     }
+
+    /// The summary of `default_instructions` that teammates get.
+    pub fn default_summary(self) -> &'static str {
+        match self {
+            Role::Developer => "Implements the requested changes.",
+            Role::Qa => "Tests changes by running the app and reports PASS/FAIL. Never edits code.",
+            Role::Reviewer => "Reviews diffs for bugs and convention breaks. Never edits code.",
+            Role::Custom => "",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -42,6 +52,9 @@ pub struct Member {
     pub effort: String,
     /// The member's own prompt, used when `override_prompt` is on.
     pub instructions: String,
+    /// What teammates are told `instructions` make this member do, used when `override_prompt` is on; empty = only its role label.
+    #[serde(default)]
+    pub summary: String,
     /// The name of one of the team's roles (Roles tab); empty = the built-in `role`.
     #[serde(default)]
     pub team_role: String,
@@ -52,7 +65,7 @@ pub struct Member {
 
 impl Member {
     pub fn new(name: &str, role: Role) -> Self {
-        Self { name: name.into(), role, model: String::new(), effort: String::new(), instructions: String::new(), team_role: String::new(), override_prompt: false }
+        Self { name: name.into(), role, model: String::new(), effort: String::new(), instructions: String::new(), summary: String::new(), team_role: String::new(), override_prompt: false }
     }
 
     /// What the member is called in prompts and the graph: its team role, else its built-in role.
@@ -68,6 +81,31 @@ impl Member {
         }
         let label = self.role_label();
         roles.iter().find(|r| r.name.trim() == label).map_or(self.role.default_instructions(), |r| &r.prompt)
+    }
+
+    /// The short summary teammates get in place of `prompt`, chosen the same way; empty = its role label says it all.
+    pub fn role_summary<'a>(&'a self, roles: &'a [TeamRole]) -> &'a str {
+        if self.override_prompt {
+            return &self.summary;
+        }
+        let label = self.role_label();
+        roles.iter().find(|r| r.name.trim() == label).map_or(self.role.default_summary(), |r| &r.summary)
+    }
+
+    /// Turns `override_prompt` on, starting from the role's prompt and summary unless the member already has a prompt of its own.
+    pub fn start_override(&mut self, roles: &[TeamRole]) {
+        if self.instructions.trim().is_empty() {
+            self.override_prompt = false;
+            self.instructions = self.prompt(roles).to_string();
+            // An earlier override may have copied another role's summary, which does not describe this prompt; one the user typed stays.
+            // shortcut: a copy whose role was edited or removed since passes for typed, store where it came from if that matters.
+            let own = self.summary.trim();
+            let copied = Role::ALL.iter().any(|r| r.default_summary() == own) || roles.iter().any(|r| r.summary.trim() == own);
+            if own.is_empty() || copied {
+                self.summary = self.role_summary(roles).to_string();
+            }
+        }
+        self.override_prompt = true;
     }
 }
 
@@ -112,6 +150,9 @@ pub struct Team {
 pub struct TeamRole {
     pub name: String,
     pub prompt: String,
+    /// What the teammates of the role's agents are told they do; empty = only the role's name.
+    #[serde(default)]
+    pub summary: String,
     /// Default `--model` of the role's agents; empty = the lead's.
     #[serde(default)]
     pub model: String,
@@ -125,7 +166,7 @@ pub struct TeamRole {
 
 impl TeamRole {
     pub fn new(name: &str, prompt: &str) -> Self {
-        Self { name: name.into(), prompt: prompt.into(), model: String::new(), effort: String::new(), mcp_servers: None }
+        Self { name: name.into(), prompt: prompt.into(), summary: String::new(), model: String::new(), effort: String::new(), mcp_servers: None }
     }
 }
 
@@ -549,6 +590,67 @@ mod tests {
         m.override_prompt = true;
         m.instructions = "own".into();
         assert_eq!(m.prompt(&roles), "own");
+    }
+
+    #[test]
+    fn members_use_their_role_summary_unless_they_override_the_prompt() {
+        let roles = vec![TeamRole { summary: "Builds it.".into(), ..TeamRole::new("Developer", "team dev") }, TeamRole::new("QA", "team qa")];
+        let mut m = Member::new("A", Role::Developer);
+        assert_eq!(m.role_summary(&[]), Role::Developer.default_summary());
+        assert_eq!(m.role_summary(&roles), "Builds it.");
+        // A team role replaces the built-in one, so the built-in summary may not describe it.
+        assert_eq!(Member::new("B", Role::Qa).role_summary(&roles), "");
+        m.override_prompt = true;
+        assert_eq!(m.role_summary(&roles), "");
+        m.summary = "Own work.".into();
+        assert_eq!(m.role_summary(&roles), "Own work.");
+        for role in Role::ALL {
+            assert!(role.default_summary().len() < role.default_instructions().len() || role == Role::Custom);
+        }
+    }
+
+    #[test]
+    fn an_override_takes_its_prompt_and_summary_from_the_same_role() {
+        let roles = vec![TeamRole { summary: "Writes the docs. ".into(), ..TeamRole::new("Writer", "") }];
+        let qa = (Role::Qa.default_instructions(), Role::Qa.default_summary());
+        let own = |m: &Member| (m.instructions.clone(), m.summary.clone());
+        let to_qa = |m: &mut Member| {
+            m.override_prompt = false;
+            (m.role, m.team_role) = (Role::Qa, String::new());
+            m.start_override(&roles);
+            assert!(m.override_prompt);
+        };
+        // A role without a prompt leaves the agent's empty, so the next override starts over from the new role.
+        let mut m = Member { team_role: "Writer".into(), ..Member::new("A", Role::Custom) };
+        m.start_override(&roles);
+        assert_eq!(own(&m), (String::new(), "Writes the docs. ".into()));
+        to_qa(&mut m);
+        assert_eq!(own(&m), (qa.0.into(), qa.1.into()));
+        // The same after clearing a prompt copied from a built-in role.
+        let mut m = Member::new("B", Role::Developer);
+        m.start_override(&roles);
+        m.instructions.clear();
+        to_qa(&mut m);
+        assert_eq!(own(&m), (qa.0.into(), qa.1.into()));
+        // What the user typed stays: a summary, or a prompt with the summary it was copied with.
+        let mut m = Member { summary: "Tests on Windows.".into(), ..Member::new("C", Role::Developer) };
+        to_qa(&mut m);
+        assert_eq!(own(&m), (qa.0.into(), "Tests on Windows.".into()));
+        let mut m = Member { instructions: "Mine.".into(), summary: Role::Developer.default_summary().into(), ..Member::new("D", Role::Developer) };
+        to_qa(&mut m);
+        assert_eq!(own(&m), ("Mine.".into(), Role::Developer.default_summary().into()));
+    }
+
+    #[test]
+    fn summaries_round_trip_and_old_teams_load_without_them() {
+        let old = r#"{"name":"Old","enabled":true,"directory":"","rules":"","roles":[{"name":"QA","prompt":"p"}],
+            "members":[{"name":"Dev","role":"Developer","model":"","instructions":"mine"}]}"#;
+        let mut team: Team = serde_json::from_str(old).unwrap();
+        assert_eq!((team.roles[0].summary.as_str(), team.members[0].summary.as_str()), ("", ""));
+        team.roles[0].summary = "Tests.".into();
+        team.members[0].summary = "Builds.".into();
+        let saved: Team = serde_json::from_str(&serde_json::to_string(&team).unwrap()).unwrap();
+        assert_eq!((saved.roles[0].summary.as_str(), saved.members[0].summary.as_str()), ("Tests.", "Builds."));
     }
 
     #[test]

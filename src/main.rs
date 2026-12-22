@@ -1367,6 +1367,14 @@ fn add_member(team: &mut Team, mut m: Member) {
     team.members.push(m);
 }
 
+/// The one line teammates get about an agent in place of its full prompt.
+fn summary_field(ui: &mut egui::Ui, summary: &mut String, enabled: bool) {
+    ui.horizontal(|ui| {
+        ui.label("Summary").on_hover_text("What teammates are told this agent does. The lead and the agent itself get the full prompt.");
+        ui.add_enabled(enabled, egui::TextEdit::singleline(summary).hint_text("Empty = teammates only see the role's name").desired_width(f32::INFINITY));
+    });
+}
+
 fn members_editor(ui: &mut egui::Ui, team: &mut Team) {
     let mut remove = None;
     let mut swap = None;
@@ -1398,11 +1406,8 @@ fn members_editor(ui: &mut egui::Ui, team: &mut Team) {
                 let was = m.override_prompt;
                 ui.checkbox(&mut m.override_prompt, "Override role prompt")
                     .on_hover_text("On: this agent uses its own prompt below. Off: it uses its role's prompt from the Roles tab, and follows its edits.");
-                // Start the custom prompt from the role's, unless the agent already has one of its own.
-                if m.override_prompt && !was && m.instructions.trim().is_empty() {
-                    m.override_prompt = false;
-                    m.instructions = m.prompt(&team_roles).to_string();
-                    m.override_prompt = true;
+                if m.override_prompt && !was {
+                    m.start_override(&team_roles);
                 }
                 wrap_before_combo(ui, "Model", if m.model.is_empty() { "role's / lead's" } else { &m.model });
                 ui.label("Model");
@@ -1422,6 +1427,7 @@ fn members_editor(ui: &mut egui::Ui, team: &mut Team) {
                 }
             });
             if m.override_prompt {
+                summary_field(ui, &mut m.summary, true);
                 ui.add(
                     egui::TextEdit::multiline(&mut m.instructions)
                         .hint_text("What this agent does and must not do")
@@ -1429,6 +1435,7 @@ fn members_editor(ui: &mut egui::Ui, team: &mut Team) {
                         .desired_width(f32::INFINITY),
                 );
             } else {
+                summary_field(ui, &mut m.role_summary(&team_roles).to_string(), false);
                 let mut shown = m.prompt(&team_roles).to_string();
                 ui.add_enabled(false, egui::TextEdit::multiline(&mut shown).hint_text("This role has no prompt").desired_rows(2).desired_width(f32::INFINITY));
             }
@@ -1508,6 +1515,7 @@ fn roles_editor(ui: &mut egui::Ui, team: &mut Team) {
                     remove = Some(i);
                 }
             });
+            summary_field(ui, &mut r.summary, true);
             ui.add(
                 egui::TextEdit::multiline(&mut r.prompt)
                     .hint_text("The default prompt: what an agent in this role does and must not do")
@@ -1535,7 +1543,10 @@ fn roles_editor(ui: &mut egui::Ui, team: &mut Team) {
             if !team.roles.iter().any(|r| r.name == builtin.label())
                 && ui.button(format!("+ {}", builtin.label())).on_hover_text("Copy the built-in role").clicked()
             {
-                team.roles.push(team::TeamRole::new(builtin.label(), builtin.default_instructions()));
+                team.roles.push(team::TeamRole {
+                    summary: builtin.default_summary().into(),
+                    ..team::TeamRole::new(builtin.label(), builtin.default_instructions())
+                });
             }
         }
     });
@@ -3068,6 +3079,9 @@ mod tests {
         }
         team.members.push(Member::new("Dev", Role::Developer));
         team.members.push(Member { team_role: "Documentation writer".into(), ..Member::new("Writer", Role::Custom) });
+        let summary = "Tests every change on Windows and Linux, reports what it saw and never edits any code itself.";
+        team.roles[1].summary = summary.into();
+        team.members.push(Member { override_prompt: true, summary: summary.into(), ..Member::new("Tester", Role::Qa) });
         // The details panel at its default and its minimum width, less its margins.
         for width in [470.0, 340.0].map(|w| w - 16.0) {
             for (tab, editor) in [("Roles", super::roles_editor as fn(&mut egui::Ui, &mut Team)), ("Agents", super::members_editor)] {
