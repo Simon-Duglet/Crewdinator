@@ -68,6 +68,9 @@ struct CurrentSelection {
     /// This is to constrain a selection to a single Window.
     pub layer_id: LayerId,
 
+    /// claude-factory patch: the selection is in this scope, see [`LabelSelectionState::scope`].
+    pub scope: Option<Id>,
+
     /// When selecting with a mouse, this is where the mouse was released.
     /// When moving with e.g. shift+arrows, this is what moves.
     /// Note that the two ends can come in any order, and also be equal (no selection).
@@ -117,6 +120,9 @@ struct ViewportLabelSelectionState {
     /// claude-factory patch: the selection cannot change while this is set (a context menu is in use).
     keep_selection: bool,
 
+    /// claude-factory patch: the scope of the labels being drawn; a selection never leaves the one it began in.
+    scope: Option<Id>,
+
     /// Painted selections this frame.
     ///
     /// Kept so we can undo a bad selection visualization if we don't see both ends of the selection this frame.
@@ -137,6 +143,7 @@ impl Default for ViewportLabelSelectionState {
             last_copied_galley_rect: Default::default(),
             select_all: false,
             keep_selection: false,
+            scope: None,
             painted_selections: Default::default(),
         }
     }
@@ -204,6 +211,18 @@ impl LabelSelectionState {
             plugin.states.entry(ctx.viewport_id()).or_default().keep_selection = true;
         } else if let Some(state) = plugin.states.get_mut(&ctx.viewport_id()) {
             state.keep_selection = false;
+        }
+    }
+
+    /// claude-factory patch: the labels drawn from now on belong to `scope`. A selection only covers labels of the
+    /// scope it began in, so a drag out of the chat log does not select the labels around it. Set it back to `None` after.
+    pub fn scope(ctx: &Context, scope: Option<Id>) {
+        let plugin = ctx.plugin::<Self>();
+        let mut plugin = plugin.lock();
+        if scope.is_some() {
+            plugin.states.entry(ctx.viewport_id()).or_default().scope = scope;
+        } else if let Some(state) = plugin.states.get_mut(&ctx.viewport_id()) {
+            state.scope = None;
         }
     }
 
@@ -395,8 +414,8 @@ impl ViewportLabelSelectionState {
             return TextCursorState::default();
         };
 
-        if selection.layer_id != response.layer_id {
-            // Selection is in another layer
+        if selection.layer_id != response.layer_id || selection.scope != self.scope {
+            // Selection is in another layer or scope
             return TextCursorState::default();
         }
 
@@ -672,6 +691,7 @@ impl ViewportLabelSelectionState {
                 let secondary_changed = Some(range.secondary) != old_range.map(|r| r.secondary);
 
                 selection.layer_id = response.layer_id;
+                selection.scope = self.scope;
 
                 if primary_changed || !ui.style().interaction.multi_widget_text_select {
                     selection.primary =
@@ -691,6 +711,7 @@ impl ViewportLabelSelectionState {
                 // Start of a new selection
                 self.selection = Some(CurrentSelection {
                     layer_id: response.layer_id,
+                    scope: self.scope,
                     primary: WidgetTextCursor::new(
                         widget_id,
                         range.primary,
@@ -836,6 +857,7 @@ mod tests {
         };
         CurrentSelection {
             layer_id: LayerId::background(),
+            scope: None,
             primary: cursor,
             secondary: cursor,
         }

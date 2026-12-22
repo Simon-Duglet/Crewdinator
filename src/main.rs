@@ -2555,7 +2555,9 @@ fn keep_label_selection(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     LabelSelectionState::keep_selection(ui.ctx(), keep);
     let all = select_all_state(ui, keep);
     LabelSelectionState::select_all(ui.ctx(), all);
+    LabelSelectionState::scope(ui.ctx(), Some(ui.id()));
     add(ui);
+    LabelSelectionState::scope(ui.ctx(), None);
     LabelSelectionState::select_all(ui.ctx(), false);
     scroll_while_selecting(ui);
 }
@@ -2942,6 +2944,22 @@ mod tests {
             let link = log.text.iter().find(|(_, t)| t.contains("a.io")).unwrap().0;
             log.drag(link.left_center() + vec2(1.0, 0.0), at);
         });
+    }
+
+    #[test]
+    fn a_drag_out_of_the_log_selects_nothing_outside_it() {
+        let mut log = Log::new();
+        let (inside, outside) = (log.row("Closing it"), log.row("outside the log"));
+        for to in [outside, egui::pos2(outside.x, 1.0), egui::pos2(1.0, outside.y)] {
+            let selected = log.drag(inside, to);
+            let copied = log.copy();
+            assert!(!copied.contains("outside"), "drag to {to}: {copied:?}");
+            assert!(copied.contains("Task #35"), "drag to {to}: {copied:?}");
+            assert!(selected.iter().all(|r| r.top() > outside.y), "drag to {to}: {selected:?}");
+        }
+        // And the other way: a selection begun outside stays outside.
+        log.drag(outside, inside);
+        assert!(!log.copy().contains("Task #35"));
     }
 
     #[test]
