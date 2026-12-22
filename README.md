@@ -93,9 +93,10 @@ Start a new Claude session after that.
   Links carry flowing packets while either end works, and every message (yours or a teammate's) flies along the
   link as an orb that ripples on arrival. Click a node to chat with that agent; scroll to zoom around the cursor
   and drag to move the view.
-- **Right:** the Design / Chat panel, then the team's shared task list. Tasks being worked on come first with a
-  pulsing dot and who is on them; finished tasks are struck through; blocked ones show what they wait on. A
-  working agent's current task is also shown under its node.
+- **Right:** the details panel (Design, Roles, Actions, Routines, Secrets, Remote link and Chat tabs), then
+  the team's shared task list. Tasks being worked on come first with a pulsing dot and who is on them;
+  finished tasks are struck through; blocked ones show what they wait on. A working agent's current task is
+  also shown under its node.
 
 Bevy needs a GPU through Vulkan. In a display without one (a nested Xephyr desktop, for instance), run it on
 Mesa's software driver: `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json crewloom`.

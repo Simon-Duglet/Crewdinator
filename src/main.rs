@@ -42,6 +42,9 @@ enum View {
     Design,
     Roles,
     Actions,
+    Routines,
+    Secrets,
+    Remote,
     Chat,
 }
 
@@ -272,7 +275,7 @@ struct ActionRun {
     values: Vec<String>,
 }
 
-/// What the user is typing in the Secrets section. Values go to the keychain on Save and are cleared here.
+/// What the user is typing in the Secrets tab. Values go to the keychain on Save and are cleared here.
 #[derive(Default)]
 struct SecretForm {
     name: String,
@@ -869,16 +872,23 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
         return;
     }
     f.selected = f.selected.min(f.store.teams.len() - 1);
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut f.view, View::Design, egui::RichText::new("Design").heading());
-        ui.selectable_value(&mut f.view, View::Roles, egui::RichText::new("Roles").heading());
-        ui.selectable_value(&mut f.view, View::Actions, egui::RichText::new("Actions").heading());
-        ui.selectable_value(&mut f.view, View::Chat, egui::RichText::new("Chat").heading());
+    // Wrapped: seven tabs overflow a narrow details panel.
+    ui.horizontal_wrapped(|ui| {
+        for (view, name) in [
+            (View::Design, "Design"),
+            (View::Roles, "Roles"),
+            (View::Actions, "Actions"),
+            (View::Routines, "Routines"),
+            (View::Secrets, "Secrets"),
+            (View::Remote, "Remote link"),
+            (View::Chat, "Chat"),
+        ] {
+            ui.selectable_value(&mut f.view, view, egui::RichText::new(name).heading());
+        }
     });
     ui.separator();
     let mut delete = false;
     let mut export = false;
-    let sessions: Vec<live::Session> = f.sessions.iter().filter(|s| uses_team(&f.store, s, &f.store.teams[f.selected].name)).cloned().collect();
     let team = &mut f.store.teams[f.selected];
     match f.view {
         View::Design => {
@@ -886,14 +896,6 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
                 team_editor(ui, team, &mut delete, &mut export);
                 ui.add_space(8.0);
                 section(ui, "Agents", |ui| members_editor(ui, team));
-                section(ui, "Routines", |ui| routines_editor(ui, team));
-                if let Some(Some(status)) = section(ui, "Secrets", |ui| secrets_editor(ui, team, &mut f.secret_form, &secrets::Keychain)) {
-                    f.status = status;
-                }
-                if let Some(Some(status)) = section(ui, "Remote link", |ui| remote::settings_ui(ui, team, &mut f.remote_form, &mut f.links)) {
-                    f.status = status;
-                }
-                section(ui, "Live sessions", |ui| live_sessions(ui, &sessions.iter().collect::<Vec<_>>()));
                 section(ui, "Prompt sent at session start", |ui| prompt_preview(ui, team));
             });
         }
@@ -902,6 +904,28 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
         }
         View::Actions => {
             egui::ScrollArea::vertical().show(ui, |ui| actions_tab(ui, team, &mut f.action_edit, &mut f.action_run));
+        }
+        View::Routines => {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading("Routines");
+                routines_editor(ui, team);
+            });
+        }
+        View::Secrets => {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading("Secrets");
+                if let Some(status) = secrets_editor(ui, team, &mut f.secret_form, &secrets::Keychain) {
+                    f.status = status;
+                }
+            });
+        }
+        View::Remote => {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading("Remote link");
+                if let Some(status) = remote::settings_ui(ui, team, &mut f.remote_form, &mut f.links) {
+                    f.status = status;
+                }
+            });
         }
         View::Chat if remote_view::parse(&f.chat_with).is_some() => {
             if let Some(status) = remote_view::panel(ui, remotes, &mut f.chat_with, &mut f.draft) {
@@ -1812,22 +1836,6 @@ fn secrets_editor(ui: &mut egui::Ui, team: &mut Team, form: &mut SecretForm, sto
         ui.add(egui::Label::new(egui::RichText::new(hint).weak()).wrap());
     }
     status
-}
-
-fn live_sessions(ui: &mut egui::Ui, sessions: &[&live::Session]) {
-    if sessions.is_empty() {
-        ui.label("No running Claude session is using this team.");
-    }
-    for s in sessions {
-        ui.collapsing(format!("{}  ({})", &s.session_id[..8.min(s.session_id.len())], s.cwd), |ui| {
-            if s.agents.is_empty() {
-                ui.label("No agents spawned yet.");
-            }
-            for a in &s.agents {
-                ui.label(format!("{}  [{}]  {}  {}", a.name.as_deref().unwrap_or("(unnamed)"), a.status, a.kind, a.description));
-            }
-        });
-    }
 }
 
 fn prompt_preview(ui: &mut egui::Ui, team: &Team) {

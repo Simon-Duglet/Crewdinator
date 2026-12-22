@@ -1313,14 +1313,14 @@ fn run_command(config: &Config, team: &Team, command: Command, running: &mut cra
 // ---------------------------------------------------------------------------------------------------------------
 // Settings UI
 
-/// The token being typed in the Remote link section.
+/// The token being typed in the Remote link tab.
 #[derive(Default)]
 pub struct Form {
     token: String,
     show: bool,
 }
 
-/// The team's Remote link section. Returns a status line after a keychain operation.
+/// The contents of the Remote link tab. Returns a status line after a keychain operation.
 pub fn settings_ui(ui: &mut bevy_egui::egui::Ui, team: &mut Team, form: &mut Form, links: &mut Links) -> Option<String> {
     use bevy_egui::egui;
     let mut status = None;

@@ -3,10 +3,9 @@ use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A session snapshot written by the `crewloom` mod to `~/.crewloom/live/<session>.json`.
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
-    pub session_id: String,
     pub cwd: String,
     pub updated_at: u64,
     #[serde(default)]
@@ -15,14 +14,10 @@ pub struct Session {
     pub agents: Vec<Agent>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 pub struct Agent {
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(rename = "type", default)]
-    pub kind: String,
-    #[serde(default)]
-    pub description: String,
     pub status: String,
 }
 
