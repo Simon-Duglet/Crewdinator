@@ -247,7 +247,8 @@ enum Done {
     Made(Repo),
     /// The branch it had is gone.
     Gone,
-    Looked { repo: Repo, seen: Vec<Result<Seen, String>> },
+    /// `files`: whether anything in the team folder is committed.
+    Looked { repo: Repo, files: bool, seen: Vec<Result<Seen, String>> },
     Removed,
 }
 
@@ -284,6 +285,14 @@ struct Book {
     /// What the last look said of the team folder, by that folder.
     #[serde(skip)]
     repo: Option<(String, Repo)>,
+    /// Whether worktrees are of use in the team folder, by that folder, and the folder the team's default was last set for.
+    #[serde(skip)]
+    fits: Option<(String, bool)>,
+    #[serde(skip)]
+    default_for: Option<String>,
+    /// The user has an agent of the team paused: no worktree is made until they set it going again.
+    #[serde(skip)]
+    on_hold: bool,
     /// The subjects by task id when the list was last followed, and which list that was.
     #[serde(skip)]
     subjects: (String, HashMap<String, String>),
@@ -574,6 +583,9 @@ impl Book {
         if found.is_none() && !team.worktrees {
             return Ok(Place::Off);
         }
+        if found.is_none() && !self.settled(team) {
+            return Err(Place::Preparing);
+        }
         // Not one that was completed, or had to wait, since it was given the folder: that starts again.
         let under_way = task.in_progress() && found.is_some_and(|i| self.workspaces[i].placed.contains(&task.id));
         let builds = match self.builds_on(task, list) {
@@ -652,6 +664,12 @@ impl Book {
         self.save().map_err(|why| Place::Paused { why, help: Help::User })?;
         self.queue.push_back(Job::Setup(path));
         Err(Place::Preparing)
+    }
+
+    /// Whether the team's setting is the one for its directory. Until then nothing new is made: that directory may have no
+    /// repository, or be half a path.
+    fn settled(&self, team: &Team) -> bool {
+        !team.worktrees_auto || self.default_for.as_deref() == Some(team.directory.trim())
     }
 
     /// Finds or adds the workspace for a task that has none yet; Err when it has to wait.
@@ -959,8 +977,11 @@ impl Book {
     }
 
     fn next(&mut self, team: &Team, every: Option<Duration>, now: Instant) -> Option<Job> {
-        if let Some(job) = self.queue.pop_front() {
-            return Some(job);
+        // One without a commit is planned from the team folder.
+        let settled = self.settled(team);
+        let held = |job: &Job| matches!(job, Job::Setup(path) if self.on_hold || !settled && self.workspaces.iter().any(|w| w.path == *path && w.commit.is_empty()));
+        if let Some(i) = self.queue.iter().position(|job| !held(job)) {
+            return self.queue.remove(i);
         }
         let dir = team.directory.trim();
         let every = every.filter(|_| !dir.is_empty() || !self.workspaces.is_empty())?;
@@ -978,7 +999,8 @@ impl Book {
         let result = thread.join().unwrap_or_else(|_| Err("the thread that runs Git stopped".into()));
         match job {
             Job::Look => {
-                let Ok(Done::Looked { repo, seen }) = result else { return };
+                let Ok(Done::Looked { repo, files, seen }) = result else { return };
+                self.fits = Some((dir.clone(), repo.is_ok() && files));
                 self.repo = Some((dir, repo));
                 for (was, seen) in was.iter().zip(seen) {
                     self.look_at(was, seen);
@@ -1134,11 +1156,37 @@ impl Workspaces {
             if !runs {
                 book.paused.clear();
             }
-            let every = if runs && !book.workspaces.is_empty() { Some(LOOK_RUNNING) } else { (i == shown).then_some(LOOK_SHOWN) };
+            book.on_hold = crate::on_hold(running, &team.name);
+            // A default is to be right by the time the user starts the team.
+            let every = if runs && !(book.workspaces.is_empty() && book.settled(team)) || !runs && i == shown && team.worktrees_auto { Some(LOOK_RUNNING) } else { (i == shown).then_some(LOOK_SHOWN) };
             if board.valid(team).is_some_and(|list| book.follow(team, list)) || book.unsaved.is_some() {
                 let _ = book.save();
             }
             book.step(team, every, now);
+        }
+    }
+
+    /// Turns worktrees on or off for the teams whose user did not choose: on where the team folder has committed files. While
+    /// a team runs, only for another folder, and not while the user types that. Until Git has answered, the setting stays.
+    pub fn follow_default(&mut self, teams: &mut [Team], running: &Running) {
+        for team in teams.iter_mut().filter(|t| t.worktrees_auto) {
+            let Some(book) = self.books.get_mut(&team.id) else { continue };
+            let dir = team.directory.trim();
+            if (team.typing || book.default_for.as_deref() == Some(dir)) && running.keys().any(|(t, _)| *t == team.name) {
+                continue;
+            }
+            let fits = if dir.is_empty() { Some(false) } else { book.fits.as_ref().filter(|(of, _)| of == dir).map(|(_, fits)| *fits) };
+            let Some(fits) = fits else { continue };
+            if team.worktrees && !fits {
+                // What was to be made there cannot be: those tasks are for the team folder now.
+                let before = book.workspaces.len();
+                book.workspaces.retain(|w| w.state != State::Making || !w.repo.as_os_str().is_empty());
+                if book.workspaces.len() < before {
+                    let _ = book.save();
+                }
+            }
+            team.worktrees = fits;
+            book.default_for = Some(dir.into());
         }
     }
 
@@ -1254,11 +1302,20 @@ impl Workspaces {
         let repo = book.as_ref().and_then(|b| b.repo.as_ref()).filter(|(of, _)| *of == dir).map(|(_, repo)| repo.clone());
         let repo = if dir.is_empty() { Some(Err(NO_DIRECTORY.into())) } else { repo };
         // One that is on can always be turned off.
-        ui.add_enabled_ui(team.worktrees || matches!(repo, Some(Ok(_))), |ui| theme::checkbox(ui, &mut team.worktrees, "Give each task its own Git worktree"));
+        let switch = ui.add_enabled_ui(team.worktrees || matches!(repo, Some(Ok(_))), |ui| theme::checkbox(ui, &mut team.worktrees, "Give each task its own Git worktree"));
+        if switch.inner.changed() {
+            team.worktrees_auto = false;
+        }
         match repo {
             Some(Ok(_)) => {}
             Some(Err(why)) => _ = ui.colored_label(ui.visuals().warn_fg_color, format!("Not available: {why}")),
             None => _ = ui.weak("Checking the team's directory…"),
+        }
+        if team.typing && book.as_ref().is_some_and(|b| !b.settled(team)) && running.keys().any(|(t, _)| *t == team.name) {
+            ui.weak("The new directory counts once you leave its field.");
+        }
+        if team.worktrees_auto {
+            ui.label(theme::small(ui, "Until you change this, the app turns it on when the team's directory has files committed in Git, and off when not."));
         }
         ui.label(theme::small(ui, "Each task gets a branch and a folder of its own, so that developers do not see each other's unfinished edits; QA and reviewers check the finished commit in a separate checkout, and the lead merges. The app starts the agents on their tasks: starting the team puts them to work on every open task of theirs that waits on no other. A worktree has only what is in Git: no .env files, installed packages or files of submodules, and no .mcp.json, CLAUDE.md or .claude/settings.json that is not committed. The folders and branches stay after their tasks, to be removed with the buttons below. The MCP servers and settings of your own, .claude/settings.local.json included, apply there too."));
         let Some(book) = book else { return };
@@ -1416,21 +1473,30 @@ pub fn lead_section(team: &Team) -> String {
     )
 }
 
-/// What the running lead is told when the user turns worktrees on or off: its prompt says the other.
+/// What the running lead is told when worktrees are turned on or off, by the user or for another directory: its prompt says
+/// the other.
 pub fn switched(team: &Team) -> String {
+    let word = if team.worktrees { "on" } else { "off" };
+    let what = if team.worktrees_auto {
+        let has = if team.worktrees { "has" } else { "does not have" };
+        format!("Git worktrees are now {word} for this team. That follows from the team's directory, {}, which {has} files committed in Git.", team.working_dir())
+    } else {
+        format!("The user turned {word} Git worktrees for this team.")
+    };
     if team.worktrees {
         return format!(
-            "[Crewdinator] The user turned on Git worktrees for this team. The new folders have only what is in Git. If anything is \
+            "[Crewdinator] {what} The new folders have only what is in Git. If anything is \
              not committed in the team folder, do not commit it: it can be the user's own unfinished work. Tell the user which \
              files these are and let them decide. From now on:\n{}",
             lead_section(team).trim_start()
         );
     }
-    "[Crewdinator] The user turned off Git worktrees for this team. From now on teammates do new tasks in the team folder, and \
-     the app does not start them on those: message the teammate with the task id when you hand one over. Tasks that have a \
-     branch and folder of their own already keep them until they are done, and you still merge those. What is under way \
-     goes on by itself: do not hand it over again."
-        .into()
+    format!(
+        "[Crewdinator] {what} From now on teammates do new tasks in the team folder, and \
+         the app does not start them on those: message the teammate with the task id when you hand one over. Tasks that have a \
+         branch and folder of their own already keep them until they are done, and you still merge those. What is under way \
+         goes on by itself: do not hand it over again."
+    )
 }
 
 /// What a member is told when it works with worktrees, `spot` being the folder it is started in for a task. What it is to
@@ -1548,7 +1614,9 @@ fn run_job(job: &Job, all: &[Workspace], dir: &Path) -> Result<Done, String> {
             let mut refs = HashMap::new();
             let seen = all.iter().zip(folders).map(|(w, folder)| look(w, folder?, all, &mut refs)).collect();
             // After what is merged into it: what was, still is.
-            Ok(Done::Looked { repo: repo(dir), seen })
+            let repo = repo(dir);
+            let files = repo.is_ok() && run(git(dir).args(["ls-tree", "--name-only", "HEAD"]), READ).is_ok_and(|names| !names.is_empty());
+            Ok(Done::Looked { repo, files, seen })
         }
         Job::Setup(path) => {
             let w = at(path)?;
@@ -1852,7 +1920,7 @@ pub mod tests {
             commit(&repo, "f", "one");
             let mut team = Team::new("T");
             team.directory = repo.display().to_string();
-            team.worktrees = true;
+            (team.worktrees, team.worktrees_auto) = (true, false);
             team.members = vec![Member::new("Dev", Role::Developer), Member::new("Ann", Role::Developer), Member::new("QA", Role::Qa)];
             Self { spaces: Workspaces::new(root.join("trees")), root, team, list: List::default() }
         }
@@ -2855,6 +2923,80 @@ pub mod tests {
         assert_eq!(w.book().repo.clone().unwrap().1, Err(NO_DIRECTORY.into()));
     }
 
+    #[test]
+    fn a_new_team_has_worktrees_where_its_directory_has_committed_files_until_the_user_chooses() {
+        let mut w = World::new("default");
+        (w.team.worktrees, w.team.worktrees_auto) = (false, true);
+        let (repo, root) = (w.repo(), w.root.clone());
+        for dir in [root.join("plain"), root.join("new"), repo.join("app"), repo.join("ignored")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        sh(&root.join("new"), &["init"]);
+        commit(&repo, "app/f", "app");
+        let idle = Running::new();
+        let runs = Running::from([(("T".to_string(), "Dev".to_string()), Agent::fake(73, "Dev"))]);
+        let follow = |w: &mut World, running: &Running| {
+            w.spaces.follow_default(std::slice::from_mut(&mut w.team), running);
+            w.team.worktrees
+        };
+        w.put(1, "One", "pending", "Dev", json!({}));
+        // The directory is picked after the team was made, and picked again.
+        let none = PathBuf::new();
+        for (dir, on) in [(&none, false), (&repo, true), (&root.join("plain"), false), (&repo.join("app"), true), (&root.join("new"), false), (&repo, true), (&repo.join("ignored"), false), (&root.join("missing"), false), (&repo, true), (&none, false)] {
+            w.team.directory = dir.display().to_string();
+            let before = w.team.worktrees;
+            assert_eq!(follow(&mut w, &idle), before && dir != &none, "not before Git answered: {dir:?}");
+            w.settle();
+            assert_eq!(follow(&mut w, &idle), on, "{dir:?}");
+            // Without worktrees the tasks are done in the team folder: nothing is paused.
+            assert_eq!(matches!(w.ask("Dev", 1), Place::Off), !on, "{dir:?}");
+            w.book().workspaces.clear();
+        }
+
+        // A repository that is made later counts from the next start on.
+        w.team.directory = root.join("plain").display().to_string();
+        w.settle();
+        assert!(!follow(&mut w, &runs));
+        sh(&root.join("plain"), &["init"]);
+        sh(&root.join("plain"), &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-m", "nothing"]);
+        w.settle();
+        assert!(!follow(&mut w, &idle), "a worktree would be empty");
+        fs::write(root.join("plain/f"), "").unwrap();
+        sh(&root.join("plain"), &["add", "f"]);
+        sh(&root.join("plain"), &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-m", "f"]);
+        w.settle();
+        assert!(!follow(&mut w, &runs), "not in the middle of a run");
+        assert!(follow(&mut w, &idle));
+        // Another directory does in a run: the tasks would be paused there.
+        w.team.directory = root.join("missing").display().to_string();
+        assert!(follow(&mut w, &runs), "not before Git answered");
+        w.settle();
+        assert!(!follow(&mut w, &runs));
+
+        // What is saved holds until Git answers after a start of the app.
+        w.team.directory = repo.display().to_string();
+        w.settle();
+        assert!(follow(&mut w, &idle));
+        w.restart();
+        w.book();
+        assert!(follow(&mut w, &idle));
+
+        // The user's choice stays, whichever it is.
+        let ctx = egui::Context::default();
+        w.settle();
+        for on in [false, true] {
+            let mut team = w.team.clone();
+            draw(&ctx, 324.0, Some("Give each task its own Git worktree"), |ui| w.spaces.settings(ui, &mut team, &idle, &[]));
+            w.team = team;
+            assert_eq!((w.team.worktrees, w.team.worktrees_auto), (on, false));
+            for dir in [root.join("missing"), repo.clone()] {
+                w.team.directory = dir.display().to_string();
+                w.settle();
+                assert_eq!(follow(&mut w, &idle), on);
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_hook_that_fails_is_a_failed_setup_and_git_is_not_waited_for_forever() {
@@ -3652,6 +3794,123 @@ pub mod tests {
         a.put(2, "pending", "Dev", json!({}));
         assert_eq!(a.started(), [start("Dev", &tree, "d2")]);
         assert_eq!(a.w.trees(), 1);
+    }
+
+    #[test]
+    fn another_directory_changes_a_running_team_once_and_only_when_git_has_answered() {
+        let mut a = App::new("other-directory");
+        let (plain, other) = (a.w.root.join("plain"), a.w.root.join("other"));
+        fs::create_dir(&plain).unwrap();
+        sh(&a.w.root, &["clone", "repo", "other"]);
+        let go = |a: &mut App, dir: &Path, typing| {
+            for team in [&mut a.f.store.teams[0], &mut a.w.team] {
+                (team.directory, team.worktrees_auto, team.typing) = (dir.display().to_string(), true, typing);
+            }
+        };
+        let repo = a.w.repo();
+        go(&mut a, &repo, false);
+        a.start();
+        assert_eq!(a.started(), []);
+
+        // On the way to the other repository the path is one of a folder without any, and then empty.
+        a.put(1, "pending", "Dev", json!({}));
+        for dir in [&plain, &PathBuf::new()] {
+            go(&mut a, dir, true);
+            assert_eq!(a.started(), []);
+            assert!(a.f.store.teams[0].worktrees && a.f.workspaces.book(&a.w.team).workspaces.is_empty());
+        }
+        // Then Git takes its time.
+        go(&mut a, &other, false);
+        let (answer, wait) = mpsc::channel::<()>();
+        let dir = other.clone();
+        let thread = thread::spawn(move || {
+            let _ = wait.recv();
+            run_job(&Job::Look, &[], &dir)
+        });
+        a.f.workspaces.book(&a.w.team).busy = Some(Busy { job: Job::Look, was: Vec::new(), dir: other.display().to_string(), thread });
+        for _ in 0..10 {
+            a.f.refresh_teams();
+        }
+        assert!(crate::runner::STARTED.with_borrow(|s| s.as_ref().unwrap().is_empty()));
+        assert!(a.f.store.teams[0].worktrees && a.f.workspaces.book(&a.w.team).workspaces.is_empty());
+        answer.send(()).unwrap();
+        // Nobody hears of it, and the task that waited is done in the other repository.
+        let tree = a.tree(1);
+        assert_eq!(a.started(), [start("Dev", &tree, "")]);
+        assert_eq!((a.f.workspaces.book(&a.w.team).workspaces[0].repo.clone(), a.w.trees()), (real(&other), 0));
+        assert!(a.told("T-lead").is_empty(), "{:?}", a.told("T-lead"));
+
+        // A real change is told once, and not as the user's.
+        for (dir, says) in [(&plain, "are now off"), (&other, "are now on")] {
+            go(&mut a, dir, false);
+            assert_eq!(a.started(), [start("Ann", dir, ""), start("QA", dir, "")]);
+            assert_eq!(a.started(), []);
+            let lead = a.told("T-lead");
+            let last = lead.last().unwrap();
+            assert!(last.contains(says) && last.contains(&dir.display().to_string()) && !last.contains("The user turned"), "{lead:?}");
+            a.turn("T-lead", "l1");
+        }
+        assert_eq!(a.told("T-lead").len(), 2);
+    }
+
+    #[test]
+    fn a_paused_team_starts_no_agent_and_makes_no_worktree_when_its_directory_changes() {
+        let mut a = App::new("paused-directory");
+        let (repo, plain, other) = (a.w.repo(), a.w.root.join("plain"), a.w.root.join("other"));
+        fs::create_dir(&plain).unwrap();
+        sh(&a.w.root, &["clone", "repo", "other"]);
+        let go = |a: &mut App, dir: &Path| {
+            for team in [&mut a.f.store.teams[0], &mut a.w.team] {
+                (team.directory, team.worktrees_auto) = (dir.display().to_string(), true);
+            }
+        };
+        go(&mut a, &repo);
+        a.start();
+        assert_eq!(a.started(), []);
+        // One worktree is asked for just before the pause, and another task comes during it.
+        a.put(1, "pending", "Dev", json!({}));
+        a.f.refresh_teams();
+        assert_eq!(a.f.workspaces.book(&a.w.team).queue.len(), 1);
+        a.begin("T-lead");
+        a.agent("T-lead").pause();
+        a.turn("T-lead", "l1");
+        assert!(a.agent("T-lead").paused());
+        a.put(2, "pending", "Ann", json!({}));
+        for (dir, on) in [(&repo, true), (&plain, false), (&other, true)] {
+            go(&mut a, dir);
+            assert_eq!(a.started(), [], "{dir:?}");
+            assert_eq!(a.f.store.teams[0].worktrees, on, "the setting follows: {dir:?}");
+            assert!(!a.tree(1).exists() && !a.tree(2).exists(), "{dir:?}");
+            assert!(["T-lead", "Dev", "Ann", "QA"].iter().all(|n| a.told(n).is_empty()), "{dir:?}");
+        }
+        // The user goes on: the work starts in the new directory's repository, and nobody hears of the way there.
+        a.f.running.get_mut(&("T".to_string(), "T-lead".to_string())).unwrap().send("Go on", &[]);
+        a.turn("T-lead", "l1");
+        let (dev, ann) = (a.tree(1), a.tree(2));
+        let mut started = a.started();
+        started.sort();
+        assert_eq!(started, [start("Ann", &ann, ""), start("Dev", &dev, "")]);
+        assert!(a.f.workspaces.book(&a.w.team).workspaces.iter().all(|w| w.repo == real(&other)));
+        assert_eq!((a.w.trees(), a.told("T-lead")), (0, vec!["Go on".to_string()]));
+    }
+
+    #[test]
+    fn a_task_whose_worktree_was_not_planned_yet_goes_to_the_team_folder_when_the_new_directory_has_no_repository() {
+        let mut w = World::new("unplanned");
+        w.team.worktrees_auto = true;
+        let runs = Running::from([(("T".to_string(), "Dev".to_string()), Agent::fake(74, "Dev"))]);
+        w.settle();
+        w.spaces.follow_default(std::slice::from_mut(&mut w.team), &runs);
+        w.put(1, "One", "pending", "Dev", json!({}));
+        assert_eq!((w.ask("Dev", 1), w.ask("Dev", 1)), (Place::Preparing, Place::Preparing));
+        assert_eq!(w.book().queue.len(), 1);
+        w.team.directory = w.root.display().to_string();
+        w.settle();
+        assert!(w.book().workspaces[0].commit.is_empty(), "held back");
+        w.spaces.follow_default(std::slice::from_mut(&mut w.team), &runs);
+        assert_eq!((w.team.worktrees, w.ask("Dev", 1)), (false, Place::Off));
+        w.settle();
+        assert_eq!(w.trees(), 0);
     }
 
     /// Draws `add` in a panel of `width`, clicks the text `click` if given, and returns the texts and where they are.

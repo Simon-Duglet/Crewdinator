@@ -152,7 +152,12 @@ list as done. If Claude no longer has the session, the agent goes on with the ta
 ### Git worktrees
 
 With **Give each task its own Git worktree** under **Design**, developers do not see each other's unfinished edits
-and QA checks exactly what was finished. The team's directory must be in a Git repository with a commit. Off by default.
+and QA checks exactly what was finished. The team's directory must be in a Git repository with a commit.
+
+A new team has this on when its directory has files committed in Git, and off when not. That follows the directory until
+you change the setting yourself; from then on it stays as you set it. While the team runs, only picking another directory
+changes it, once you have left the field and Git has answered. No new worktree is made until then, nor while an agent of
+the team is paused. Teams that you already had and imported teams keep their setting.
 
 - **Lead**: creates the tasks, stays in the team's directory, and merges the branches there. The app never merges, and
   never changes a branch that exists.

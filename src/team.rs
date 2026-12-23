@@ -155,6 +155,13 @@ pub struct Team {
     /// Each task gets a Git worktree of its own instead of the directory (see `worktree`).
     #[serde(default)]
     pub worktrees: bool,
+    /// `worktrees` still is the app's choice, by the directory (`Workspaces::follow_default`). Off once the user set it, and
+    /// for teams from before there was a default.
+    #[serde(default)]
+    pub worktrees_auto: bool,
+    /// The user is in the field of the directory, so that may be half a path.
+    #[serde(skip)]
+    pub typing: bool,
     pub rules: String,
     /// `--model` of the lead the app runs, and of members whose own model is empty. Empty = Claude Code's default.
     #[serde(default)]
@@ -384,6 +391,8 @@ impl Team {
             enabled: true,
             directory: String::new(),
             worktrees: false,
+            worktrees_auto: true,
+            typing: false,
             rules: String::new(),
             lead_model: String::new(),
             lead_effort: String::new(),
@@ -663,6 +672,7 @@ impl Store {
         // A new team: its own id, and no secrets, since their values stay in the exporting team's keychain entries.
         team.id = new_id();
         team.secrets.clear();
+        team.worktrees_auto = false;
         let taken = |n: &str| self.teams.iter().any(|t| t.name == n);
         if taken(&team.name) {
             let base = team.name.clone();
@@ -856,6 +866,7 @@ mod tests {
         assert!(store.fill_ids() && !store.teams[0].id.is_empty());
         assert!(!store.fill_ids());
         assert_eq!(store.teams[0].members[0].name, "Dev");
+        assert!(!store.teams[0].worktrees && !store.teams[0].worktrees_auto, "worktrees stay off");
     }
 
     #[test]
@@ -1046,6 +1057,16 @@ mod tests {
         assert_eq!(store.teams[i].name, "Foo (3)");
         assert_eq!(store.teams[i].members[0].name, "Dev");
         assert_ne!(store.teams[i].id, store.teams[0].id);
+        // An imported team keeps its setting, also when the app chose it where it was exported.
+        for on in [false, true] {
+            let mut team = Team::new("Bar");
+            assert!(team.worktrees_auto);
+            team.worktrees = on;
+            Store::export(&team, &path).unwrap();
+            let i = store.import(&path).unwrap();
+            assert_eq!((store.teams[i].worktrees, store.teams[i].worktrees_auto), (on, false));
+            store.teams.pop();
+        }
         fs::write(&path, "{\"name\": 1}").unwrap();
         assert!(store.import(&path).is_err());
         assert_eq!(store.teams.len(), 3);

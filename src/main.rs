@@ -362,6 +362,8 @@ impl Factory {
             self.refresh_teams();
             self.last_poll = Instant::now();
         }
+        // The field says so again in each frame that it is displayed in.
+        self.store.teams.iter_mut().for_each(|t| t.typing = false);
     }
 
     fn poll_due(&self) -> bool {
@@ -379,6 +381,7 @@ impl Factory {
         self.board.refresh(&self.store.teams, self.selected, &seats, &self.tags);
         self.record_sessions();
         self.workspaces.refresh(&self.store.teams, self.selected, &self.board, &self.running, Instant::now());
+        self.workspaces.follow_default(&mut self.store.teams, &self.running);
         self.handoffs.tick(&mut self.running, &self.tags, Instant::now(), Agent::registered);
         self.run_routines();
         // A message may have started a turn since.
@@ -1586,8 +1589,8 @@ fn team_editor(ui: &mut egui::Ui, team: &mut Team, others: &[String], running: b
                 team.directory = dir;
             }
             let mut browse = false;
-            let directory = &mut team.directory;
-            theme::split(ui, |ui| _ = ui.add(theme::field(directory).desired_width(f32::INFINITY)), |ui| browse = ui.button("Browse…").on_hover_text("Choose the folder").clicked());
+            let (directory, typing) = (&mut team.directory, &mut team.typing);
+            theme::split(ui, |ui| *typing = ui.add(theme::field(directory).desired_width(f32::INFINITY)).has_focus(), |ui| browse = ui.button("Browse…").on_hover_text("Choose the folder").clicked());
             if browse {
                 pick_dir(ui.ctx().clone(), team.name.clone(), &team.directory);
             }
@@ -3992,6 +3995,27 @@ mod tests {
     /// The texts of the chat of app `f` after a click on `click`, if given.
     fn chat(f: &mut super::Factory, click: Option<&str>) -> Vec<String> {
         chat_in(&context(), f, &mut Default::default(), 700.0, click).into_iter().map(|(_, t)| t).collect()
+    }
+
+    #[test]
+    fn a_team_gets_worktrees_soon_after_a_repository_is_picked() {
+        let lists = crate::tasks::tests::Lists::new("app-worktrees");
+        let mut f = app(&lists);
+        let dir = lists.dir(&f.store.teams[0]).join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f"), "").unwrap();
+        for args in [&["init"][..], &["add", "f"], &["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "f"]] {
+            assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
+        }
+        f.refresh_teams();
+        assert!(!f.store.teams[0].worktrees);
+        f.store.teams[0].directory = dir.display().to_string();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !f.store.teams[0].worktrees && std::time::Instant::now() < end {
+            f.refresh_teams();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(f.store.teams[0].worktrees && !f.store.teams[1].worktrees);
     }
 
     /// Panics when one of `texts` is outside `width` or over another.
