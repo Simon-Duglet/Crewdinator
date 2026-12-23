@@ -110,6 +110,38 @@ impl Member {
     }
 }
 
+/// When a member goes on to another session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionPolicy {
+    /// After each task it completes, and back to the session of one that is reopened.
+    #[default]
+    Fresh,
+    /// Only when the user says so.
+    Persistent,
+    /// When its next task has nothing to do with what the session holds.
+    Adaptive,
+}
+
+impl SessionPolicy {
+    pub const ALL: [SessionPolicy; 3] = [SessionPolicy::Fresh, SessionPolicy::Persistent, SessionPolicy::Adaptive];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SessionPolicy::Fresh => "Fresh",
+            SessionPolicy::Persistent => "Persistent",
+            SessionPolicy::Adaptive => "Adaptive",
+        }
+    }
+
+    pub fn explained(self) -> &'static str {
+        match self {
+            SessionPolicy::Fresh => "An agent starts a new session after each task it completes. A reopened task brings back the session that completed it.",
+            SessionPolicy::Persistent => "An agent keeps its session until you reset it. For a reopened task that another session completed, its chat offers to go back to that one.",
+            SessionPolicy::Adaptive => "An agent keeps its session for the same task and for linked follow-ups. It starts a new one for unrelated work, at the context limit, and after two QA failures of a task in a row.",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Team {
     /// Stable across renames; keys the team's secrets in the OS keychain. Teams saved before it existed get one on load.
@@ -145,6 +177,14 @@ pub struct Team {
     /// The link to Crewloom on another machine: master, worker or off.
     #[serde(default)]
     pub remote: crate::remote::Config,
+    #[serde(default)]
+    pub sessions: SessionPolicy,
+    /// The tokens a session may hold and still get another task, with the Adaptive policy.
+    #[serde(default = "default_context_limit")]
+    pub context_limit: u64,
+    /// The `--model` a member goes on with when a task of it failed QA twice in a row; empty = its own.
+    #[serde(default)]
+    pub escalate_to: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -326,6 +366,10 @@ fn default_permission_mode() -> String {
     "auto".into()
 }
 
+fn default_context_limit() -> u64 {
+    150_000
+}
+
 pub const PERMISSION_MODES: [&str; 4] = ["auto", "acceptEdits", "dontAsk", "bypassPermissions"];
 
 impl Team {
@@ -345,6 +389,9 @@ impl Team {
             secrets: Vec::new(),
             actions: Vec::new(),
             remote: crate::remote::Config::default(),
+            sessions: SessionPolicy::default(),
+            context_limit: default_context_limit(),
+            escalate_to: String::new(),
         }
     }
 
@@ -380,6 +427,11 @@ impl Team {
         first_set([&self.own_model(member), &self.lead_model])
     }
 
+    /// `model_of`, or the team's stronger model when `member` is `raised` to it.
+    pub fn runs_on(&self, member: &Member, raised: bool) -> String {
+        if raised { self.escalate_to.clone() } else { self.model_of(member) }
+    }
+
     /// The `--effort` the app starts `member` with, in the same order as `model_of`; empty = no flag.
     pub fn effort_of(&self, member: &Member) -> String {
         first_set([&self.own_effort(member), &self.lead_effort])
@@ -401,6 +453,9 @@ pub struct Store {
     /// Sessions the app ran, so the History view can list them by team and agent.
     #[serde(default)]
     pub history: Vec<PastSession>,
+    /// What QA found of the tasks on the teams' lists.
+    #[serde(default)]
+    pub checked: Vec<Checked>,
     /// The team view's background.
     #[serde(default)]
     pub theme: crate::scene::Theme,
@@ -441,9 +496,28 @@ pub struct PastSession {
     pub completed: Vec<(String, String)>,
 }
 
+/// A task that was completed, and what QA found of it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Checked {
+    pub team: String,
+    /// (id, subject), as in `PastSession::completed`.
+    pub task: (String, String),
+    /// QA failures in a row.
+    pub failures: u32,
+    /// Completed since the last failure that counted, so the next one counts too.
+    pub completed: bool,
+    /// The failures it already got a new session for.
+    pub reset_at: u32,
+    /// It was moved to the team's stronger model, which happens once.
+    pub escalated: bool,
+    /// Why it was not, as last said in the chat.
+    pub skipped: String,
+}
+
 impl Default for Store {
     fn default() -> Self {
-        Self { teams: Vec::new(), desktop_preview: true, history: Vec::new(), theme: Default::default(), layout: Layout::default() }
+        Self { teams: Vec::new(), desktop_preview: true, history: Vec::new(), checked: Vec::new(), theme: Default::default(), layout: Layout::default() }
     }
 }
 
@@ -511,11 +585,27 @@ impl Store {
         self.history.iter().find(|h| h.team == team && h.completed.iter().any(|c| is_task(c, task)))
     }
 
-    /// Forgets which sessions completed `team`'s tasks, except those still on its `list`: their ids may be reused.
+    /// Forgets which sessions completed `team`'s tasks and what QA found of them, except those still on its `list`:
+    /// their ids may be reused.
     pub fn keep_tasks(&mut self, team: &str, list: &[Task]) {
         for h in self.history.iter_mut().filter(|h| h.team == team) {
             h.completed.retain(|c| list.iter().any(|t| is_task(c, t)));
         }
+        self.checked.retain(|c| c.team != team || list.iter().any(|t| is_task(&c.task, t)));
+    }
+
+    /// What QA found of `task` of `team`; None when it was not seen completed.
+    pub fn check(&self, team: &str, task: &Task) -> Option<&Checked> {
+        self.checked.iter().find(|c| c.team == team && is_task(&c.task, task))
+    }
+
+    /// `check` to write to, added if needed.
+    pub fn check_mut(&mut self, team: &str, task: &Task) -> &mut Checked {
+        let i = self.checked.iter().position(|c| c.team == team && is_task(&c.task, task)).unwrap_or_else(|| {
+            self.checked.push(Checked { team: team.into(), task: (task.id.clone(), task.subject.clone()), ..Checked::default() });
+            self.checked.len() - 1
+        });
+        &mut self.checked[i]
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -718,6 +808,32 @@ mod tests {
     }
 
     #[test]
+    fn session_policies_round_trip_and_old_teams_stay_as_they_were() {
+        let old = r#"{"teams":[{"name":"Old","enabled":true,"directory":"","rules":"","members":[]}],
+            "history":[{"team":"Old","agent":"Dev","id":"s1","started_at":5,"preview":"hi","completed":[["3","Fix login"]]}]}"#;
+        let mut store: Store = serde_json::from_str(old).unwrap();
+        let set = |t: &Team| (t.sessions, t.context_limit, t.escalate_to.clone());
+        assert_eq!(set(&store.teams[0]), (SessionPolicy::Fresh, 150_000, String::new()));
+        assert_eq!(set(&Team::new("New")), set(&store.teams[0]));
+        let three = task("3", "Fix login");
+        assert!(store.checked.is_empty() && store.check("Old", &three).is_none() && store.task_session("Old", &three).is_some());
+
+        (store.teams[0].sessions, store.teams[0].context_limit, store.teams[0].escalate_to) = (SessionPolicy::Adaptive, 90_000, "opus".into());
+        let check = store.check_mut("Old", &three);
+        (check.failures, check.escalated) = (2, true);
+        store.check_mut("Other", &three).failures = 1;
+        let mut back: Store = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        assert_eq!(set(&back.teams[0]), (SessionPolicy::Adaptive, 90_000, "opus".into()));
+        assert_eq!(back.checked, store.checked);
+        // Kept with the task, and forgotten with it: another subject is another task.
+        assert!(back.check("Old", &task("3", "Another task")).is_none());
+        back.keep_tasks("Old", std::slice::from_ref(&three));
+        assert!(back.check("Old", &three).unwrap().escalated);
+        back.keep_tasks("Old", &[task("3", "Another task")]);
+        assert!(back.check("Old", &three).is_none() && back.check("Other", &three).is_some());
+    }
+
+    #[test]
     fn members_without_a_model_use_the_lead_model() {
         let mut team = Team::new("T");
         team.lead_model = "opus".into();
@@ -743,6 +859,8 @@ mod tests {
         own.model = "haiku".into();
         own.effort = "low".into();
         assert_eq!((team.model_of(&own), team.effort_of(&own)), ("haiku".into(), "low".into()));
+        team.escalate_to = "sonnet".into();
+        assert_eq!((team.runs_on(&own, false), team.runs_on(&own, true)), ("haiku".into(), "sonnet".into()));
         let dev = Member::new("A", Role::Developer);
         assert_eq!((team.model_of(&dev), team.effort_of(&dev)), ("opus".into(), String::new()));
         team.lead_effort = "max".into();

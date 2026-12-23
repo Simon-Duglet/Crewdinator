@@ -332,7 +332,7 @@ pub mod tests {
         teams[3].remote.mode = crate::remote::Mode::Worker;
         teams.iter().for_each(|t| lists.put(t, 1, &t.name, "pending", None));
         // Two agents, one team: still one read.
-        let seat = |name: &str| (("Running".to_string(), name.to_string()), Seat { pid: 1, session: None, at_rest: true, exited: false });
+        let seat = |name: &str| (("Running".to_string(), name.to_string()), Seat { pid: 1, at_rest: true, ..Seat::default() });
         let seats = Seats::from([seat("Dev"), seat("QA")]);
         let mut board = lists.board();
         board.refresh(&teams, 0, &seats, &HashMap::new());

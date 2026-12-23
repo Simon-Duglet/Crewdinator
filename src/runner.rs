@@ -153,7 +153,8 @@ struct Shared {
     interrupted: bool,
     /// For its reports: see `Report`.
     launch: u32,
-    resumed: bool,
+    /// The session it was started on, if not a new one.
+    resume: Option<String>,
     /// The model of the last answer, subagents' aside.
     model: String,
     /// What the `result` events said the session used, until the ledger takes it.
@@ -162,6 +163,36 @@ struct Shared {
     unreported: bool,
     /// Subagents answered since the last `result`.
     subagents: bool,
+    /// The tokens the model read for its last answer, subagents' aside: how full the session is.
+    context: Option<u64>,
+    /// TaskUpdate calls with a QA verdict that have no result yet, by tool-use id.
+    judging: Vec<(String, Verdict)>,
+    /// Those Claude carried out, until the planner takes them.
+    verdicts: Vec<Verdict>,
+}
+
+/// What an agent recorded of a task it checked, with `{"qa": "pass"}` or `{"qa": "fail"}` in the task's metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Verdict {
+    /// The task's id.
+    pub task: String,
+    pub pass: bool,
+}
+
+impl Verdict {
+    /// The one a `tool_use` block records, if any.
+    fn of(block: &Value) -> Option<Self> {
+        let input = &block["input"];
+        let qa = input["metadata"]["qa"].as_str().filter(|_| block["name"] == "TaskUpdate")?;
+        let pass = qa.eq_ignore_ascii_case("pass");
+        (pass || qa.eq_ignore_ascii_case("fail")).then_some(Self { task: input["taskId"].as_str()?.into(), pass })
+    }
+}
+
+/// Whether the result `block` of a TaskUpdate says that it was carried out. Claude reports an unknown task without
+/// `is_error`.
+fn updated(event: &Value, block: &Value) -> bool {
+    block["is_error"] != true && event["tool_use_result"]["success"] != false && !block["content"].to_string().contains("not found")
 }
 
 /// Numbers the processes the app starts.
@@ -291,9 +322,12 @@ pub struct Agent {
     /// Never read: it is kept only for its Drop, which stops the agent.
     #[cfg(windows)]
     _job: Job,
-    /// Has no process behind it, only a made-up pid.
-    #[cfg(test)]
+    /// Has no process behind it, only a made-up pid: one that did not start, or a test's.
     fake: bool,
+    /// Started on the team's stronger model instead of its own.
+    pub raised: bool,
+    /// The task it was restarted for, and what it was told of it.
+    pub given: Option<(String, String)>,
 }
 
 impl Agent {
@@ -350,14 +384,24 @@ impl Agent {
                 });
             }
         }
+        #[cfg(test)]
+        if STARTED.with_borrow_mut(|s| s.as_mut().map(|s| s.push(cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()))).is_some() {
+            let agent = Self::fake(u32::MAX - next_launch(), launch.name);
+            return Ok(match launch.resume {
+                Some(id) => agent.resuming(id),
+                None => agent,
+            });
+        }
         let mut child = cmd.spawn()?;
         NAMES.lock().unwrap().insert(child.id(), launch.name.into());
         #[cfg(unix)]
         record(child.id(), &display);
         #[cfg(windows)]
         let job = Job::adopt(&child);
-        let (launch_number, resumed) = (next_launch(), launch.resume.is_some());
-        let shared = Arc::new(Mutex::new(Shared { status: Some(Status::Starting), launch: launch_number, resumed, model_flag: !launch.model.trim().is_empty(), ..Default::default() }));
+        let resume = launch.resume.map(String::from);
+        // A resumed session keeps its id.
+        let shared = Shared { status: Some(Status::Starting), launch: next_launch(), session_id: resume.clone(), resume, model_flag: !launch.model.trim().is_empty(), ..Default::default() };
+        let shared = Arc::new(Mutex::new(shared));
 
         let stdout = child.stdout.take().expect("piped stdout");
         let (s, r) = (shared.clone(), repaint.clone());
@@ -409,9 +453,34 @@ impl Agent {
             display,
             #[cfg(windows)]
             _job: job,
-            #[cfg(test)]
             fake: false,
+            raised: false,
+            given: None,
         })
+    }
+
+    /// The seat of one that could not be started on `resume`, or on a new session: it keeps the chat, and can be
+    /// started again.
+    pub fn failed(name: &str, resume: Option<String>) -> Self {
+        let launch = next_launch();
+        let shared = Shared { status: Some(Status::Exited), launch, session_id: resume.clone(), resume, ..Default::default() };
+        // Above any real pid, and another one each time, as for a process.
+        Self::unreal(u32::MAX - launch, name, shared)
+    }
+
+    fn unreal(pid: u32, name: &str, shared: Shared) -> Self {
+        Self {
+            pid,
+            name: name.into(),
+            shared: Arc::new(Mutex::new(shared)),
+            #[cfg(unix)]
+            display: String::new(),
+            #[cfg(windows)]
+            _job: Job(0),
+            fake: true,
+            raised: false,
+            given: None,
+        }
     }
 
     pub fn send(&mut self, text: &str, files: &[std::path::PathBuf]) {
@@ -453,7 +522,28 @@ impl Agent {
     /// The number of its process, and whether that resumed a session, as in its reports.
     pub fn launch(&self) -> (u32, bool) {
         let shared = self.shared.lock().unwrap();
-        (shared.launch, shared.resumed)
+        (shared.launch, shared.resume.is_some())
+    }
+
+    /// How many tokens its session holds, as of the model's last answer; None before the first.
+    pub fn context(&self) -> Option<u64> {
+        self.shared.lock().unwrap().context
+    }
+
+    /// The model that last answered; empty before the first answer.
+    pub fn model(&self) -> String {
+        self.shared.lock().unwrap().model.clone()
+    }
+
+    /// The session to resume to go on where it is; None while it is a new one the model has not answered in.
+    pub fn conversation(&self) -> Option<String> {
+        let shared = self.shared.lock().unwrap();
+        shared.session_id.clone().filter(|_| shared.context.is_some() || shared.session_id == shared.resume)
+    }
+
+    /// Takes the QA verdicts it recorded since the last call.
+    pub fn take_verdicts(&self) -> Vec<Verdict> {
+        std::mem::take(&mut self.shared.lock().unwrap().verdicts)
     }
 
     pub fn session_id(&self) -> Option<String> {
@@ -542,13 +632,25 @@ impl Agent {
     /// Done with its turn, not waiting on a background task or on the user, and no message of it under way: safe to
     /// restart.
     pub fn at_rest(&self) -> bool {
+        self.busy().is_none()
+    }
+
+    /// What it must not be interrupted in; None when it is at rest.
+    pub fn busy(&self) -> Option<&'static str> {
         let shared = self.shared.lock().unwrap();
-        shared.status() == Status::Idle
-            && shared.questions.is_empty()
-            && shared.retry_at.is_none()
-            && shared.outbox.0.is_empty()
-            && shared.outbox.1.is_empty()
-            && handoff::Sends::of(shared.entries.iter()).pending().next().is_none()
+        match shared.status() {
+            Status::Starting => Some("It is starting."),
+            Status::Exited => Some("It is stopped."),
+            Status::Working if shared.status == Some(Status::Idle) => Some("It has work running in the background."),
+            Status::Working => Some("It is in the middle of a turn."),
+            Status::Idle if !shared.questions.is_empty() => Some("It waits for your answer to its question."),
+            Status::Idle if shared.retry_at.is_some() => Some("It is about to try again after a connection error."),
+            Status::Idle => {
+                let routed = shared.outbox.0.is_empty() && shared.outbox.1.is_empty();
+                let sending = !routed || handoff::Sends::of(shared.entries.iter()).pending().next().is_some();
+                sending.then_some("A message of it is under way.")
+            }
+        }
     }
 
     /// Answers a pending question; `answers` maps each question's text to the chosen label(s) or the user's own text.
@@ -569,26 +671,26 @@ impl Agent {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Once a test sets it, `Agent::start` starts nothing on that thread: it puts the arguments here and gives a `fake`.
+    pub static STARTED: std::cell::RefCell<Option<Vec<Vec<String>>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 impl Agent {
     /// An agent without a process, for tests: `replay` stands in for what `claude` prints.
     pub fn fake(pid: u32, name: &str) -> Self {
         let shared = Shared { status: Some(Status::Idle), stdin: Some(Box::new(std::io::sink())), launch: next_launch(), ..Default::default() };
         NAMES.lock().unwrap().insert(pid, name.into());
-        Self {
-            pid,
-            name: name.into(),
-            shared: Arc::new(Mutex::new(shared)),
-            #[cfg(unix)]
-            display: String::new(),
-            #[cfg(windows)]
-            _job: Job(0),
-            fake: true,
-        }
+        Self::unreal(pid, name, shared)
     }
 
     /// As one started with `--resume`.
-    pub fn resuming(self) -> Self {
-        self.shared.lock().unwrap().resumed = true;
+    pub fn resuming(self, session: &str) -> Self {
+        {
+            let mut shared = self.shared.lock().unwrap();
+            (shared.session_id, shared.resume) = (Some(session.into()), Some(session.into()));
+        }
         self
     }
 
@@ -605,7 +707,6 @@ impl Agent {
 impl Drop for Agent {
     fn drop(&mut self) {
         self.shared.lock().unwrap().stdin.take();
-        #[cfg(test)]
         if self.fake {
             return;
         }
@@ -847,8 +948,11 @@ fn apply(shared: &mut Shared, event: &Value) {
     if shared.status == Some(Status::Starting) {
         shared.status = Some(Status::Idle);
     }
-    if let Some(id) = event["session_id"].as_str() {
+    if let Some(id) = event["session_id"].as_str()
+        && shared.session_id.as_deref() != Some(id)
+    {
         shared.session_id = Some(id.into());
+        shared.context = None;
     }
     match (event["type"].as_str(), event["subtype"].as_str()) {
         (Some("command_lifecycle"), _) => match event["state"].as_str() {
@@ -866,6 +970,10 @@ fn apply(shared: &mut Shared, event: &Value) {
                 shared.unreported = true;
                 if event["parent_tool_use_id"].is_null() {
                     shared.model = model.into();
+                    let n = |k: &str| event["message"]["usage"][k].as_u64();
+                    if let Some(input) = n("input_tokens") {
+                        shared.context = Some(input + n("cache_read_input_tokens").unwrap_or(0) + n("cache_creation_input_tokens").unwrap_or(0));
+                    }
                 } else {
                     shared.subagents = true;
                 }
@@ -876,6 +984,7 @@ fn apply(shared: &mut Shared, event: &Value) {
                     Some("tool_use") => {
                         if let Some(id) = block["id"].as_str() {
                             shared.running_tools.insert(id.into());
+                            shared.judging.extend(Verdict::of(block).map(|v| (id.into(), v)));
                         }
                         match Attempt::of(shared.session_id.as_deref().unwrap_or(""), block) {
                             Some(mut attempt) => {
@@ -903,6 +1012,9 @@ fn apply(shared: &mut Shared, event: &Value) {
             Value::Array(blocks) => {
                 for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
                     shared.running_tools.remove(b["tool_use_id"].as_str().unwrap_or(""));
+                    // Taken out whatever the result is: one seen twice records nothing twice.
+                    let judged: Vec<_> = shared.judging.extract_if(.., |(id, _)| b["tool_use_id"] == **id).map(|(_, v)| v).collect();
+                    shared.verdicts.extend(judged.into_iter().filter(|_| updated(event, b)));
                 }
                 for (attempt, state) in handoff::settle(&mut shared.entries, shared.session_id.as_deref().unwrap_or(""), event) {
                     match state {
@@ -954,7 +1066,7 @@ fn apply(shared: &mut Shared, event: &Value) {
             shared.reports.push(Report {
                 session: shared.session_id.clone().unwrap_or_default(),
                 launch: shared.launch,
-                resumed: shared.resumed,
+                resumed: shared.resume.is_some(),
                 model: shared.model.clone(),
                 total: Usage::from_result(event),
                 turn: Usage::of_turn(event),
@@ -963,6 +1075,7 @@ fn apply(shared: &mut Shared, event: &Value) {
             shared.unreported = false;
             shared.status = Some(Status::Idle);
             shared.running_tools.clear();
+            shared.judging.clear();
             handoff::unconfirm(&mut shared.entries, "The turn ended before Claude said whether it was sent.");
             shared.asked.retain_mut(|q| {
                 q.turns -= 1;
@@ -1187,6 +1300,63 @@ mod tests {
         assert_eq!(reports.iter().map(|r| r.total.map(|t| t.cost_usd)).collect::<Vec<_>>(), [Some(0.1), None]);
         assert!(agent.take_reports().0.is_empty());
         assert_ne!(Agent::fake(31, "Dev-ab12").shared.lock().unwrap().launch, reports[0].launch);
+    }
+
+    #[test]
+    fn verdicts_come_from_task_updates_that_were_carried_out() {
+        let agent = Agent::fake(32, "QA-ab12");
+        let call = |id: &str, tool: &str, input: Value| agent.replay(Some(&json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":tool,"input":input}]}}).to_string()));
+        let done = |id: &str, text: &str, more: Value| agent.replay(Some(&json!({"type":"user","tool_use_result":more,"message":{"content":[{"type":"tool_result","tool_use_id":id,"content":text}]}}).to_string()));
+        let qa = |task: &str, verdict: &str| json!({"taskId":task,"metadata":{"qa":verdict}});
+        call("t1", "TaskUpdate", qa("3", "fail"));
+        assert_eq!(agent.take_verdicts(), [], "not carried out yet");
+        done("t1", "Updated task #3 metadata", json!({"success":true,"taskId":"3"}));
+        done("t1", "Updated task #3 metadata", json!({"success":true,"taskId":"3"}));
+        assert_eq!(agent.take_verdicts(), [Verdict { task: "3".into(), pass: false }]);
+        assert_eq!(agent.take_verdicts(), []);
+        call("t2", "TaskUpdate", qa("3", "PASS"));
+        done("t2", "Updated task #3 metadata", Value::Null);
+        assert_eq!(agent.take_verdicts(), [Verdict { task: "3".into(), pass: true }]);
+        // An unknown task, a refused call, another value, another tool, plain text, and a turn that ended before the result.
+        for (id, tool, input, text, more) in [
+            ("t3", "TaskUpdate", qa("99", "fail"), "Task not found", json!({"success":false})),
+            ("t4", "TaskUpdate", qa("99", "fail"), "Task not found", Value::Null),
+            ("t5", "TaskUpdate", qa("3", "blocked"), "Updated task #3 metadata", Value::Null),
+            ("t6", "TaskCreate", qa("3", "fail"), "Task #4 created", Value::Null),
+            ("t7", "TaskUpdate", json!({"taskId":"3","description":"qa: fail"}), "Updated task #3 description", Value::Null),
+        ] {
+            call(id, tool, input);
+            done(id, text, more);
+        }
+        call("t8", "TaskUpdate", qa("3", "fail"));
+        agent.replay(Some(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t8","is_error":true,"content":"Denied"}]}}).to_string()));
+        call("t9", "TaskUpdate", qa("3", "fail"));
+        agent.replay(Some(r#"{"type":"result","subtype":"success"}"#));
+        done("t9", "Updated task #3 metadata", Value::Null);
+        assert_eq!(agent.take_verdicts(), []);
+    }
+
+    #[test]
+    fn the_context_is_what_the_model_last_read_and_makes_the_session_worth_resuming() {
+        let answer = |session: &str, parent: Value, read: u64| json!({"type":"assistant","session_id":session,"parent_tool_use_id":parent,
+            "message":{"model":"claude-opus-5-6","content":[],"usage":{"input_tokens":2,"cache_read_input_tokens":read,"cache_creation_input_tokens":100,"output_tokens":7}}}).to_string();
+        let agent = Agent::fake(33, "Dev-ab12");
+        agent.replay(Some(r#"{"type":"system","subtype":"hook_started","session_id":"a"}"#));
+        assert_eq!((agent.context(), agent.conversation()), (None, None));
+        agent.replay(Some(&answer("a", Value::Null, 20_000)));
+        agent.replay(Some(&answer("a", json!("t1"), 900_000)));
+        assert_eq!((agent.context(), agent.conversation().as_deref(), agent.model().as_str()), (Some(20_102), Some("a"), "claude-opus-5-6"));
+        // Smaller after it was compacted; another session holds nothing yet.
+        agent.replay(Some(&answer("a", Value::Null, 5_000)));
+        assert_eq!(agent.context(), Some(5_102));
+        agent.replay(Some(r#"{"type":"system","subtype":"init","session_id":"b"}"#));
+        assert_eq!((agent.context(), agent.conversation()), (None, None));
+        // A resumed one is worth going back to at once, also when Claude does not find it.
+        let agent = Agent::fake(34, "Dev-ab12").resuming("c");
+        agent.replay(Some(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"c"}"#));
+        agent.replay(None);
+        assert!(agent.status() == Status::Exited && agent.busy() == Some("It is stopped."));
+        assert_eq!((agent.context(), agent.conversation().as_deref()), (None, Some("c")));
     }
 
     #[test]

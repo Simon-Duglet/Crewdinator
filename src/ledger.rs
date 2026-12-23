@@ -3,6 +3,7 @@
 //! what an agent said, nor a task's subject.
 use crate::handoff::READY_TIMEOUT;
 use crate::runner::{Agent, Report, Status, Usage};
+use crate::sessions::Raise;
 use crate::tasks::{Board, List, Task};
 use crate::team::{Team, write_atomic};
 use crate::{Running, history};
@@ -71,6 +72,22 @@ pub enum End {
     Crashed,
 }
 
+/// A task that went on with the team's stronger model after QA failures.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Escalation {
+    pub task: TaskKey,
+    pub agent: String,
+    /// Empty when it was not known.
+    pub from: String,
+    pub to: String,
+    pub failures: u32,
+    /// Unix seconds.
+    pub at: i64,
+    /// What the task had used on model `to` until then, with another agent that runs on it.
+    #[serde(default)]
+    pub before: Usage,
+}
+
 /// From Start team to Stop team, or to the app's exit.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Run {
@@ -86,6 +103,8 @@ pub struct Run {
     pub waits: BTreeMap<String, Wait>,
     /// By session and agent.
     pub gaps: BTreeSet<(String, String, Gap)>,
+    #[serde(default)]
+    pub escalations: Vec<Escalation>,
     /// The tasks that were already complete when it started. None until the list is read whole.
     #[serde(skip)]
     before: Option<BTreeSet<TaskKey>>,
@@ -214,6 +233,7 @@ impl Run {
             completed: BTreeSet::new(),
             waits: BTreeMap::new(),
             gaps: BTreeSet::new(),
+            escalations: Vec::new(),
             before: None,
         }
     }
@@ -234,6 +254,17 @@ impl Run {
     /// Everything the run cost, retries and shared work included, per task it completed; None when it completed none.
     pub fn cost_per_task(&self) -> Option<f64> {
         (!self.completed.is_empty()).then(|| self.total().cost_usd / self.completed.len() as f64)
+    }
+
+    /// What the escalated task has used on the stronger model since, whoever it was given to.
+    pub fn since(&self, e: &Escalation) -> Usage {
+        self.on(&e.task, &e.to).since(&e.before)
+    }
+
+    fn on(&self, task: &TaskKey, model: &str) -> Usage {
+        // Claude reports the full id of the model.
+        let spent = self.spent.iter().filter(|s| s.task.as_ref() == Some(task) && s.model.contains(model));
+        spent.fold(Usage::default(), |sum, s| sum.plus(s.usage))
     }
 
     /// Follows which tasks were completed during the run; true if that changed.
@@ -560,6 +591,17 @@ impl Ledger {
         seat.cut_off = unreported;
         seat.settle(&key.1, agent, book);
         seat.place(&key.1, book);
+    }
+
+    /// Puts a move to the stronger model in the run under way.
+    pub fn escalated(&mut self, r: Raise) {
+        let Some(book) = self.books.get_mut(&r.team) else { return };
+        let Some(&list) = book.tasks.get(&r.task) else { return };
+        let task = TaskKey { list, id: r.task };
+        let run = book.run();
+        let before = run.on(&task, &r.to);
+        run.escalations.push(Escalation { task, agent: r.agent, from: r.from, to: r.to, failures: r.failures, at: history::now(), before });
+        book.dirty = true;
     }
 
     /// Counts the time until the agent just restarted is ready as waiting.
@@ -1150,6 +1192,68 @@ pub mod tests {
     }
 
     #[test]
+    fn every_kind_of_restart_keeps_the_totals_and_an_escalation_its_cost() {
+        let mut w = World::new("restarts");
+        let says = |w: &World, model: &str, session: &str, total: f64, turn: f64| {
+            w.says("Dev", &json!({ "type": "assistant", "session_id": session, "message": { "model": model, "content": [] } }).to_string());
+            w.says("Dev", &result(session, total, turn));
+        };
+        let restart = |w: &mut World, next: Agent| {
+            w.restart("Dev");
+            w.running.insert(World::key("Dev"), next);
+            w.refresh();
+        };
+        w.put(1, "in_progress", "Dev");
+        w.refresh();
+        says(&w, "claude-sonnet-5-6", "d1", 0.5, 0.5);
+        // A new session.
+        restart(&mut w, Agent::fake(41, "Dev"));
+        says(&w, "claude-sonnet-5-6", "d2", 0.2, 0.2);
+        // Back on the first one, on the stronger model, with its counters going on.
+        let raise = Raise { team: w.teams[0].id.clone(), task: "1".into(), agent: "Dev".into(), from: "sonnet".into(), to: "opus".into(), failures: 2 };
+        w.refresh();
+        w.ledger.escalated(raise);
+        restart(&mut w, Agent::fake(42, "Dev").resuming("d1"));
+        says(&w, "claude-opus-5-6", "d1", 0.8, 0.3);
+        // One that does not start, and then does.
+        restart(&mut w, Agent::failed("Dev", Some("d1".into())));
+        restart(&mut w, Agent::fake(43, "Dev").resuming("d1"));
+        says(&w, "claude-opus-5-6", "d1", 0.9, 0.1);
+        w.refresh();
+        assert!(near(w.run().total().cost_usd, 1.1), "{:?}", w.run().total());
+        assert_eq!(w.by_task().iter().map(|(_, cents)| cents).sum::<u32>(), 110);
+        w.ledger.stop(None, &mut w.running);
+        let book = w.records.read(&w.teams[0]);
+        let run = book.runs.last().unwrap();
+        let e = &run.escalations[0];
+        assert_eq!((e.task.id.as_str(), e.agent.as_str(), e.from.as_str(), e.to.as_str(), e.failures, run.escalations.len()), ("1", "Dev", "sonnet", "opus", 2, 1));
+        assert!(near(run.since(e).cost_usd, 0.4) && near(run.total().cost_usd, 1.1), "{:?}", run.since(e));
+        assert!(run.gaps.is_empty(), "{:?}", run.gaps);
+    }
+
+    #[test]
+    fn an_escalated_task_costs_what_anybody_used_on_it_since() {
+        let mut w = World::new("escalated-handed-on");
+        let costs = |w: &mut World, name: &str, model: &str, cost: f64| {
+            w.put(1, "in_progress", name);
+            w.refresh();
+            w.says(name, &json!({ "type": "assistant", "session_id": name, "message": { "model": model, "content": [] } }).to_string());
+            w.says(name, &result(name, cost, cost));
+            w.refresh();
+        };
+        // QA runs on Opus anyway, and had the task before.
+        costs(&mut w, "QA", "claude-opus-5-6", 0.3);
+        costs(&mut w, "Dev", "claude-sonnet-5-6", 0.2);
+        w.ledger.escalated(Raise { team: w.teams[0].id.clone(), task: "1".into(), agent: "Dev".into(), from: "sonnet".into(), to: "opus".into(), failures: 2 });
+        let since = |w: &World| w.run().since(&w.run().escalations[0]).cost_usd;
+        assert!(near(since(&w), 0.0), "{}", since(&w));
+        // Dev on the stronger model, and then QA again.
+        costs(&mut w, "Dev", "claude-opus-5-6", 0.6);
+        costs(&mut w, "QA", "claude-opus-5-6", 1.0);
+        assert!(near(since(&w), 0.4 + 0.7), "{}", since(&w));
+    }
+
+    #[test]
     fn a_turn_cut_off_is_flagged_until_its_session_reports_again() {
         let mut w = World::new("cut");
         let answer = r#"{"type":"assistant","session_id":"d1","message":{"model":"claude-opus-5-6","content":[]}}"#;
@@ -1183,7 +1287,7 @@ pub mod tests {
             if how != "restarted" {
                 w.ledger = w.records.ledger();
             }
-            w.running.insert(World::key("Dev"), Agent::fake(41, "Dev").resuming());
+            w.running.insert(World::key("Dev"), Agent::fake(41, "Dev").resuming("d1"));
             w.refresh();
             // $4 of the turn cut off, and $1 of this one.
             w.says("Dev", &result("d1", 5.0, 1.0));
@@ -1391,7 +1495,7 @@ pub mod tests {
         let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         assert_eq!(keys(&book), ["generation", "runs", "sessions", "tasks"]);
         let run = book["runs"][0].take();
-        assert_eq!(keys(&run), ["completed", "end", "gaps", "spent", "started", "updated", "waits"]);
+        assert_eq!(keys(&run), ["completed", "end", "escalations", "gaps", "spent", "started", "updated", "waits"]);
         assert_eq!(keys(&run["spent"][0]), ["agent", "model", "role", "task", "usage"]);
     }
 }

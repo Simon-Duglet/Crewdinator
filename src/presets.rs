@@ -1,7 +1,6 @@
 //! "Recommended models…" in the Roles tab: a starting model and effort for each role, previewed against what the
 //! installed Claude Code offers. Only the lead's settings and the roles' change, and only on Apply.
 use crate::models::{self, Catalogue, Model};
-use crate::runner::Status;
 use crate::team::{Member, Role, Team, TeamRole};
 use crate::{EFFORTS, MODELS, Running, pick, wrap_before_combo};
 use bevy_egui::egui;
@@ -121,9 +120,8 @@ pub struct Preview {
 impl Preview {
     /// Asks a running agent of the team that is on the default model, else the installed Claude Code.
     pub fn open(team: &Team, running: &Running) -> Self {
-        let agents = running.iter().filter(|((t, _), a)| *t == team.name && a.status() != Status::Exited);
-        let models = agents.map(|(_, a)| a.models()).find(|m| !m.is_empty());
-        Self::with(team, models.map_or_else(|| models::check(team.working_dir()), |m| Arc::new(OnceLock::from(Ok(m)))))
+        let models = models::offered(&team.name, running);
+        Self::with(team, if models.is_empty() { models::check(team.working_dir()) } else { Arc::new(OnceLock::from(Ok(models))) })
     }
 
     fn with(team: &Team, catalogue: Arc<OnceLock<Catalogue>>) -> Self {

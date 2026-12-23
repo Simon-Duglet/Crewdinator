@@ -1,4 +1,4 @@
-use crate::team::{Member, Team};
+use crate::team::{Member, SessionPolicy, Team};
 use std::fmt::Write;
 
 /// Tells an agent which secrets the team has and how to fetch them; empty when it has none.
@@ -69,6 +69,7 @@ pub fn render_member(team: &Team, me: &Member, tag: &str) -> String {
          `in_progress` with `owner` set to your name; mark it `completed` when it is done. Check TaskList for \
          unblocked tasks that are yours.\n",
     );
+    out.push_str(verdict_section(team));
     out.push_str(
         "\n## Your teammates\n\
          Each teammate is a separate Claude Code session on this machine. Reach one with the SendMessage tool, \
@@ -103,15 +104,11 @@ pub fn render_lead(team: &Team, tag: &str) -> String {
          ## Shared task list\n\
          The whole team shares one task list. Plan with it: TaskCreate one task per piece of work, with `owner` set \
          to the teammate who does it and `blockedBy` for ordering (QA after the developer), then give the teammate \
-         the task id when you hand it over. Keep the list true: it is what the user watches.\n\n\
-         Each teammate starts a new session after it completes a task, so it does not remember earlier tasks. For \
-         a change to work a teammate already completed, do not create a new task: reopen that same task first \
-         (TaskUpdate its status back to `pending` and add what to change to its description), then message the \
-         teammate. The app puts the teammate back on the session that completed the task, so it keeps that \
-         context, and points it at the task. The restart takes a few seconds: if SendMessage says the teammate \
-         is not reachable, call ListAgents and send it again only once it lists the teammate's exact name. If it \
-         does not, end your turn: the app tells you when the teammate is ready.\n\n\
-         ## Notifications\n\
+         the task id when you hand it over. Keep the list true: it is what the user watches.\n\n",
+    );
+    out.push_str(sessions_section(team.sessions));
+    out.push_str(
+        "## Notifications\n\
          When an event matches a notification rule in the team rules (for example \"notify me when a PR is \
          created\"), call the PushNotification tool (load it with ToolSearch if it is deferred) with a one-line \
          message saying what happened. The app shows it to the user even when the tool reports it was not sent. \
@@ -134,6 +131,56 @@ pub fn render_lead(team: &Team, tag: &str) -> String {
     }
     out += &remote_section(team);
     out
+}
+
+/// What the lead must know of its teammates' sessions.
+fn sessions_section(policy: SessionPolicy) -> &'static str {
+    match policy {
+        SessionPolicy::Fresh => {
+            "Each teammate starts a new session after it completes a task, so it does not remember earlier tasks. For \
+             a change to work a teammate already completed, do not create a new task: reopen that same task first \
+             (TaskUpdate its status back to `pending` and add what to change to its description), then message the \
+             teammate. The app puts the teammate back on the session that completed the task, so it keeps that \
+             context, and points it at the task. The restart takes a few seconds: if SendMessage says the teammate \
+             is not reachable, call ListAgents and send it again only once it lists the teammate's exact name. If it \
+             does not, end your turn: the app tells you when the teammate is ready.\n\n"
+        }
+        SessionPolicy::Persistent => {
+            "Each teammate keeps its session from task to task, so it remembers its earlier work until the user gives \
+             it a new session. For a change to work a teammate already completed, do not create a new task: reopen \
+             that same task first (TaskUpdate its status back to `pending` and add what to change to its \
+             description), then message the teammate. The app may restart a teammate now and then, which takes a few \
+             seconds: if SendMessage says the teammate is not reachable, call ListAgents and send it again only once \
+             it lists the teammate's exact name. If it does not, end your turn: the app tells you when the teammate \
+             is ready.\n\n"
+        }
+        SessionPolicy::Adaptive => {
+            "The app picks the session for each teammate's next task from the task list. For a reopened task, and for \
+             one that is linked to a task the same teammate completed, it is the session that did the earlier work, \
+             so the teammate remembers it. For any other task it is a new session, which remembers nothing. For a \
+             change to work a teammate already completed, do not create a new task: reopen that same task first \
+             (TaskUpdate its status back to `pending` and add what to change to its description). For new work that \
+             builds on a completed task, give it to the same teammate and link it, with TaskCreate or TaskUpdate \
+             metadata `{\"follows\": \"<task id>\"}`. Set the link before the task has an owner, or in the same call: \
+             the app picks the session as soon as it has one. Do not link work that is only about the same project. \
+             Create, link or reopen the task first and message the teammate in a later step, not in the same one: the app \
+             may restart the teammate in between, and then points it at the task. The restart takes a few seconds: \
+             if SendMessage says the teammate is not reachable, call ListAgents and send it again only once it lists \
+             the teammate's exact name. If it does not, end your turn: the app tells you when the teammate is \
+             ready.\n\n"
+        }
+    }
+}
+
+/// How a member records what it found of another's task; empty when nothing depends on it.
+fn verdict_section(team: &Team) -> &'static str {
+    if team.sessions != SessionPolicy::Adaptive && team.escalate_to.trim().is_empty() {
+        return "";
+    }
+    "When you verified a task that another agent did, record the result on that task, not on your own: TaskUpdate \
+     its metadata with `{\"qa\": \"pass\"}` or `{\"qa\": \"fail\"}`. Do it before you report the result, once for \
+     each time you verified it, and only for a result you saw. When the check itself could not run (the network, the \
+     build machine, a tool error), record nothing and report that instead.\n"
 }
 
 /// How the lead uses the remote queue (the crewloom-queue MCP tools); empty when the team's remote link is off.
@@ -205,6 +252,42 @@ mod tests {
         assert!(lead.contains("PushNotification") && !text.contains("PushNotification"));
         assert!(lead.contains("AskUserQuestion") && !text.contains("AskUserQuestion"));
         assert!(lead.contains("- **Alice**: Developer") && lead.contains("- **Bob**: QA"));
+    }
+
+    #[test]
+    fn a_team_with_the_default_sessions_has_the_same_prompts_as_before() {
+        let mut team = Team::new("T");
+        team.members.extend([Member::new("Alice", Role::Developer), Member::new("Bob", Role::Qa)]);
+        let lead = render_lead(&team, "x1");
+        // As in the version before the session policies, to the letter.
+        let fresh = "Keep the list true: it is what the user watches.\n\nEach teammate starts a new session after it completes a task, so it does not remember earlier tasks. For a change to work a teammate already completed, do not create a new task: reopen that same task first (TaskUpdate its status back to `pending` and add what to change to its description), then message the teammate. The app puts the teammate back on the session that completed the task, so it keeps that context, and points it at the task. The restart takes a few seconds: if SendMessage says the teammate is not reachable, call ListAgents and send it again only once it lists the teammate's exact name. If it does not, end your turn: the app tells you when the teammate is ready.\n\n## Notifications\nWhen an event";
+        assert!(lead.contains(fresh), "{lead}");
+        let members: Vec<String> = team.members.iter().map(|m| render_member(&team, m, "x1")).collect();
+        for text in members.iter().chain([&lead]) {
+            assert!(!text.contains("metadata") && !text.contains("follows"), "{text}");
+        }
+        assert!(members[0].contains("unblocked tasks that are yours.\n\n## Your teammates"));
+    }
+
+    #[test]
+    fn the_prompts_explain_the_teams_session_policy() {
+        let mut team = Team::new("T");
+        team.members.extend([Member::new("Alice", Role::Developer), Member::new("Bob", Role::Qa)]);
+        let verdict = r#"`{"qa": "pass"}` or `{"qa": "fail"}`"#;
+        let texts = |team: &Team| (render_lead(team, ""), render_member(team, &team.members[1], ""));
+        team.sessions = SessionPolicy::Persistent;
+        let (lead, qa) = texts(&team);
+        assert!(lead.contains("keeps its session from task to task") && lead.contains("reopen that same task first") && !lead.contains("starts a new session after"));
+        assert!(!lead.contains("follows") && !qa.contains(verdict));
+        team.sessions = SessionPolicy::Adaptive;
+        let (lead, qa) = texts(&team);
+        assert!(lead.contains(r#"metadata `{"follows": "<task id>"}`"#) && !lead.contains("starts a new session after"));
+        assert!(lead.contains("Set the link before the task has an owner, or in the same call"));
+        assert!(qa.contains(verdict) && qa.contains("record nothing") && qa.contains("on that task, not on your own"));
+        // Escalation needs the verdicts whatever the policy is.
+        (team.sessions, team.escalate_to) = (SessionPolicy::Fresh, "opus".into());
+        let (lead, qa) = texts(&team);
+        assert!(qa.contains(verdict) && lead.contains("starts a new session after") && !lead.contains("follows"));
     }
 
     /// Ten members in ten roles, each role's prompt 1,000 common words (about as many tokens) that hold its own noun

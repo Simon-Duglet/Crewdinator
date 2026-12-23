@@ -1,6 +1,7 @@
 //! The models and effort levels the installed Claude Code offers. It lists them in its answer to `initialize`, which
 //! starts no turn and so costs nothing.
-use crate::runner::{AGENT_ENV, INITIALIZE};
+use crate::Running;
+use crate::runner::{AGENT_ENV, INITIALIZE, Status};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
@@ -42,6 +43,11 @@ pub fn efforts<'a>(models: &'a [Model], model: &str) -> Option<&'a [String]> {
     models.iter().find(|m| m.name == name || m.id == name).map(|m| m.efforts.as_slice())
 }
 
+/// The full id of the model Claude Code uses when it is not told which; empty when it does not say.
+pub fn default_id(models: &[Model]) -> String {
+    models.iter().find(|m| m.name == "default").map_or_else(String::new, |m| m.id.clone())
+}
+
 /// What is wrong with an agent on `model` at `effort`, either of them empty for Claude Code's default. `inherited`:
 /// the effort is the lead's, which cannot be taken off an agent whose model has no levels, so that is no problem.
 pub fn problem(models: &[Model], model: &str, effort: &str, inherited: bool) -> Option<String> {
@@ -54,6 +60,31 @@ pub fn problem(models: &[Model], model: &str, effort: &str, inherited: bool) -> 
         Some([]) => Some(format!("{name} has no effort levels.")),
         Some(levels) => Some(format!("{name} does not take {effort} effort, only {}.", levels.join(", "))),
     }
+}
+
+/// Why model `to` is no step up from `from` (empty = not known); None when it is one, or when nothing says that it is
+/// not. `models` is empty when it is not known what Claude Code offers.
+pub fn no_upgrade(models: &[Model], from: &str, to: &str) -> Option<String> {
+    const WEAKEST_FIRST: [&str; 3] = ["haiku", "sonnet", "opus"];
+    if !models.is_empty() && efforts(models, to).is_none() {
+        return Some(format!("The installed Claude Code does not offer {to}"));
+    }
+    let id = |name: &str| models.iter().find(|m| m.name == name && !m.id.is_empty()).map_or(name.to_string(), |m| m.id.clone());
+    let (a, b) = (id(from), id(to));
+    let strength = |id: &str| WEAKEST_FIRST.iter().position(|m| id.contains(m));
+    // Without the version that a short name stands for, it is taken for the same one.
+    let same = a == b || strength(&a) == strength(&b) && strength(&a).is_some() && [&a, &b].iter().any(|m| WEAKEST_FIRST.contains(&m.as_str()));
+    match (strength(&a), strength(&b)) {
+        _ if same => Some(format!("It already runs on {from}")),
+        (Some(x), Some(y)) if y < x => Some(format!("{to} is weaker than {from}, which it runs on")),
+        _ => None,
+    }
+}
+
+/// The models a running agent of `team` says Claude Code offers; empty when none does.
+pub fn offered(team: &str, running: &Running) -> Vec<Model> {
+    let agents = running.iter().filter(|((t, _), a)| t == team && a.status() != Status::Exited);
+    agents.map(|(_, a)| a.models()).find(|m| !m.is_empty()).unwrap_or_default()
 }
 
 /// Asks the installed Claude Code on a thread; empty until it answered. In `cwd`, because a project's settings can
@@ -159,6 +190,28 @@ pub mod tests {
         assert_eq!(problem("claude-haiku-4-5-20251001", "high", true), None);
         // A list without the default entry says nothing about the default.
         assert_eq!(super::problem(&models[1..], "", "high", false), None);
+    }
+
+    #[test]
+    fn a_model_is_a_step_up_unless_it_is_known_not_to_be() {
+        let models = listed(&answer()).unwrap();
+        for list in [&models[..], &[]] {
+            for (from, to) in [("sonnet", "opus"), ("haiku", "sonnet"), ("claude-sonnet-5-6", "opus"), ("sonnet", "claude-opus-4-6"), ("fancy", "opus")] {
+                assert_eq!(no_upgrade(list, from, to), None, "{from} to {to}");
+            }
+            for (from, to) in [("opus", "opus"), ("claude-opus-5-6", "opus"), ("opus", "claude-opus-5-6")] {
+                assert!(no_upgrade(list, from, to).unwrap().starts_with("It already runs on"), "{from} to {to}");
+            }
+            assert!(no_upgrade(list, "claude-opus-4-6", "sonnet").unwrap().contains("weaker"));
+        }
+        // Only the list tells that these two differ, or what is not on offer.
+        assert_eq!(no_upgrade(&models, "claude-opus-4-6", "opus"), None);
+        assert!(no_upgrade(&models, "sonnet", "fable").unwrap().contains("does not offer fable"));
+        assert_eq!(no_upgrade(&[], "sonnet", "fable"), None);
+        // The default is what the list says it is; without a list it is not known.
+        assert!(no_upgrade(&models, &default_id(&models), "opus").unwrap().starts_with("It already runs on claude-opus-5-6"));
+        assert!(no_upgrade(&models, &default_id(&models), "sonnet").unwrap().contains("weaker"));
+        assert_eq!((default_id(&models[1..]).as_str(), default_id(&[]).as_str(), no_upgrade(&[], "", "opus")), ("", "", None));
     }
 
     #[test]

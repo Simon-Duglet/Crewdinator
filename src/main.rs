@@ -140,14 +140,21 @@ fn main() {
         .add_systems(Startup, setup_cameras)
         .add_systems(EguiPrimaryContextPass, (set_text_rendering, ui_system).chain())
         .add_systems(Update, set_window_icon)
-        .add_systems(Last, stop_agents_on_exit.after(bevy::window::ExitSystems))
+        .add_systems(Last, (stop_agents_on_exit, save_on_exit).chain().after(bevy::window::ExitSystems))
         .run();
 }
 
-/// Stops every team when the app exits, so that what the agents used last is saved.
+/// Stops every team when the app exits, so that what the agents did and used last is on record.
 fn stop_agents_on_exit(mut exit: MessageReader<AppExit>, mut factory: ResMut<Factory>) {
     if exit.read().next().is_some() {
         factory.stop(None);
+    }
+}
+
+/// The last autosave was before that.
+fn save_on_exit(mut exit: MessageReader<AppExit>, mut factory: ResMut<Factory>) {
+    if exit.read().next().is_some() {
+        factory.autosave();
     }
 }
 
@@ -404,6 +411,7 @@ impl Factory {
         // Before the task lists: what an agent did until it came to rest is then on them.
         let mut seats = sessions::seats(&self.running);
         self.ledger.collect(&self.store.teams, &self.running);
+        self.planner.collect(&self.running);
         self.board.refresh(&self.store.teams, self.selected, &seats, &self.tags);
         self.record_sessions();
         self.handoffs.tick(&mut self.running, &self.tags, Instant::now(), Agent::registered);
@@ -412,6 +420,12 @@ impl Factory {
         seats.iter_mut().for_each(|(k, s)| s.at_rest &= self.running[k].at_rest());
         let restarts = self.planner.decide(&mut self.store, &self.board, &seats);
         self.ledger.refresh(&self.store.teams, self.selected, &self.board, &self.running, Instant::now(), Agent::registered);
+        self.planner.raises.drain(..).for_each(|r| self.ledger.escalated(r));
+        for (key, text) in self.planner.notes.drain(..) {
+            if let Some(agent) = self.running.get(&key) {
+                agent.note(text);
+            }
+        }
         for r in restarts {
             let Some(team) = self.store.teams.iter().find(|t| t.name == r.team) else { continue };
             sessions::restart_seat(team, r, None, &mut self.running, &mut self.tags, &mut self.ledger);
@@ -422,8 +436,12 @@ impl Factory {
     /// Stops the team called `team`, or all of them, after a last look at the tasks: some may be done since the last
     /// refresh.
     fn stop(&mut self, team: Option<&str>) {
+        let seats = sessions::seats(&self.running);
         self.ledger.collect(&self.store.teams, &self.running);
-        self.board.refresh(&self.store.teams, self.selected, &sessions::seats(&self.running), &self.tags);
+        self.planner.collect(&self.running);
+        self.board.refresh(&self.store.teams, self.selected, &seats, &self.tags);
+        self.record_sessions();
+        self.planner.record(&mut self.store, &self.board, &seats);
         self.ledger.refresh(&self.store.teams, self.selected, &self.board, &self.running, Instant::now(), Agent::registered);
         self.ledger.stop(team, &mut self.running);
     }
@@ -913,7 +931,7 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
     match f.view {
         View::Design => {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                team_editor(ui, team, &mut delete, &mut export);
+                team_editor(ui, team, &models::offered(&team.name, &f.running), &mut delete, &mut export);
                 ui.add_space(8.0);
                 section(ui, "Agents", |ui| members_editor(ui, team));
                 section(ui, "Prompt sent at session start", |ui| prompt_preview(ui, team));
@@ -969,6 +987,7 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
                 running: &mut f.running,
                 tags: &mut f.tags,
                 handoffs: &mut f.handoffs,
+                planner: &mut f.planner,
                 ledger: &mut f.ledger,
                 chat_with: &mut f.chat_with,
                 draft: &mut f.draft,
@@ -1293,7 +1312,8 @@ fn section<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) ->
     r.body_returned
 }
 
-fn team_editor(ui: &mut egui::Ui, team: &mut Team, delete: &mut bool, export: &mut bool) {
+/// `offered`: the models Claude Code is known to offer the team; empty when that is not known.
+fn team_editor(ui: &mut egui::Ui, team: &mut Team, offered: &[models::Model], delete: &mut bool, export: &mut bool) {
     egui::Grid::new("team").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         ui.label("Name");
         wrapped_cell(ui, |ui| {
@@ -1335,6 +1355,35 @@ fn team_editor(ui: &mut egui::Ui, team: &mut Team, delete: &mut bool, export: &m
             ui.label("Effort");
             pick(ui, "lead_effort", &mut team.lead_effort, &EFFORTS, "default");
             ui.label(egui::RichText::new("Also used by agents and roles left on \"lead's\"").weak());
+        });
+        ui.end_row();
+        ui.label("Sessions");
+        wrapped_cell(ui, |ui| {
+            use team::SessionPolicy::Adaptive;
+            let label = |p: team::SessionPolicy| if p == Adaptive { "Adaptive (pilot)" } else { p.label() };
+            egui::ComboBox::from_id_salt("sessions").selected_text(label(team.sessions)).show_ui(ui, |ui| {
+                for p in team::SessionPolicy::ALL {
+                    ui.selectable_value(&mut team.sessions, p, label(p)).on_hover_text(p.explained());
+                }
+            });
+            if team.sessions == Adaptive {
+                ui.label("Context limit");
+                ui.add(egui::DragValue::new(&mut team.context_limit).speed(1000).range(10_000..=1_000_000).suffix(" tokens"))
+                    .on_hover_text("A session that holds this much gets no other task: the agent starts a new one.");
+            }
+            ui.label(egui::RichText::new(team.sessions.explained()).weak());
+        });
+        ui.end_row();
+        ui.label("Escalate to");
+        wrapped_cell(ui, |ui| {
+            // Nothing is weaker than Haiku.
+            let mut names: Vec<&str> = MODELS.into_iter().filter(|m| *m != "haiku" && (m.is_empty() || offered.is_empty() || models::efforts(offered, m).is_some())).collect();
+            let picked = team.escalate_to.clone();
+            if !names.contains(&picked.as_str()) {
+                names.push(&picked);
+            }
+            pick(ui, "escalate_to", &mut team.escalate_to, &names, "off");
+            ui.label(egui::RichText::new("The stronger model an agent goes on with once a task of it failed QA twice in a row, for that task only. An agent with a model of its own keeps it.").weak());
         });
         ui.end_row();
         ui.label("Team rules");
@@ -1962,6 +2011,7 @@ struct Chat<'a> {
     running: &'a mut Running,
     tags: &'a mut HashMap<String, String>,
     handoffs: &'a mut handoff::Handoffs,
+    planner: &'a mut sessions::Planner,
     ledger: &'a mut ledger::Ledger,
     chat_with: &'a mut String,
     draft: &'a mut String,
@@ -1974,13 +2024,13 @@ struct Chat<'a> {
 const CHAT_INPUT_MAX_HEIGHT: f32 = 160.0;
 
 fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryView, past: &[PastSession], messages: &mut Vec<(String, String)>) {
-    let Chat { views, running, tags, handoffs, ledger, chat_with, draft, attachments, stop } = chat;
+    let Chat { views, running, tags, handoffs, planner, ledger, chat_with, draft, attachments, stop } = chat;
     let team_running = running.keys().any(|(t, _)| *t == team.name);
     ui.horizontal(|ui| {
         if team_running {
             *stop = ui.button("Stop team").clicked();
         } else if ui.add_enabled(!team.members.is_empty(), egui::Button::new("Start team")).clicked() {
-            start_team(team, running, tags);
+            start_team(team, running, tags, planner);
         }
         ui.label("Permissions");
         ui.add_enabled_ui(!team_running, |ui| {
@@ -2019,8 +2069,8 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
         let live_id = running.get(&key).and_then(|a| a.session_id());
         if let Some((summary, entries)) = history_view(ui, team, &key.1, past, hv, live_id) {
             let why = "Reopened from the history".into();
-            let restart = sessions::Restart { team: team.name.clone(), agent: key.1.clone(), resume: Some(summary.id), why, prompt: None };
-            sessions::restart_seat(team, restart, Some(entries), running, tags, ledger);
+            let restart = sessions::Restart { team: team.name.clone(), agent: key.1.clone(), resume: Some(summary.id), raised: planner.raised(&key), why, ..Default::default() };
+            sessions::restart_by_hand(team, restart, Some(entries), running, tags, planner, ledger);
             hv.open = false;
             hv.viewing = None;
         }
@@ -2037,6 +2087,7 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
         return;
     };
 
+    let mut restart = session_line(ui, team, &key.1, agent, planner.raised(&key));
     // Declared before the log so the log takes what is left; the input grows with its text up to a limit, then scrolls.
     egui::Panel::bottom("chat_input_panel").frame(egui::Frame::NONE).show(ui, |ui| {
         ui.separator();
@@ -2085,7 +2136,8 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
         });
     });
 
-    let working = agent.status() == Status::Working;
+    let (working, exited, at_rest) = (agent.status() == Status::Working, agent.status() == Status::Exited, agent.at_rest());
+    let again = exited.then(|| start_again(team, &key.1, agent, planner.raised(&key)));
     let tag = tags.get(&team.name).map_or("", |t| t.as_str());
     let view = views.entry(key.clone()).or_insert_with(chat_log::View::live);
     agent.log(|log| view.follow(log));
@@ -2099,7 +2151,70 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
         if working {
             ui.weak(format!("{} is working…", key.1));
         }
+        if let Some(again) = again {
+            ui.colored_label(state_color(ui, NodeState::Failed), format!("{} is stopped.", key.1));
+            ui.horizontal(|ui| {
+                for (label, hover, choice) in again {
+                    if ui.button(label).on_hover_text(hover).clicked() {
+                        restart = Some(choice);
+                    }
+                }
+            });
+        }
+        for offer in planner.offers(&key) {
+            ui.label(format!("Task #{} was reopened. Another session of this agent completed it.", offer.task));
+            let button = ui
+                .add_enabled(at_rest || exited, egui::Button::new(format!("Resume the session of task #{}", offer.task)))
+                .on_hover_text("Restart this agent on that session. Until you do, it keeps the one it is on.")
+                .on_disabled_hover_text("Once the agent is at rest.");
+            if button.clicked() {
+                restart = Some(sessions::take_offer(team, &key.1, offer));
+            }
+        }
     });
+    if let Some(r) = restart {
+        sessions::restart_by_hand(team, r, None, running, tags, planner, ledger);
+    }
+}
+
+/// When the agent goes on to another session, and the button to do so now. Returns the restart when that is clicked.
+fn session_line(ui: &mut egui::Ui, team: &Team, name: &str, agent: &Agent, raised: bool) -> Option<sessions::Restart> {
+    ui.horizontal_wrapped(|ui| {
+        if name == team.lead_name() {
+            ui.weak("Sessions: the lead keeps its own").on_hover_text("The team's session policy is for its other agents.");
+        } else {
+            ui.weak(format!("Sessions: {}", team.sessions.label())).on_hover_text(team.sessions.explained());
+        }
+        if agent.raised {
+            ui.weak(format!("· on {}", team.escalate_to)).on_hover_text("The team's stronger model, for a task that failed QA twice in a row.");
+        }
+        // Nothing is lost by restarting one that is stopped.
+        let busy = agent.busy().filter(|_| agent.status() != Status::Exited);
+        let button = ui
+            .add_enabled(busy.is_none(), egui::Button::new("New session").small())
+            .on_hover_text("Restart this agent without what it remembers. The chat stays here, and the old session in History.")
+            .on_disabled_hover_text(format!("Once the agent is at rest. {}", busy.unwrap_or_default()));
+        button.clicked().then(|| new_session(team, name, agent, raised))
+    })
+    .inner
+}
+
+/// The restart on a new session that the user asks for. One that never got to read what it was restarted for is told again.
+fn new_session(team: &Team, name: &str, agent: &Agent, raised: bool) -> sessions::Restart {
+    let task = agent.given.clone().filter(|_| agent.context().is_none()).map(|(task, _)| task);
+    let prompt = task.as_deref().map(sessions::next_prompt);
+    sessions::Restart { team: team.name.clone(), agent: name.into(), raised, why: "New session, as you asked".into(), task, prompt, ..Default::default() }
+}
+
+/// The ways on from an agent that stopped or did not start: (label, hover, restart).
+fn start_again(team: &Team, name: &str, agent: &Agent, raised: bool) -> Vec<(&'static str, &'static str, sessions::Restart)> {
+    let mut ways = vec![("New session", "Start this agent without what it remembers. The chat stays here.", new_session(team, name, agent, raised))];
+    if let Some(session) = agent.conversation() {
+        let (task, prompt) = agent.given.clone().filter(|_| agent.context().is_none()).unzip();
+        let restart = sessions::Restart { team: team.name.clone(), agent: name.into(), resume: Some(session), raised, why: "Started again on the same session".into(), task, prompt };
+        ways.insert(0, ("Start again", "Start this agent on the same session, so it goes on where it left off", restart));
+    }
+    ways
 }
 
 /// Right-click menu of the chat input: Copy for its selected text, and Paste.
@@ -2274,19 +2389,23 @@ fn new_tag() -> String {
     format!("{:04x}", std::collections::hash_map::RandomState::new().build_hasher().finish() as u16)
 }
 
-fn start_team(team: &Team, running: &mut Running, tags: &mut HashMap<String, String>) {
+fn start_team(team: &Team, running: &mut Running, tags: &mut HashMap<String, String>, planner: &sessions::Planner) {
     let tag = new_tag();
     let names = std::iter::once(team.lead_name()).chain(team.members.iter().map(|m| m.name.clone()));
     for name in names {
-        if let Some(agent) = start_seat(team, &name, &tag, None) {
-            running.insert((team.name.clone(), name), agent);
+        let key = (team.name.clone(), name.clone());
+        let start = sessions::Restart { agent: name, raised: planner.raised(&key), ..Default::default() };
+        if let Some(Ok(mut agent)) = start_seat(team, &tag, &start) {
+            agent.raised = start.raised;
+            running.insert(key, agent);
         }
     }
     tags.insert(team.name.clone(), tag);
 }
 
-/// Starts the lead or the member called `name`, on a new session or resuming `resume`.
-fn start_seat(team: &Team, name: &str, tag: &str, resume: Option<&str>) -> Option<Agent> {
+/// Starts the lead or a member as `start` says; None when the team has no such agent.
+fn start_seat(team: &Team, tag: &str, start: &sessions::Restart) -> Option<std::io::Result<Agent>> {
+    let name = start.agent.as_str();
     // The lead runs on the team's lead model; each member on its own pick, or the lead's when it has none.
     let cwd = team.working_dir();
     let (model, effort, system_prompt, mcp_args) = if name == team.lead_name() {
@@ -2294,7 +2413,7 @@ fn start_seat(team: &Team, name: &str, tag: &str, resume: Option<&str>) -> Optio
     } else {
         let m = team.members.iter().find(|m| m.name == name)?;
         let mcp_args = team.role_of(m).and_then(|r| r.mcp_servers.as_ref()).map_or_else(Vec::new, |sel| mcp::launch_args(&mcp::available(&cwd), sel));
-        (team.model_of(m), team.effort_of(m), prompt::render_member(team, m, tag), mcp_args)
+        (team.runs_on(m, start.raised), team.effort_of(m), prompt::render_member(team, m, tag), mcp_args)
     };
     let session_name = prompt::tagged(name.trim(), tag);
     let launch = runner::Launch {
@@ -2305,12 +2424,12 @@ fn start_seat(team: &Team, name: &str, tag: &str, resume: Option<&str>) -> Optio
         permission_mode: &team.permission_mode,
         system_prompt,
         task_list_id: &team.task_list_id(),
-        resume,
+        resume: start.resume.as_deref(),
         mcp_args,
         team_id: &team.id,
     };
     // Bevy redraws every frame, so the reader threads need no wake-up call.
-    Agent::start(launch, || {}).inspect_err(|e| eprintln!("could not start {name}: {e}")).ok()
+    Some(Agent::start(launch, || {}).inspect_err(|e| eprintln!("could not start {name}: {e}")))
 }
 
 /// The lead's extra MCP servers: the remote queue tools when the team's remote link is on (plus the worker-team
@@ -2606,7 +2725,7 @@ mod tests {
 
     /// Every non-ASCII character in the string literals of the files that build UI text, skipping comment lines.
     fn ui_symbols() -> Vec<char> {
-        let sources = [include_str!("main.rs"), include_str!("runner.rs"), include_str!("history.rs"), include_str!("markdown.rs"), include_str!("sessions.rs"), include_str!("tasks.rs"), include_str!("handoff.rs"), include_str!("models.rs"), include_str!("presets.rs"), include_str!("usage_view.rs"), include_str!("remote_view.rs"), include_str!("chat_log.rs")];
+        let sources = [include_str!("main.rs"), include_str!("runner.rs"), include_str!("history.rs"), include_str!("markdown.rs"), include_str!("sessions.rs"), include_str!("tasks.rs"), include_str!("handoff.rs"), include_str!("models.rs"), include_str!("presets.rs"), include_str!("usage_view.rs"), include_str!("remote_view.rs"), include_str!("chat_log.rs"), include_str!("team.rs")];
         let mut symbols: Vec<char> = sources
             .iter()
             .flat_map(|s| s.lines())
@@ -2718,6 +2837,83 @@ mod tests {
         f.stop(Some("A"));
         assert!(f.running.is_empty());
         assert_eq!(records.read(&team).runs[0].cost_per_task(), Some(0.5));
+    }
+
+    #[test]
+    fn a_team_that_is_stopped_keeps_what_its_agents_just_recorded() {
+        let lists = crate::tasks::tests::Lists::new("app-stop-verdict");
+        let mut f = app(&lists);
+        f.store.teams[0].members.extend([Member::new("Dev", Role::Developer), Member::new("QA", Role::Qa)]);
+        let team = f.store.teams[0].clone();
+        for (pid, name) in [(56, "Dev"), (57, "QA")] {
+            let agent = crate::runner::Agent::fake(pid, name);
+            agent.replay(Some(&serde_json::json!({ "type": "system", "session_id": format!("{name} 1") }).to_string()));
+            f.running.insert(("A".into(), name.into()), agent);
+        }
+        lists.put(&team, 1, "one", "completed", Some("Dev"));
+        lists.put(&team, 2, "two", "in_progress", Some("Dev"));
+        f.refresh_teams();
+        // One second before Stop team: a verdict on the first task, and the second one is completed.
+        for event in [
+            serde_json::json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "t1", "name": "TaskUpdate", "input": { "taskId": "1", "metadata": { "qa": "fail" } } }] } }),
+            serde_json::json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "Updated task #1 metadata" }] } }),
+        ] {
+            f.running[&("A".to_string(), "QA".to_string())].replay(Some(&event.to_string()));
+        }
+        lists.put(&team, 2, "two", "completed", Some("Dev"));
+        f.stop(Some("A"));
+        assert!(f.running.is_empty());
+        let tasks = f.board.list(&team).unwrap().tasks.clone();
+        assert_eq!(f.store.check("A", &tasks[0]).map(|c| c.failures), Some(1));
+        assert_eq!(f.store.task_session("A", &tasks[1]).map(|h| h.id.as_str()), Some("Dev 1"));
+    }
+
+    #[test]
+    fn an_escalated_task_starts_its_agent_on_the_stronger_model() {
+        use crate::runner::{Entry, STARTED};
+        STARTED.set(Some(Vec::new()));
+        // The (name without its tag, --model, --resume) of what was started since the last call.
+        let started = || {
+            let flag = |args: &[String], flag: &str| args.iter().position(|a| a == flag).map_or(String::new(), |i| args[i + 1].clone());
+            let all = STARTED.with_borrow_mut(|s| std::mem::take(s.as_mut().unwrap()));
+            all.iter().map(|a| (super::history::untag(&flag(a, "--name")).to_string(), flag(a, "--model"), flag(a, "--resume"))).collect::<Vec<_>>()
+        };
+        let agent = |name: &str, model: &str, resume: &str| (name.to_string(), model.to_string(), resume.to_string());
+        let lists = crate::tasks::tests::Lists::new("app-start-raised");
+        let mut f = app(&lists);
+        let team = &mut f.store.teams[0];
+        team.members.extend([Member::new("Dev", Role::Developer), Member { model: "haiku".into(), ..Member::new("Pinned", Role::Developer) }]);
+        (team.lead_model, team.escalate_to) = ("sonnet".into(), "opus".into());
+        let team = team.clone();
+        for (id, owner) in [(1, "Dev"), (2, "Pinned")] {
+            lists.put(&team, id, "login", "in_progress", Some(owner));
+            let task = serde_json::from_value(serde_json::json!({ "id": id.to_string(), "subject": "login", "status": "in_progress" })).unwrap();
+            let check = f.store.check_mut("A", &task);
+            (check.failures, check.escalated) = (2, id == 1);
+        }
+        f.refresh_teams();
+        chat(&mut f, Some("Start team"));
+        assert_eq!(started(), [agent("A-lead", "sonnet", ""), agent("Dev", "opus", ""), agent("Pinned", "haiku", "")]);
+
+        // One that may not move is told why, once.
+        f.refresh_teams();
+        f.refresh_teams();
+        f.chat_with = "Pinned".into();
+        let why = "Task #2 failed QA 2 times in a row, but does not move to opus. Pinned has a model of its own, haiku.";
+        let texts = chat(&mut f, None);
+        assert_eq!((texts.iter().filter(|t| t.ends_with(why)).count(), started()), (1, vec![]), "{texts:?}");
+
+        // Done, so the next session is on its own model. Reopened, it is back on the stronger one, and told what to do.
+        let dev = ("A".to_string(), "Dev".to_string());
+        f.running[&dev].replay(Some(r#"{"type":"assistant","session_id":"d1","message":{"model":"claude-opus-5-6","usage":{"input_tokens":5},"content":[]}}"#));
+        f.refresh_teams();
+        for (status, start) in [("completed", agent("Dev", "sonnet", "")), ("pending", agent("Dev", "opus", "d1"))] {
+            lists.put(&team, 1, "login", status, Some("Dev"));
+            f.refresh_teams();
+            assert_eq!(started(), [start], "{status}");
+        }
+        let told = |e: &Entry| matches!(e, Entry::User(text) if text.contains("Task #1, which you completed in this session, was reopened"));
+        assert!(f.running[&dev].log(|log| log.iter().any(|e| told(e))));
     }
 
     #[test]
@@ -3135,9 +3331,11 @@ mod tests {
         let summary = "Tests every change on Windows and Linux, reports what it saw and never edits any code itself.";
         team.roles[1].summary = summary.into();
         team.members.push(Member { override_prompt: true, summary: summary.into(), ..Member::new("Tester", Role::Qa) });
+        (team.sessions, team.escalate_to) = (crate::team::SessionPolicy::Adaptive, "opus".into());
+        let design = |ui: &mut egui::Ui, team: &mut Team| super::team_editor(ui, team, &[], &mut false, &mut false);
         // The details panel at its default and its minimum width, less its margins.
         for width in [470.0, 340.0].map(|w| w - 16.0) {
-            for (tab, editor) in [("Roles", super::roles_editor as fn(&mut egui::Ui, &mut Team)), ("Agents", super::members_editor)] {
+            for (tab, editor) in [("Design", design as fn(&mut egui::Ui, &mut Team)), ("Roles", super::roles_editor), ("Agents", super::members_editor)] {
                 let ctx = egui::Context::default();
                 for _ in 0..3 {
                     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1000.0));
@@ -3156,6 +3354,131 @@ mod tests {
                 assert!(widest <= width + 0.5, "{tab} at {width}: a control ends at {widest}");
             }
         }
+    }
+
+    /// Draws the chat of Dev in app `f`, clicks `click` if given, and returns every text.
+    fn chat(f: &mut super::Factory, click: Option<&str>) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut hv = super::HistoryView::default();
+        let mut frame = |events| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 900.0));
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let chat = super::Chat {
+                    views: &mut f.chats,
+                    running: &mut f.running,
+                    tags: &mut f.tags,
+                    handoffs: &mut f.handoffs,
+                    planner: &mut f.planner,
+                    ledger: &mut f.ledger,
+                    chat_with: &mut f.chat_with,
+                    draft: &mut f.draft,
+                    attachments: &mut f.attachments,
+                    stop: &mut false,
+                };
+                super::chat_view(ui, &mut f.store.teams[0], chat, &mut hv, &[], &mut vec![]);
+            });
+            let texts = output.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.visual_bounding_rect())) } else { None });
+            let texts: Vec<_> = texts.collect();
+            output.drop_without_applying_deltas();
+            texts
+        };
+        frame(vec![]);
+        let mut texts = frame(vec![]);
+        if let Some(label) = click {
+            let at = texts.iter().find(|(t, _)| t == label).unwrap_or_else(|| panic!("no {label:?} in {texts:?}")).1.center();
+            frame(vec![egui::Event::PointerMoved(at)]);
+            frame(vec![Log::button(at, egui::PointerButton::Primary, true)]);
+            frame(vec![Log::button(at, egui::PointerButton::Primary, false)]);
+            texts = frame(vec![]);
+        }
+        texts.into_iter().map(|(t, _)| t).collect()
+    }
+
+    #[test]
+    fn the_verdicts_in_an_agents_stream_move_a_task_to_the_stronger_model() {
+        use crate::runner::{Agent, Entry};
+        let (lists, records) = (crate::tasks::tests::Lists::new("app-escalate"), crate::ledger::tests::Records::new("app-escalate"));
+        let mut f = app_with(&lists, &records);
+        let team = &mut f.store.teams[0];
+        team.members.extend([Member::new("Dev", Role::Developer), Member::new("QA", Role::Qa)]);
+        (team.lead_model, team.escalate_to) = ("sonnet".into(), "opus".into());
+        // Dev keeps its process until the one restart, which fails: nothing starts in a folder that is not there.
+        (team.sessions, team.directory) = (crate::team::SessionPolicy::Persistent, lists.dir(team).join("missing").display().to_string());
+        let team = team.clone();
+        let key = |name: &str| ("A".to_string(), name.to_string());
+        for (pid, name, session) in [(81, "Dev", "d1"), (82, "QA", "q1")] {
+            let agent = Agent::fake(pid, name);
+            agent.replay(Some(&serde_json::json!({ "type": "assistant", "session_id": session, "message": { "model": "claude-sonnet-5-6", "usage": { "input_tokens": 5 }, "content": [] } }).to_string()));
+            f.running.insert(key(name), agent);
+        }
+        for round in 1..=2 {
+            for status in ["in_progress", "completed"] {
+                lists.put(&team, 1, "login", status, Some("Dev"));
+                f.refresh_teams();
+            }
+            let id = format!("t{round}");
+            for event in [
+                serde_json::json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": id, "name": "TaskUpdate", "input": { "taskId": "1", "metadata": { "qa": "fail" } } }] } }),
+                serde_json::json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": "Updated task #1 metadata" }] } }),
+            ] {
+                f.running[&key("QA")].replay(Some(&event.to_string()));
+            }
+            f.refresh_teams();
+            assert!(f.running[&key("Dev")].pid() == 81, "the task is not open again");
+            lists.put(&team, 1, "login", "pending", Some("Dev"));
+            f.refresh_teams();
+            assert_eq!(f.running[&key("Dev")].raised, round == 2);
+        }
+        let dev = &f.running[&key("Dev")];
+        let why = "Persistent: task #1 goes on in this session, on opus instead of sonnet after 2 QA failures in a row";
+        assert!(dev.log(|log| log.iter().any(|e| *e == Entry::Tool(why.into()))) && dev.conversation().as_deref() == Some("d1"));
+        let moved = &f.ledger.book(&team).unwrap().runs[0].escalations;
+        assert!(moved.len() == 1 && moved[0].task.id == "1" && moved[0].agent == "Dev" && moved[0].failures == 2, "{moved:?}");
+        assert!(f.store.checked[0].escalated);
+    }
+
+    #[test]
+    fn the_chat_shows_the_policy_and_the_ways_on() {
+        use crate::team::SessionPolicy::{Adaptive, Persistent};
+        let lists = crate::tasks::tests::Lists::new("app-chat");
+        let mut f = app(&lists);
+        let team = &mut f.store.teams[0];
+        team.members.push(Member::new("Dev", Role::Developer));
+        // Nothing starts in a folder that is not there.
+        (team.sessions, team.directory) = (Adaptive, lists.dir(team).join("missing").display().to_string());
+        let (team, key) = (team.clone(), ("A".to_string(), "Dev".to_string()));
+        f.chat_with = "Dev".into();
+        let dev = crate::runner::Agent::fake(80, "Dev-ab12");
+        dev.replay(Some(r#"{"type":"assistant","session_id":"d2","message":{"model":"claude-sonnet-5-6","usage":{"input_tokens":5},"content":[{"type":"text","text":"Ready"}]}}"#));
+        f.running.insert(key.clone(), dev);
+        let has = |texts: &[String], text: &str| texts.iter().any(|t| t.contains(text));
+        let texts = chat(&mut f, None);
+        assert!(has(&texts, "Sessions: Adaptive") && has(&texts, "New session") && !has(&texts, "Start again") && !has(&texts, "Resume the session"), "{texts:?}");
+
+        // In a turn, a click on the button changes nothing.
+        f.running[&key].replay(Some(r#"{"type":"command_lifecycle","state":"started"}"#));
+        chat(&mut f, Some("New session"));
+        assert_eq!(f.running[&key].pid(), 80);
+        f.running[&key].replay(Some(r#"{"type":"result","subtype":"success","session_id":"d2"}"#));
+
+        // A reopened task that session d1 completed. Its offer is taken, and the start fails.
+        f.store.teams[0].sessions = Persistent;
+        let past = |id: &str, completed| PastSession { team: "A".into(), agent: "Dev".into(), id: id.into(), started_at: 0, preview: String::new(), completed };
+        f.store.history.extend([past("d1", vec![("17".into(), "login".into())]), past("d2", vec![])]);
+        lists.put(&team, 17, "login", "pending", Some("Dev"));
+        f.refresh_teams();
+        let texts = chat(&mut f, Some("Resume the session of task #17"));
+        assert_eq!(f.running[&key].conversation().as_deref(), Some("d1"));
+        for shown in ["Ready", "Task #17 reopened: back on the session that completed it, as you asked", "Dev could not be started: ", "Dev is stopped.", "Start again", "New session"] {
+            assert!(has(&texts, shown), "no {shown:?} in {texts:?}");
+        }
+        // Again on the same session, with what it did not get to read; then without it.
+        chat(&mut f, Some("Start again"));
+        let dev = &f.running[&key];
+        assert!(dev.conversation().as_deref() == Some("d1") && dev.given.as_ref().unwrap().1.contains("Task #17, which you completed in this session"));
+        chat(&mut f, Some("New session"));
+        let dev = &f.running[&key];
+        assert!(dev.conversation().is_none() && dev.given.as_ref().unwrap().1.contains("Your next task is #17. This is a new session"));
     }
 
     #[test]

@@ -98,12 +98,35 @@ it has none). Give the lead the work, or talk to any agent directly from its own
 Give the agents of a team different names. The app adds a random suffix to the session names at each launch, so two
 teams can both have a "Developer".
 
-### Fresh sessions
+### Sessions
 
-When an agent other than the lead completes a task, the app restarts it on a new session, so the next task does not
-carry the old context. If that task is reopened, the agent goes back to the session that completed it. A task is
-recognized by its number and subject together, so one that was renamed, or a new one with an old number, does not
-bring a session back.
+The **Design** tab sets when the agents other than the lead go on to another session. The chat shows the policy, and
+the reason of every restart.
+
+- **Fresh** (the default): a new session after each completed task, so the next one does not carry the old context. If
+  a task is reopened, the agent goes back to the session that completed it.
+- **Persistent**: an agent keeps its session. If a task is reopened that another session completed, its chat offers a
+  button to go back to that one.
+- **Adaptive** (pilot): the next task decides. A reopened task, or one the lead linked to a task the same agent
+  completed, goes on in the session of that work. Anything else gets a new session, and so does a task whose session
+  reached the **Context limit** or that failed QA twice in a row.
+
+**New session** in the chat restarts an agent at rest without what it remembers. An agent is only ever restarted at
+rest: not during a turn, background work, a question to you, or a message under way. If one does not start, or stops,
+its chat stays, with **Start again** on the same session and **New session**.
+
+A task is recognized by its number and subject together, so one that was renamed, or a new one with an old number, does
+not bring a session back.
+
+### Escalation
+
+With **Escalate to** set in the **Design** tab, a task that failed QA twice in a row goes on with that stronger model.
+This happens once per task, and the agent's next task gets its own model back. An agent with a model of its own keeps
+it, and its chat says so.
+
+A failure is one that an agent recorded on another agent's completed task, with `{"qa": "fail"}` in the task's
+metadata; `{"qa": "pass"}` starts the count over. Agents are told to do so when the policy is Adaptive or escalation is
+on. Errors and stopped agents do not count. Changes to these settings reach the prompts at the next start.
 
 ### Usage
 
@@ -113,6 +136,7 @@ earlier ones: the cost by task, agent and role, with every session the agents we
 - An agent's turn counts for a task when it is the only one the agent had in progress, or completed, since its last
   turn. The lead's turns and unclear ones are under **Shared**, so the parts always add up to the total.
 - **Cost per completed task** is the whole cost of the run over the tasks completed in it and not reopened since.
+- A task that was escalated shows both models and what it cost on the stronger one since.
 - The time agents wait on other tasks, and on a teammate's restart, are counted apart.
 - **Partial data** means more may have been used than shown, and says why: a conversation from before the app kept
   records was resumed, an agent or the app stopped during a turn, or a resumed conversation used subagents right away,
@@ -207,7 +231,7 @@ tab to turn this off for a team.
 
 | Piece | Role |
 |---|---|
-| `~/.crewloom/teams.json` | The teams, theme, layout and session history. |
+| `~/.crewloom/teams.json` | The teams, theme, layout, session history and QA results. |
 | `~/.crewloom/usage/<team id>.json` | What each team's sessions used: ids, names and numbers, no message or task text. |
 | `~/.crewloom/remote/` | The remote queue, on a master. |
 | `~/.claude/tasks/crewloom-<team>/` | The team's shared task list, in Claude Code's own format. |

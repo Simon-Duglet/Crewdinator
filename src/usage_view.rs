@@ -1,5 +1,5 @@
 //! The Usage tab, and the line above the chat: what the ledger has on a team.
-use crate::ledger::{Book, End, Gap, Run, Spent};
+use crate::ledger::{Book, End, Gap, Run, Spent, TaskKey};
 use crate::runner::Usage;
 use crate::scene::NodeState;
 use crate::tasks::List;
@@ -114,15 +114,28 @@ fn run_view(ui: &mut egui::Ui, book: &Book, run: &Run, list: Option<&List>) {
         let agents = run.waits.iter().filter(|(_, w)| of(w) > 0.0).map(|(agent, w)| format!("\n{agent}: {}", span(of(w))));
         row(ui, name, &span(run.waits.values().map(of).sum())).on_hover_text(what.to_string() + &agents.collect::<String>());
     }
+    if !run.escalations.is_empty() {
+        ui.add_space(8.0);
+        ui.strong("Moved to a stronger model");
+    }
+    for e in &run.escalations {
+        let from = if e.from.is_empty() { "the default model" } else { &e.from };
+        ui.label(format!("{}: {} went from {from} to {} after {} QA failures in a row. On {} since: {}", task_name(book, list, &e.task), e.agent, e.to, e.failures, e.to, text(run.since(e))))
+            .on_hover_text(history::format_time(e.at));
+    }
     part(ui, run, "By task", |s| s.task.clone(), |key| match key {
-        Some(key) => match list.and_then(|l| book.task(key, l)) {
-            Some(task) => format!("#{} {}", key.id, task.subject),
-            None => format!("#{} (no longer on the list)", key.id),
-        },
+        Some(key) => task_name(book, list, key),
         None => "Shared: the lead, and turns on no task or on several".into(),
     });
     part(ui, run, "By agent", |s| s.agent.clone(), String::clone);
     part(ui, run, "By role", |s| s.role.clone(), String::clone);
+}
+
+fn task_name(book: &Book, list: Option<&List>, key: &TaskKey) -> String {
+    match list.and_then(|l| book.task(key, l)) {
+        Some(task) => format!("#{} {}", key.id, task.subject),
+        None => format!("#{} (no longer on the list)", key.id),
+    }
 }
 
 /// What each `key` used, with the models it ran on in the hover.
@@ -181,7 +194,7 @@ mod tests {
         let run = |end: &str, spent: serde_json::Value, completed: serde_json::Value, gaps: serde_json::Value| {
             json!({ "started": 1_000_000, "updated": 1_003_600, "end": end, "spent": spent, "completed": completed, "waits": { "QA": { "blocked": 750.0, "restarting": 0.0 } }, "gaps": gaps })
         };
-        serde_json::from_value(json!({
+        let mut book = json!({
             "sessions": { "d1": { "last": usage(1, 0.1), "earlier": [], "total": usage(1000, 1.5) } },
             "tasks": { "3": 1 },
             "generation": 1,
@@ -193,8 +206,10 @@ mod tests {
                     spent(None, "T-lead", "Team lead", usage(500_000, 2.0)),
                 ]), json!([{ "list": 0, "id": "3" }, { "list": 1, "id": "3" }]), json!([["d0", "Dev", "untracked"]])),
             ]
-        }))
-        .unwrap()
+        });
+        // The first run is from before escalation existed.
+        book["runs"][1]["escalations"] = json!([{ "task": { "list": 1, "id": "3" }, "agent": "Dev", "from": "sonnet", "to": "opus", "failures": 2, "at": 1_000_100 }]);
+        serde_json::from_value(book).unwrap()
     }
 
     #[test]
@@ -205,7 +220,7 @@ mod tests {
         for width in [470.0, 340.0].map(|w| w - 16.0) {
             let (text, right) = drawn(width, |ui| tab(ui, Some(&book), Some(&list)));
             assert!(right <= width + 0.5, "at {width}: text ends at {right}\n{text}");
-            for shown in ["This run", "2.0M tok · $4.00", "$2.00 (2 completed)", "75%", "12 min", "0 s", "#3 Fix the login", "#3 (no longer", "Shared", "Team lead", "Partial data", "Earlier runs", "$0.00, tasks done: 0, partial"] {
+            for shown in ["This run", "2.0M tok · $4.00", "$2.00 (2 completed)", "75%", "12 min", "0 s", "#3 Fix the login", "#3 (no longer", "Dev went from sonnet to opus after 2 QA failures in a row. On opus since: 4.0k tok · $1.50", "Shared", "Team lead", "Partial data", "Earlier runs", "$0.00, tasks done: 0, partial"] {
                 assert!(text.contains(shown), "no {shown:?} at {width} in\n{text}");
             }
         }

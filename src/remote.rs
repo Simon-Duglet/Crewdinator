@@ -5,7 +5,7 @@
 
 use crate::chat_log::{self, Log};
 use crate::runner::{Entry, Status};
-use crate::sessions::{Seats, seats};
+use crate::sessions::{Planner, Seats, seats};
 use crate::tasks;
 use crate::team::Team;
 use serde::{Deserialize, Serialize};
@@ -1192,7 +1192,7 @@ pub fn tick(f: &mut crate::Factory, before: &Seats) {
         let Some(list) = f.board.list(team) else { continue };
         match f.links.links.get_mut(&team.id) {
             Some(Link::Master(m)) => master_tick(m, team, list, before, &mut f.running, &mut f.notifications),
-            Some(Link::Worker(w)) => worker_tick(w, team, list, before, &mut f.running, &mut f.tags, &mut f.ledger),
+            Some(Link::Worker(w)) => worker_tick(w, team, list, before, &mut f.running, &mut f.tags, &mut f.ledger, &f.planner),
             _ => {}
         }
     }
@@ -1240,6 +1240,7 @@ fn worker_tick(
     running: &mut crate::Running,
     tags: &mut HashMap<String, String>,
     ledger: &mut crate::ledger::Ledger,
+    planner: &Planner,
 ) {
     let (connected, generation, inbox) = {
         let mut s = w.shared.lock().unwrap();
@@ -1251,7 +1252,7 @@ fn worker_tick(
                 w.tasks.push(QueueItem { id, subject, description, origin, status: QueueStatus::Claimed, claimed_by: None, result: None })
             }
             ToWorker::Command { command } => {
-                if let Err(text) = run_command(&w.config, team, command, running, tags, ledger) {
+                if let Err(text) = run_command(&w.config, team, command, running, tags, ledger, planner) {
                     w.hold(&ToMaster::Error { text });
                 }
             }
@@ -1314,6 +1315,7 @@ fn run_command(
     running: &mut crate::Running,
     tags: &mut HashMap<String, String>,
     ledger: &mut crate::ledger::Ledger,
+    planner: &Planner,
 ) -> Result<(), String> {
     let machine = config.machine_name();
     if !config.allow_remote_control {
@@ -1324,7 +1326,7 @@ fn run_command(
         Command::StartTeam if team_running => Err(format!("{} is already running on {machine}", team.name)),
         Command::StartTeam if team.members.is_empty() => Err(format!("{} has no members on {machine}", team.name)),
         Command::StartTeam => {
-            crate::start_team(team, running, tags);
+            crate::start_team(team, running, tags, planner);
             Ok(())
         }
         Command::StopTeam => {
@@ -1462,7 +1464,7 @@ mod tests {
         team.members.push(crate::team::Member::new("Dev", crate::team::Role::Developer));
         // As (at rest, exited) of the lead and of Dev.
         let seats = |lead: (bool, bool), dev: (bool, bool)| -> Seats {
-            let seat = |(at_rest, exited)| crate::sessions::Seat { pid: 1, session: None, at_rest, exited };
+            let seat = |(at_rest, exited)| crate::sessions::Seat { pid: 1, at_rest, exited, ..Default::default() };
             [("T-lead", seat(lead)), ("Dev", seat(dev))].into_iter().map(|(n, s)| (("T".to_string(), n.to_string()), s)).collect()
         };
         let (rest, busy, exited) = ((true, false), (false, false), (false, true));
@@ -1649,7 +1651,7 @@ mod tests {
         board.refresh(&teams, 0, &seats(&running), &HashMap::new());
         ledger.refresh(&teams, 0, &board, &running, Instant::now(), |_| true);
         running.values().for_each(|a| a.replay(Some(&result("l1", 0.25, 0.25))));
-        run_command(&team.remote, &team, Command::StopTeam, &mut running, &mut HashMap::new(), &mut ledger).unwrap();
+        run_command(&team.remote, &team, Command::StopTeam, &mut running, &mut HashMap::new(), &mut ledger, &Planner::default()).unwrap();
         assert!(running.is_empty());
         let runs = records.read(&team).runs;
         assert!(runs.len() == 1 && runs[0].end == crate::ledger::End::Stopped && (runs[0].total().cost_usd - 0.25).abs() < 1e-9);
@@ -1753,7 +1755,7 @@ mod tests {
         let mut link = worker_link(shared.clone());
         let (team, master, hub) = (Team::new("T"), Mutex::new(master()), Remotes::default());
         let mut tick = |running: &mut crate::Running| {
-            worker_tick(&mut link, &team, &tasks::List::default(), &seats(running), running, &mut HashMap::new(), &mut crate::ledger::Ledger::new(std::env::temp_dir().join("crewloom-unused")));
+            worker_tick(&mut link, &team, &tasks::List::default(), &seats(running), running, &mut HashMap::new(), &mut crate::ledger::Ledger::new(std::env::temp_dir().join("crewloom-unused")), &Planner::default());
             for frame in std::mem::take(&mut shared.lock().unwrap().outbox) {
                 on_frame(serde_json::from_str(&frame).unwrap(), "win", "T", "Main", &master, &hub);
             }
@@ -1812,7 +1814,7 @@ mod tests {
         let (team, master, hub) = (Team::new("T"), Mutex::new(master()), Remotes::default());
         let key = ("T".to_string(), "Dev".to_string());
         let mut tick = |running: &mut crate::Running| {
-            worker_tick(&mut link, &team, &tasks::List::default(), &seats(running), running, &mut HashMap::new(), &mut crate::ledger::Ledger::new(std::env::temp_dir().join("crewloom-unused")));
+            worker_tick(&mut link, &team, &tasks::List::default(), &seats(running), running, &mut HashMap::new(), &mut crate::ledger::Ledger::new(std::env::temp_dir().join("crewloom-unused")), &Planner::default());
             let mut resets = Vec::new();
             for frame in std::mem::take(&mut shared.lock().unwrap().outbox) {
                 let frame = serde_json::from_str(&frame).unwrap();
