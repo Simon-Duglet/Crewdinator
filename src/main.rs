@@ -3056,6 +3056,23 @@ mod tests {
     }
 
     #[test]
+    fn list_numbers_are_whole_and_copied() {
+        for (first, numbers) in [(1, ["1.", "2.", "3."]), (8, ["8.", "9.", "10."]), (99, ["99.", "100.", "101."])] {
+            let mut log = Log::of(&[&format!("Steps:\n\n{first}. Red\n{first}. Green\n{first}. Blue")]);
+            let left = log.text.iter().find(|(_, t)| t.contains("Steps")).unwrap().0.left();
+            for number in numbers {
+                let (rect, _) = log.text.iter().find(|(_, t)| t.trim() == number).unwrap_or_else(|| panic!("no {number} in {:?}", log.text));
+                assert!(rect.left() >= left, "{number} is cut off: {rect} starts before {left}");
+            }
+            log.frame(vec![Log::key(egui::Key::A, egui::Modifiers::COMMAND)]);
+            let copied = log.copy();
+            for (number, word) in numbers.iter().zip(["Red", "Green", "Blue"]) {
+                assert!(copied.lines().any(|l| l.trim() == format!("{number} {word}")), "no {number} {word} in {copied:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_press_on_a_resize_handle_or_a_window_is_not_on_the_scene() {
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));

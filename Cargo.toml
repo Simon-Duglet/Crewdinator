@@ -57,8 +57,10 @@ notify-rust = "4.19"
 winresource = "0.1"
 
 # egui with a patch for text selection that spans more than the visible part of the chat log: see vendor/egui/PATCH.md.
+# egui_commonmark_backend with one for the numbers of long lists: see vendor/egui_commonmark_backend/PATCH.md.
 [patch.crates-io]
 egui = { path = "vendor/egui" }
+egui_commonmark_backend = { path = "vendor/egui_commonmark_backend" }
 
 [dev-dependencies]
 # Already in egui's tree; reads font charmaps in the glyph-coverage test (egui's own check misreports emoji glyphs).
