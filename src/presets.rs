@@ -11,22 +11,24 @@ type Setting = (String, String);
 
 const REVIEW: [&str; 2] = ["reviewer", "review"];
 const TEST: [&str; 5] = ["qa", "tester", "test", "testing", "quality"];
+/// Not "engineer": a "QA engineer" tests.
+const DEVELOPER: [&str; 3] = ["developer", "dev", "programmer"];
 
 /// Whether one of `words` is in the role's name.
 fn has(role: &str, words: &[&str]) -> bool {
     role.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| words.contains(&w))
 }
 
-/// Whether a role with that name checks the work of others.
+/// Whether a role with that name checks the work of others. A "Test automation developer" does not: it writes code.
 pub fn verifies(role: &str) -> bool {
-    has(role, &REVIEW) || has(role, &TEST)
+    !has(role, &DEVELOPER) && (has(role, &REVIEW) || has(role, &TEST))
 }
 
 /// The setting to start from for a role with these words in its name; None for a role to leave alone. The narrower
 /// job wins: a "QA developer" tests, and a "Lead reviewer" reviews.
 fn recommended(name: &str) -> Option<Setting> {
     let has = |words: &[&str]| has(name, words);
-    let developer = has(&["developer", "dev", "engineer", "programmer"]);
+    let developer = has(&DEVELOPER) || has(&["engineer"]);
     let (model, effort) = if has(&REVIEW) {
         ("opus", "high")
     } else if has(&TEST) {
@@ -310,6 +312,12 @@ mod tests {
                 assert_eq!(recommended(name), want, "{name}");
             }
         }
+    }
+
+    #[test]
+    fn a_developer_of_tests_does_not_check_the_work_of_others() {
+        assert!(["QA", "Tester", "QA engineer", "Code review", "Lead reviewer"].iter().all(|r| verifies(r)));
+        assert!(!["Developer", "Test automation developer", "QA dev", "Designer", ""].iter().any(|r| verifies(r)));
     }
 
     #[test]

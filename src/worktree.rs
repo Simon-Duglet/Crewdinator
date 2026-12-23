@@ -4,6 +4,7 @@
 //! forces or prunes, and only a click removes something.
 use crate::runner::Status;
 use crate::scene::NodeState;
+use crate::sessions::Places;
 use crate::tasks::{Board, List, Task};
 use crate::team::{Member, Team, is_task, write_atomic};
 use crate::{Running, live, state_color};
@@ -32,16 +33,60 @@ type Key = (String, String);
 
 /// Where an agent does a task.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // The session manager reads these from step B on.
 pub enum Place {
     /// In the team folder, as without worktrees.
     Off,
     /// Being made: ask again at the next refresh.
     Preparing,
-    /// In `cwd`; `note` tells the agent what that folder is.
-    Ready { cwd: String, note: String },
-    /// Not before the user, or a teammate, did something about it.
-    Paused { why: String },
+    Ready(Spot),
+    /// Not before `help` did something about it.
+    Paused { why: String, help: Help },
+}
+
+/// The folder an agent is started in for a task.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Spot {
+    pub cwd: String,
+    /// Tells the agent what that folder is.
+    pub note: String,
+    /// What it is in a few words, for the user.
+    pub name: String,
+}
+
+/// Who can end a pause.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Help {
+    /// It ends when a teammate is done.
+    Nobody,
+    /// The lead: the task, or what a teammate left behind, is not in order.
+    Lead,
+    /// The user: Git or the disk is in the way.
+    User,
+}
+
+impl Spot {
+    /// The team folder, for a task without a worktree.
+    fn team_folder(team: &Team, note: String) -> Self {
+        Self { cwd: team.working_dir(), note, name: "in the team folder".into() }
+    }
+
+    /// The team folder, for a task that `m` began there before it could get a worktree.
+    pub fn begun(team: &Team, m: &Member, task: &Task) -> Self {
+        let verdict = if checks(m, task) { verdict(None) } else { String::new() };
+        let note = format!("Task #{} was begun in the team folder, {}, without a worktree of its own, and is finished there.{verdict}", task.id, team.working_dir());
+        Self::team_folder(team, note)
+    }
+}
+
+/// Whether `m` does the task to check the work of others.
+fn checks(m: &Member, task: &Task) -> bool {
+    crate::presets::verifies(m.role_label()) || linked(task, "reviews").is_some()
+}
+
+/// Where the verdict of a check goes; `of`: the id of the task it is of, if known.
+fn verdict(of: Option<&str>) -> String {
+    let on = of.map_or("If you check a task of someone else, record your verdict on that task".into(), |of| format!("Record your verdict on task #{of}"));
+    format!(" {on}, not on your own: TaskUpdate it with metadata {{\"qa\": \"pass\"}} or {{\"qa\": \"fail\"}}.")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -215,6 +260,9 @@ struct Book {
     /// The subjects by task id when the list was last followed, and which list that was.
     #[serde(skip)]
     subjects: (String, HashMap<String, String>),
+    /// Why the tasks that were last asked for cannot be started, by id.
+    #[serde(skip)]
+    paused: HashMap<String, String>,
 }
 
 pub struct Workspaces {
@@ -306,6 +354,11 @@ impl Workspace {
         }
     }
 
+    /// Who can end that.
+    fn holds(&self) -> Help {
+        if self.active { Help::Nobody } else { Help::Lead }
+    }
+
     /// Whether it has neither a folder nor a branch, as far as known.
     fn nothing_left(&self) -> bool {
         matches!(&self.seen, Some(Ok(Seen { head: None, folder: None, .. })))
@@ -314,11 +367,7 @@ impl Workspace {
     /// What the agent of `task` is told about the folder it is started in. `branch`: that of the work it checks.
     fn note(&self, task: &Task, cwd: &str, branch: Option<&str>) -> String {
         let id = &task.id;
-        let verdict = |of: &Option<Key>| {
-            of.as_ref().map_or(String::new(), |(of, _)| {
-                format!(" Record your verdict on task #{of}, not on your own: TaskUpdate it with metadata {{\"qa\": \"pass\"}} or {{\"qa\": \"fail\"}}.")
-            })
-        };
+        let verdict = |of: &Option<Key>| verdict(of.as_ref().map(|(of, _)| of.as_str()));
         match (&self.kind, &self.state) {
             (Kind::Work { .. }, State::TeamFolder) => {
                 let earlier = self.earlier().map_or(String::new(), |(branch, last)| {
@@ -348,6 +397,14 @@ impl Workspace {
                     verdict(of)
                 )
             }
+        }
+    }
+
+    /// What its folder is, for the user.
+    fn name(&self) -> String {
+        match &self.kind {
+            Kind::Work { branch, .. } => format!("in its worktree on branch {branch}"),
+            Kind::Review { of } => format!("on commit {}{}", short(&self.commit), of.as_ref().map_or(String::new(), |(of, _)| format!(" of task #{of}"))),
         }
     }
 
@@ -447,10 +504,10 @@ impl Book {
     /// `Workspaces::place` for the member `m`.
     fn place(&mut self, team: &Team, m: &Member, task: &Task, list: &List) -> Place {
         if let Some(why) = &self.lost {
-            return Place::Paused { why: why.clone() };
+            return Place::Paused { why: why.clone(), help: Help::User };
         }
         // Handed to a member who does the other kind of job before anything was done: that takes the other kind.
-        let review = crate::presets::verifies(m.role_label()) || linked(task, "reviews").is_some();
+        let review = checks(m, task);
         let other = self.find(task).filter(|i| matches!(self.workspaces[*i].kind, Kind::Review { .. }) != review);
         if let Some(w) = other.filter(|_| task.status == "pending").map(|i| &mut self.workspaces[i]) {
             match w.unused() {
@@ -481,10 +538,9 @@ impl Book {
         let w = &self.workspaces[i];
         match &w.state {
             State::TeamFolder => {
-                let cwd = team.working_dir();
-                return Place::Ready { note: w.note(task, &cwd, None), cwd };
+                return Place::Ready(Spot::team_folder(team, w.note(task, &team.working_dir(), None)));
             }
-            State::Failed { why, .. } => return Place::Paused { why: why.clone() },
+            State::Failed { why, .. } => return Place::Paused { why: format!("Its worktree is not set up: {why}"), help: Help::User },
             State::Making | State::Ready => {}
         }
         // One member at a time: the one who was given the folder, else the one who is at work.
@@ -492,7 +548,7 @@ impl Book {
         let there = |t: &&Task| w.has(t) && !t.done() && t.owner.is_some() && (t.in_progress() || (w.placed.contains(&t.id) && !waits(t)));
         let first = list.tasks.iter().filter(there).min_by_key(|t| (!w.placed.contains(&t.id), !t.in_progress()));
         if let Some(Task { id, owner: Some(owner), .. }) = first.filter(|t| t.id != task.id && t.owner.as_ref() != Some(&m.name)) {
-            return Place::Paused { why: format!("{owner} is on task #{id} in the same worktree, so this one waits until that is completed.") };
+            return Place::Paused { why: format!("{owner} is on task #{id} in the same worktree, so this one waits until that is completed."), help: Help::Nobody };
         }
         if self.pending(&w.path) {
             return Place::Preparing;
@@ -503,7 +559,7 @@ impl Book {
             && let Some(id) = waiting.first().filter(|_| !task.in_progress())
             && matches!(&w.seen, None | Some(Ok(Seen { head: Some(_), .. })))
         {
-            return w.hold().map_or(Place::Preparing, |why| Place::Paused { why: format!("Task #{id}, done in the same worktree, cannot be checked yet: {why}.") });
+            return w.hold().map_or(Place::Preparing, |why| Place::Paused { why: format!("Task #{id}, done in the same worktree, cannot be checked yet: {why}."), help: w.holds() });
         }
         let mut setup = w.state == State::Making || !w.sound || !w.cwd().is_dir();
         let mut commit = w.commit.clone();
@@ -525,18 +581,18 @@ impl Book {
         if !setup {
             let cwd = w.cwd().display().to_string();
             let branch = self.work(w).and_then(|w| if let Kind::Work { branch, .. } = &w.kind { Some(branch.as_str()) } else { None });
-            let note = w.note(task, &cwd, branch);
+            let spot = Spot { note: w.note(task, &cwd, branch), name: w.name(), cwd };
             if self.workspaces[i].placed.insert(task.id.clone()) {
                 let _ = self.save();
             }
-            return Place::Ready { cwd, note };
+            return Place::Ready(spot);
         }
         let path = w.path.clone();
         let w = &mut self.workspaces[i];
         (w.commit, w.state) = (commit, State::Making);
         // On record first, so that what a crash leaves behind is known to be ours.
         if let Err(why) = self.save() {
-            return Place::Paused { why };
+            return Place::Paused { why, help: Help::User };
         }
         self.queue.push_back(Job::Setup(path));
         Place::Preparing
@@ -593,7 +649,7 @@ impl Book {
                 self.workspaces.len() - 1
             }
         };
-        self.save().map_err(|why| Place::Paused { why })?;
+        self.save().map_err(|why| Place::Paused { why, help: Help::User })?;
         Ok(i)
     }
 
@@ -617,6 +673,7 @@ impl Book {
     fn target(&self, task: &Task, list: &List) -> Result<Option<Key>, Place> {
         let unknown = |id: &str| Place::Paused {
             why: format!("There is no worktree with the work of task #{id}, which task #{} is to check. Set its metadata `reviews` to the id of one task that was done in a worktree, or to null to check what the team folder is at.", task.id),
+            help: Help::Lead,
         };
         let Some(id) = self.named(task, list) else {
             // There was a task with that id, but under another subject.
@@ -655,7 +712,7 @@ impl Book {
         if let Some(place) = place {
             (w.repo, w.prefix) = place;
         }
-        self.save().map_err(|why| Place::Paused { why })
+        self.save().map_err(|why| Place::Paused { why, help: Help::User })
     }
 
     /// The commit to check of the finished task `of`; Err when it has to wait.
@@ -664,12 +721,12 @@ impl Book {
         if list.tasks.iter().any(|t| is_task(of, t) && !t.done()) {
             return Err(not_completed(id));
         }
-        let paused = |why: &str| Place::Paused { why: format!("There is no commit of task #{id} to check: {why}.") };
-        let Some(w @ Workspace { kind: Kind::Work { review, waiting, .. }, .. }) = self.find_key(of) else { return Err(paused("its worktree is not on record")) };
+        let paused = |why: &str, help| Place::Paused { why: format!("There is no commit of task #{id} to check: {why}."), help };
+        let Some(w @ Workspace { kind: Kind::Work { review, waiting, .. }, .. }) = self.find_key(of) else { return Err(paused("its worktree is not on record", Help::Lead)) };
         if !waiting.is_empty() || self.pending(&w.path) {
-            return Err(w.hold().map_or(Place::Preparing, |why| paused(&why)));
+            return Err(w.hold().map_or(Place::Preparing, |why| paused(&why, w.holds())));
         }
-        review.clone().ok_or_else(|| paused("none was recorded when it was completed"))
+        review.clone().ok_or_else(|| paused("none was recorded when it was completed", Help::Lead))
     }
 
     /// Follows tasks whose subject was edited: as long as a list lasts, an id is the same task. True if there were any.
@@ -693,6 +750,7 @@ impl Book {
     /// Follows the team's list: which of the tasks are completed, reopened or worked on. True if that is to be saved.
     fn follow(&mut self, team: &Team, list: &List) -> bool {
         let mut changed = self.rename(team, list);
+        self.paused.retain(|id, _| list.tasks.iter().any(|t| t.id == *id && !t.done()));
         for w in &mut self.workspaces {
             let tasks: Vec<&Task> = list.tasks.iter().filter(|t| w.has(t)).collect();
             w.unlisted = tasks.is_empty();
@@ -891,7 +949,7 @@ impl Book {
 }
 
 fn not_completed(id: &str) -> Place {
-    Place::Paused { why: format!("Task #{id} is not completed yet, so there is no commit of it to check.") }
+    Place::Paused { why: format!("Task #{id} is not completed yet, so there is no commit of it to check."), help: Help::Nobody }
 }
 
 impl Workspaces {
@@ -902,26 +960,6 @@ impl Workspaces {
 
     fn book(&mut self, team: &Team) -> &mut Book {
         self.books.entry(team.id.clone()).or_insert_with(|| Book::load(self.dir.join(&team.id)))
-    }
-
-    /// Where `member` does `task`, a task of the whole, just read `list`. Never waits: what has to be made first is made
-    /// on a thread. Asking again is how to learn that it is ready.
-    #[allow(dead_code)] // The session manager calls it from step B on.
-    pub fn place(&mut self, team: &Team, member: &str, task: &Task, list: &List) -> Place {
-        // The lead works in the team folder: it puts the branches together there.
-        let Some(m) = team.members.iter().find(|m| m.name == member) else { return Place::Off };
-        self.book(team).place(team, m, task, list)
-    }
-
-    /// Notes that the agent `by`, which runs in `cwd`, found that `task` passes or fails. Only counts from a checkout
-    /// of that task's work.
-    #[allow(dead_code)] // The session manager calls it from step B on.
-    pub fn verdict(&mut self, team: &Team, by: &str, cwd: &str, task: &str, pass: bool) {
-        let book = self.book(team);
-        let checks = |w: &&Workspace| !w.cleared && matches!(&w.kind, Kind::Review { of: Some((id, _)) } if id == task) && Path::new(cwd).starts_with(&w.path);
-        if let Some(path) = book.workspaces.iter().find(checks).map(|w| w.path.clone()) {
-            book.queue.push_back(Job::Verdict { path, by: by.into(), pass });
-        }
     }
 
     /// Follows the task lists just read, takes what Git answered since the last refresh, and asks it more.
@@ -938,6 +976,9 @@ impl Workspaces {
                 if read.lost.is_none() {
                     *book = read;
                 }
+            }
+            if !runs {
+                book.paused.clear();
             }
             let every = if runs && !book.workspaces.is_empty() { Some(LOOK_RUNNING) } else { (i == shown).then_some(LOOK_SHOWN) };
             if board.valid(team).is_some_and(|list| book.follow(team, list)) || book.unsaved.is_some() {
@@ -961,12 +1002,18 @@ impl Workspaces {
         self.books.get(&team.id).filter(|b| b.workspaces.iter().any(|w| !w.nothing_left())).map(|b| b.dir.as_path())
     }
 
-    /// What a task's card says of its workspace, with the ways out when that could not be set up or the check waits.
+    /// What a task's card says of its workspace and of why it cannot start, with the ways out when the workspace could not
+    /// be set up or the check waits.
     pub fn card(&mut self, ui: &mut egui::Ui, team: &Team, task: &Task, running: &mut Running) {
         let Some(book) = self.books.get_mut(&team.id) else { return };
-        let Some(w) = book.find(task).map(|i| &book.workspaces[i]) else { return };
-        let path = w.path.clone();
         let warn = ui.visuals().warn_fg_color;
+        let w = book.find(task).map(|i| &book.workspaces[i]);
+        // A setup that failed is shown below, with the ways out.
+        if let Some(why) = book.paused.get(&task.id).filter(|_| !w.is_some_and(|w| matches!(w.state, State::Failed { .. }))) {
+            ui.colored_label(warn, format!("Paused: {why}"));
+        }
+        let Some(w) = w else { return };
+        let path = w.path.clone();
         let (mut retry, mut team_folder, mut anyway) = (false, false, false);
         // What a verdict or a check is out of date against.
         let last = book.work(w).and_then(|w| if let Kind::Work { last, .. } = &w.kind { last.as_deref() } else { None });
@@ -1051,7 +1098,7 @@ impl Workspaces {
             Some(Err(why)) => _ = ui.colored_label(ui.visuals().warn_fg_color, format!("Not available: {why}")),
             None => _ = ui.weak("Checking the team's directory…"),
         }
-        ui.weak("Each task gets a branch and a folder of its own, so that developers do not see each other's unfinished edits; QA and reviewers check the finished commit in a separate checkout, and the lead merges.");
+        ui.weak("Each task gets a branch and a folder of its own, so that developers do not see each other's unfinished edits; QA and reviewers check the finished commit in a separate checkout, and the lead merges. The app starts the agents on their tasks: starting the team puts them to work on every open task of theirs that waits on no other. A worktree has only what is in Git, so no .env files, installed packages or files of submodules.");
         let Some(book) = book else { return };
         for problem in book.lost.iter().chain(&book.unsaved) {
             ui.colored_label(ui.visuals().warn_fg_color, problem);
@@ -1102,6 +1149,38 @@ impl Workspaces {
     }
 }
 
+impl Places for Workspaces {
+    /// Never waits: what has to be made first is made on a thread. Asking again is how to learn that it is ready.
+    fn place(&mut self, team: &Team, member: &str, task: &Task, list: &List) -> Place {
+        // The lead works in the team folder: it puts the branches together there.
+        let Some(m) = team.members.iter().find(|m| m.name == member) else { return Place::Off };
+        let book = self.book(team);
+        let place = book.place(team, m, task, list);
+        match &place {
+            Place::Paused { why, .. } => _ = book.paused.insert(task.id.clone(), why.clone()),
+            _ => _ = book.paused.remove(&task.id),
+        }
+        place
+    }
+
+    fn has(&mut self, team: &Team, task: &Task) -> bool {
+        let book = self.book(team);
+        // Any task may have one when the records cannot be read.
+        book.lost.is_some() || book.find(task).is_some()
+    }
+
+    /// Only counts from a checkout of that task's work.
+    // shortcut: Git tells the commit on the thread, so a verdict in the last second before the app is closed is not on the
+    // task's card; save it without the commit first, if that turns out to matter.
+    fn verdict(&mut self, team: &Team, by: &str, cwd: &str, task: &str, pass: bool) {
+        let book = self.book(team);
+        let checks = |w: &&Workspace| !w.cleared && matches!(&w.kind, Kind::Review { of: Some((id, _)) } if id == task) && Path::new(cwd).starts_with(&w.path);
+        if let Some(path) = book.workspaces.iter().find(checks).map(|w| w.path.clone()) {
+            book.queue.push_back(Job::Verdict { path, by: by.into(), pass });
+        }
+    }
+}
+
 /// `path` without symbolic links, as Git and the sessions in a terminal report it. Its folder itself may be gone.
 fn real(path: &Path) -> PathBuf {
     let parent = || Some(fs::canonicalize(path.parent()?).ok()?.join(path.file_name()?));
@@ -1145,23 +1224,36 @@ pub fn lead_section(team: &Team) -> String {
      - A follow-up that has to go on the branch of an earlier task gets metadata {\"follows\": \"<task id>\"}. A \
      reopened task goes on in its own branch and folder.\n\
      - You put the work together; the app never merges. Once the check of a task has passed, merge its branch, which \
-     the developer names in the report, into the team folder, before you hand out work that builds on it.\n"
+     the developer names in the report, into the team folder, before you hand out other work that builds on it.\n"
         .into()
 }
 
-/// What a member is told when the team uses worktrees. What it is to do in a folder is in `Workspace::note`: that
-/// depends on the task, not on the role alone.
-pub fn member_section(team: &Team) -> String {
-    if !team.worktrees {
+/// What the running lead is told when the user turns worktrees on or off: its prompt says the other.
+pub fn switched(team: &Team) -> String {
+    if team.worktrees {
+        return format!("[Crewloom] The user turned on Git worktrees for this team. From now on:\n{}", lead_section(team).trim_start());
+    }
+    "[Crewloom] The user turned off Git worktrees for this team. From now on teammates do new tasks in the team folder, and \
+     the app does not start them on those: message the teammate with the task id when you hand one over. Tasks that have a \
+     branch and folder of their own already keep them until they are done, and you still merge those."
+        .into()
+}
+
+/// What a member is told when it works with worktrees, `spot` being the folder it is started in for a task. What it is to
+/// do there is in the note: that depends on the task, not on the role alone.
+pub fn member_section(team: &Team, spot: Option<&Spot>) -> String {
+    if !team.worktrees && spot.is_none() {
         return String::new();
     }
-    "\n## Your folder\n\
-     The app gives each task a folder of its own, a Git worktree. When it starts you on the task it tells you which \
-     folder that is and what you may do there. If the folder is on the task's branch, commit everything before you mark \
-     the task `completed`: only what is committed gets checked. If you are asked to start another task, do not start \
-     it: end your turn, and the app moves you to that task's folder. As long as the app has not given you a folder, do \
-     not edit anything.\n"
-        .into()
+    let now = spot.map_or("It has not given you one yet.", |s| s.note.as_str());
+    format!(
+        "\n## Your folder\n\
+         The app gives each task a folder of its own, a Git worktree. When it starts you on a task it tells you which \
+         folder that is and what you may do there. If the folder is on the task's branch, commit everything before you mark \
+         the task `completed`: only what is committed gets checked. If you are asked to start another task, do not start \
+         it: end your turn, and the app moves you to that task's folder. As long as the app has not given you a folder, do \
+         not edit anything.\n\n{now}\n"
+    )
 }
 
 /// Git in `dir`, reading the user's configuration and nothing of the environment that would lead it elsewhere.
@@ -1523,6 +1615,18 @@ mod tests {
         sh(dir, &["rev-parse", "HEAD"])
     }
 
+    /// Does all that Git has to do, a look at every workspace included.
+    fn settle(book: &mut Book, team: &Team) {
+        book.looked = None;
+        loop {
+            book.step(team, Some(LOOK_SHOWN), Instant::now());
+            if book.busy.is_none() {
+                return;
+            }
+            book.finish();
+        }
+    }
+
     impl World {
         fn new(test: &str) -> Self {
             let root = std::env::temp_dir().join(format!("crewloom-worktree-{test}-{}", std::process::id()));
@@ -1568,14 +1672,7 @@ mod tests {
             if book.follow(&team, &list) {
                 book.save().unwrap();
             }
-            book.looked = None;
-            loop {
-                book.step(&team, Some(LOOK_SHOWN), Instant::now());
-                if book.busy.is_none() {
-                    return;
-                }
-                book.finish();
-            }
+            settle(book, &team);
         }
 
         fn ask(&mut self, member: &str, id: u32) -> Place {
@@ -1596,14 +1693,14 @@ mod tests {
 
         fn folder(&mut self, member: &str, id: u32) -> PathBuf {
             match self.place(member, id) {
-                Place::Ready { cwd, .. } => cwd.into(),
+                Place::Ready(spot) => spot.cwd.into(),
                 place => panic!("{place:?}"),
             }
         }
 
         fn why(&mut self, member: &str, id: u32) -> String {
             match self.place(member, id) {
-                Place::Paused { why } => why,
+                Place::Paused { why, .. } => why,
                 place => panic!("{place:?}"),
             }
         }
@@ -1664,7 +1761,7 @@ mod tests {
         assert_eq!((w.branch(1), w.branch(2)), ("crewloom/task-1-fix-login-it-s-broken".into(), "crewloom/task-2-work".into()));
         assert_eq!(sh(&dev, &["branch", "--show-current"]), w.branch(1));
         assert_eq!((w.space(1).commit, w.space(1).path), (base.clone(), w.root.join("trees").join(&w.team.id).join("task-1")));
-        let Place::Ready { note, .. } = w.place("Dev", 1) else { panic!() };
+        let Place::Ready(Spot { note, .. }) = w.place("Dev", 1) else { panic!() };
         for part in [dev.display().to_string(), w.branch(1), short(&base).into(), "#1".into()] {
             assert!(note.contains(&part), "{note}");
         }
@@ -1687,7 +1784,7 @@ mod tests {
         let qa = w.folder("QA", 2);
         assert_eq!((sh(&qa, &["rev-parse", "HEAD"]), sh(&qa, &["branch", "--show-current"])), (first.clone(), String::new()));
         assert_ne!(qa, dev);
-        let Place::Ready { note, .. } = w.place("QA", 2) else { panic!() };
+        let Place::Ready(Spot { note, .. }) = w.place("QA", 2) else { panic!() };
         assert!(note.contains(&first) && note.contains("#1") && note.contains(&w.branch(1)), "{note}");
         assert!(note.contains(r#"on task #1, not on your own: TaskUpdate it with metadata {"qa": "pass"} or {"qa": "fail"}"#), "{note}");
 
@@ -1726,7 +1823,7 @@ mod tests {
         assert_eq!(w.ask("QA", 2), Place::Preparing);
         w.settle();
         w.settle();
-        assert!(matches!(w.ask("QA", 2), Place::Ready { .. }), "whenever it is asked for again");
+        assert!(matches!(w.ask("QA", 2), Place::Ready(_)), "whenever it is asked for again");
         assert_eq!((w.folder("QA", 2), sh(&qa, &["rev-parse", "HEAD"])), (qa.clone(), second.clone()));
         w.spaces.verdict(&team, "QA", &qa.display().to_string(), "1", true);
         w.settle();
@@ -1976,7 +2073,7 @@ mod tests {
         assert!(why.contains("crewloom/task-1-fix-login is gone") && why.contains(short(&done)), "{why}");
         assert!(!dir.exists());
         w.restart();
-        assert_eq!(w.why("Dev", 1), failed_before(), "still paused after a restart");
+        assert!(w.why("Dev", 1).ends_with(&failed_before()), "still paused after a restart");
         // Brought back by the user: it goes on there.
         let path = w.space(1).path;
         sh(&w.repo(), &["branch", "crewloom/task-1-fix-login", &done]);
@@ -2070,7 +2167,7 @@ mod tests {
         w.book().at(&path).unwrap().state = State::TeamFolder;
         w.book().save().unwrap();
         w.restart();
-        let Place::Ready { cwd, note } = w.place("Dev", 1) else { panic!() };
+        let Place::Ready(Spot { cwd, note, .. }) = w.place("Dev", 1) else { panic!() };
         assert!(cwd == w.team.directory && note.contains("in the team folder itself"));
         // Its check goes where the work is.
         w.put(2, "Test login", "pending", "QA", json!({ "blockedBy": ["1"] }));
@@ -2235,7 +2332,7 @@ mod tests {
         w.put(1, "One", "pending", "Dev", json!({}));
         assert!(w.why("Dev", 1).contains("no network"));
         w.restart();
-        assert_eq!(w.why("Dev", 1), failed_before(), "what a hook prints is not saved");
+        assert!(w.why("Dev", 1).ends_with(&failed_before()), "what a hook prints is not saved");
         let path = w.space(1).path;
         w.book().retry(&path);
         assert_eq!((w.folder("Dev", 1), w.trees()), (path, 1));
@@ -2603,12 +2700,10 @@ mod tests {
     fn prompts_mention_worktrees_only_when_the_team_uses_them() {
         let mut team = Team::new("T");
         team.members = vec![Member::new("Dev", Role::Developer), Member::new("QA", Role::Qa), Member { team_role: "Code review".into(), ..Member::new("Rob", Role::Custom) }];
-        let prompts = |team: &Team| -> Vec<String> { std::iter::once(crate::prompt::render_lead(team, "")).chain(team.members.iter().map(|m| crate::prompt::render_member(team, m, ""))).collect() };
-        let without = prompts(&team);
-        assert!(without.iter().all(|p| !p.contains("worktree")));
+        let prompts = |team: &Team| -> Vec<String> { std::iter::once(crate::prompt::render_lead(team, "")).chain(team.members.iter().map(|m| crate::prompt::render_member(team, m, "", None))).collect() };
+        assert!(prompts(&team).iter().all(|p| !p.contains("worktree")));
         team.worktrees = true;
         let with = prompts(&team);
-        assert!(with.iter().zip(&without).all(|(with, without)| with.starts_with(without.as_str())));
         assert!(with[0].contains(r#"{"reviews": "<task id>"}"#) && with[0].contains(r#"{"follows": "<task id>"}"#) && with[0].contains("never merges"));
         // Whether to commit there, and where the verdict goes, depends on the task: the note of its folder says it.
         assert!(with[1..].iter().all(|p| p.contains("commit everything before") && !p.contains("qa\"")));
@@ -2616,6 +2711,41 @@ mod tests {
         let mut old = serde_json::to_value(&team).unwrap();
         old.as_object_mut().unwrap().remove("worktrees");
         assert!(!serde_json::from_value::<Team>(old).unwrap().worktrees);
+    }
+
+    #[test]
+    fn the_prompts_agree_with_each_other_in_every_combination_of_the_settings() {
+        use crate::team::SessionPolicy::{Adaptive, Fresh, Persistent};
+        let mut w = World::new("combinations");
+        w.dev_did_one();
+        w.put(2, "Test login", "pending", "QA", json!({ "blockedBy": ["1"] }));
+        w.put(3, "Look around", "in_progress", "QA", json!({}));
+        let ready = |place: Place| if let Place::Ready(spot) = place { Some(spot) } else { panic!("{place:?}") };
+        let (work, check) = (ready(w.place("Dev", 1)), ready(w.place("QA", 2)));
+        let begun = Some(Spot::begun(&w.team, &w.team.members[2], &w.list.tasks[2]));
+        let verdict = r#"{"qa": "pass"}"#;
+        for (policy, escalate_to, worktrees) in [Fresh, Persistent, Adaptive].into_iter().flat_map(|p| ["", "opus"].into_iter().flat_map(move |e| [false, true].map(|w| (p, e, w)))) {
+            let mut team = w.team.clone();
+            (team.sessions, team.escalate_to, team.worktrees) = (policy, escalate_to.into(), worktrees);
+            let how = format!("{policy:?} {escalate_to:?} {worktrees}");
+            let lead = crate::prompt::render_lead(&team, "");
+            // One way to hand over work, whether it is new or reopened.
+            let hand_over = ["then message the teammate", "give the teammate the task id", "message the teammate in a later step"];
+            assert_eq!(hand_over.iter().any(|t| lead.contains(t)), !worktrees, "{how}: {lead}");
+            assert_eq!((lead.contains("do not message the teammate about it"), lead.contains("worktree")), (worktrees, worktrees), "{how}");
+            assert!(lead.matches("reopen that same task").count() == 1 && lead.matches("call ListAgents").count() == 1, "{how}: {lead}");
+            assert_eq!(lead.contains("remembers nothing"), policy == Adaptive, "{how}");
+            // One place for the verdict, and one text on when to give none.
+            for (member, spot, verdicts) in [(0, None, 0), (0, work.as_ref(), 0), (2, None, 0), (2, check.as_ref(), 1), (2, begun.as_ref(), 1)] {
+                let text = crate::prompt::render_member(&team, &team.members[member], "", spot);
+                let apart = worktrees || spot.is_some();
+                let judged = policy == Adaptive || !escalate_to.is_empty();
+                assert_eq!(text.matches(verdict).count(), if apart { verdicts } else { usize::from(judged) }, "{how}: {text}");
+                assert_eq!(text.matches("record nothing").count(), usize::from(apart || judged), "{how}: {text}");
+                assert_eq!((text.contains("Check TaskList"), text.contains("## Your folder")), (!apart, apart), "{how}: {text}");
+                assert_eq!(text.contains("It has not given you one yet"), apart && spot.is_none(), "{how}");
+            }
+        }
     }
 
     #[test]
@@ -2653,6 +2783,246 @@ mod tests {
         f.clear_tasks();
         assert!(f.workspaces.book(&team).workspaces[0].cleared);
         assert_eq!(f.workspaces.left_by(&team), Some(w.root.join("trees").join(&team.id).as_path()));
+    }
+
+    /// The whole app on the team of a `World`, with agents that do only what the test has them do.
+    struct App {
+        w: World,
+        lists: crate::tasks::tests::Lists,
+        records: crate::ledger::tests::Records,
+        f: crate::Factory,
+    }
+
+    impl App {
+        fn new(test: &str) -> Self {
+            crate::runner::STARTED.set(Some(Vec::new()));
+            let w = World::new(test);
+            let (lists, records) = (crate::tasks::tests::Lists::new(&format!("worktree-{test}")), crate::ledger::tests::Records::new(&format!("worktree-{test}")));
+            let store = crate::team::Store { teams: vec![w.team.clone()], ..Default::default() };
+            let f = crate::Factory::of(store, lists.board(), records.ledger(), Workspaces::new(w.root.join("trees")));
+            Self { w, lists, records, f }
+        }
+
+        /// As when the app is started again, with what it saved, and then the team.
+        fn restart(&mut self) {
+            let store = serde_json::from_value(serde_json::to_value(&self.f.store).unwrap()).unwrap();
+            self.f = crate::Factory::of(store, self.lists.board(), self.records.ledger(), Workspaces::new(self.w.root.join("trees")));
+            self.start();
+        }
+
+        /// Starts the team: all of it in the team folder, on new sessions.
+        fn start(&mut self) {
+            crate::start_team(&self.f.store.teams[0], &mut self.f.running, &mut self.f.tags, &self.f.planner);
+            let repo = self.w.repo().display().to_string();
+            assert!(self.f.running.len() == 4 && self.f.running.values().all(|a| a.cwd == repo && a.conversation().is_none()));
+            crate::runner::STARTED.set(Some(Vec::new()));
+        }
+
+        fn put(&self, id: u32, status: &str, owner: &str, more: Value) {
+            let mut task = json!({ "id": id.to_string(), "subject": format!("Task {id}"), "status": status, "owner": owner });
+            task.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            self.lists.write(&self.w.team, id, &task.to_string());
+        }
+
+        /// The agents started since the last call and in the ten refreshes from now, as (name, folder, session it is on).
+        fn started(&mut self) -> Vec<(String, PathBuf, String)> {
+            for _ in 0..10 {
+                self.f.refresh_teams();
+                settle(self.f.workspaces.book(&self.w.team), &self.w.team);
+            }
+            let all = crate::runner::STARTED.with_borrow_mut(|s| std::mem::take(s.as_mut().unwrap()));
+            let start = |args: Vec<String>| {
+                let flag = |flag: &str| args.iter().position(|a| a == flag).map_or(String::new(), |i| args[i + 1].clone());
+                let name = crate::history::untag(&flag("--name")).to_string();
+                let agent = self.agent(&name);
+                // It is told in its system prompt what that folder is.
+                let note = agent.spot.as_ref().map_or("", |s| &s.note);
+                assert!(flag("--append-system-prompt").contains(note), "{name}: {note}");
+                (name, PathBuf::from(&agent.cwd), flag("--resume"))
+            };
+            all.into_iter().map(start).collect()
+        }
+
+        fn agent(&self, name: &str) -> &Agent {
+            &self.f.running[&("T".to_string(), name.to_string())]
+        }
+
+        /// The agent begins a turn that the app did not ask for.
+        fn begin(&self, name: &str) {
+            self.agent(name).replay(Some(r#"{"type":"command_lifecycle","state":"started"}"#));
+        }
+
+        /// The agent ends a turn in `session`.
+        fn turn(&self, name: &str, session: &str) {
+            for event in [
+                json!({ "type": "assistant", "session_id": session, "message": { "model": "claude-sonnet-5-6", "usage": { "input_tokens": 5 }, "content": [] } }),
+                json!({ "type": "result", "subtype": "success", "session_id": session }),
+            ] {
+                self.agent(name).replay(Some(&event.to_string()));
+            }
+        }
+
+        fn verdict(&self, name: &str, task: u32, verdict: &str) {
+            for event in [
+                json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": verdict, "name": "TaskUpdate", "input": { "taskId": task.to_string(), "metadata": { "qa": verdict } } }] } }),
+                json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": verdict, "content": "Updated" }] } }),
+            ] {
+                self.agent(name).replay(Some(&event.to_string()));
+            }
+        }
+
+        /// What the app told the agent, over all its sessions.
+        fn told(&self, name: &str) -> Vec<String> {
+            self.agent(name).log(|log| log.iter().filter_map(|e| if let crate::runner::Entry::User(text) = e { Some(text.clone()) } else { None }).collect())
+        }
+
+        fn card(&mut self, id: u32) -> String {
+            let team = self.w.team.clone();
+            let task = self.f.board.list(&team).unwrap().tasks.iter().find(|t| t.id == id.to_string()).unwrap().clone();
+            text(&draw(&egui::Context::default(), 400.0, None, |ui| self.f.workspaces.card(ui, &team, &task, &mut self.f.running)))
+        }
+
+        fn tree(&self, id: u32) -> PathBuf {
+            self.w.root.join("trees").join(&self.w.team.id).join(format!("task-{id}"))
+        }
+    }
+
+    fn start(name: &str, folder: &Path, session: &str) -> (String, PathBuf, String) {
+        (name.into(), folder.into(), session.into())
+    }
+
+    #[test]
+    fn the_app_takes_a_task_from_its_first_edit_over_a_failed_check_to_the_next_one() {
+        let mut a = App::new("whole");
+        let (repo, dev, ann) = (a.w.repo(), a.tree(1), a.tree(2));
+        a.put(1, "pending", "Dev", json!({}));
+        a.put(2, "pending", "Ann", json!({}));
+        let check = json!({ "blockedBy": ["1"], "metadata": { "reviews": "1" } });
+        a.put(3, "pending", "QA", check.clone());
+        a.start();
+        assert_eq!(a.started(), [start("Dev", &dev, ""), start("Ann", &ann, "")]);
+        assert!(a.told("Dev").len() == 1 && a.told("Dev")[0].contains("#1") && a.told("Ann")[0].contains("#2") && a.told("QA").is_empty());
+
+        // Both edit the same file.
+        a.put(1, "in_progress", "Dev", json!({}));
+        a.put(2, "in_progress", "Ann", json!({}));
+        fs::write(ann.join("f"), "Ann's").unwrap();
+        let first = commit(&dev, "f", "Dev's");
+        a.turn("Ann", "a1");
+        assert_eq!(a.started(), []);
+        assert_eq!([&dev, &ann, &repo].map(|d| fs::read_to_string(d.join("f")).unwrap()), ["Dev's", "Ann's", "one"]);
+
+        // QA gets the commit that Dev finished.
+        a.put(1, "completed", "Dev", json!({}));
+        a.turn("Dev", "d1");
+        let started = a.started();
+        let qa = PathBuf::from(&a.agent("QA").cwd);
+        assert_eq!(started, [start("Dev", &repo, ""), start("QA", &qa, "")]);
+        assert!(qa != repo && qa != dev && sh(&qa, &["rev-parse", "HEAD"]) == first);
+        a.put(3, "in_progress", "QA", check.clone());
+        a.verdict("QA", 1, "fail");
+        a.put(3, "completed", "QA", check.clone());
+        a.turn("QA", "q1");
+        assert_eq!(a.started(), [start("QA", &repo, "")]);
+        assert!(a.card(1).contains(&format!("QA: failed at {}", short(&first))) && !a.card(1).contains("out of date"), "{}", a.card(1));
+
+        // Reopened: the same folder, branch and session, with the first commit in it.
+        let branch = sh(&dev, &["branch", "--show-current"]);
+        a.put(1, "pending", "Dev", json!({}));
+        a.put(3, "pending", "QA", check.clone());
+        assert_eq!(a.started(), [start("Dev", &dev, "d1")]);
+        assert!(a.told("Dev").last().unwrap().contains("Task #1, which you completed in this session, was reopened"));
+        assert_eq!((sh(&dev, &["branch", "--show-current"]), sh(&dev, &["rev-parse", "HEAD"])), (branch, first.clone()));
+        a.put(1, "in_progress", "Dev", json!({}));
+        assert_eq!(a.started(), []);
+        let second = commit(&dev, "f", "Dev's, again");
+        a.put(1, "completed", "Dev", json!({}));
+        a.turn("Dev", "d1");
+        assert_eq!(a.started(), [start("Dev", &repo, ""), start("QA", &qa, "q1")]);
+        assert_eq!(sh(&qa, &["rev-parse", "HEAD"]), second);
+        assert!(a.card(1).contains(&format!("QA: failed at {}, out of date", short(&first))), "{}", a.card(1));
+        a.verdict("QA", 1, "pass");
+        assert_eq!(a.started(), []);
+        assert!(a.card(1).contains(&format!("QA: passed at {}", short(&second))) && a.card(3).contains(short(&second)), "{}", a.card(1));
+
+        // The app is closed while Ann and QA are at it. They go on where their work is, QA in the session that completed its
+        // task before. Dev is done.
+        a.restart();
+        assert_eq!(a.started(), [start("Ann", &ann, ""), start("QA", &qa, "q1")]);
+        assert_eq!((fs::read_to_string(ann.join("f")).unwrap().as_str(), sh(&qa, &["rev-parse", "HEAD"])), ("Ann's", second));
+        assert!(a.told("Ann")[0].contains("#2"));
+        assert_eq!(a.w.trees(), 3);
+    }
+
+    #[test]
+    fn a_failed_setup_is_reported_once_and_the_task_starts_when_it_is_put_right() {
+        let mut a = App::new("failed-setup");
+        a.put(1, "pending", "Dev", json!({}));
+        a.start();
+        a.f.refresh_teams();
+        // In the way of the worktree, which Git has not been asked for yet.
+        fs::create_dir(a.tree(1)).unwrap();
+        assert_eq!(a.started(), []);
+        let said = a.agent("Dev").take_notifications();
+        assert!(said.len() == 1 && said[0].contains("task #1 of Dev") && said[0].contains("is not a worktree"), "{said:?}");
+        let lead = a.told("T-lead");
+        assert!(lead.len() == 1 && lead[0].contains("Not started: task #1 of Dev") && a.told("Dev").is_empty(), "{lead:?}");
+        assert!(a.card(1).contains("Paused, its worktree is not set up"), "{}", a.card(1));
+
+        // It does not hold up another task.
+        a.put(2, "pending", "Dev", json!({}));
+        let other = a.tree(2);
+        assert_eq!(a.started(), [start("Dev", &other, "")]);
+        let tree = a.tree(1);
+        fs::remove_dir(&tree).unwrap();
+        a.f.workspaces.book(&a.w.team).retry(&tree);
+        a.put(2, "completed", "Dev", json!({}));
+        a.turn("Dev", "d2");
+        assert_eq!(a.started(), [start("Dev", &tree, "")]);
+        assert!(a.agent("Dev").take_notifications().is_empty() && a.told("T-lead").len() == 1);
+    }
+
+    #[test]
+    fn turning_worktrees_on_or_off_leaves_the_work_under_way_where_it_is() {
+        let mut a = App::new("switched");
+        let (repo, tree) = (a.w.repo(), a.tree(2));
+        a.f.store.teams[0].worktrees = false;
+        a.put(1, "pending", "Dev", json!({}));
+        a.start();
+        assert_eq!(a.started(), []);
+        a.begin("Dev");
+        a.put(1, "in_progress", "Dev", json!({}));
+        assert_eq!(a.started(), []);
+        a.turn("Dev", "d1");
+        assert_eq!(a.started(), []);
+
+        a.f.store.teams[0].worktrees = true;
+        a.put(2, "pending", "Dev", json!({}));
+        assert_eq!(a.started(), []);
+        let lead = a.told("T-lead");
+        assert!(lead.len() == 1 && lead[0].contains("turned on Git worktrees") && a.w.trees() == 0, "{lead:?}");
+        a.turn("T-lead", "l1");
+        a.put(1, "completed", "Dev", json!({}));
+        a.turn("Dev", "d1");
+        assert_eq!(a.started(), [start("Dev", &tree, "")]);
+
+        a.put(2, "in_progress", "Dev", json!({}));
+        a.f.store.teams[0].worktrees = false;
+        a.turn("Dev", "d2");
+        assert_eq!(a.started(), []);
+        let lead = a.told("T-lead");
+        assert!(lead.len() == 2 && lead[1].contains("turned off Git worktrees"), "{lead:?}");
+        // The next one is done as without worktrees, and the last one goes on in its own when it is reopened.
+        a.put(3, "pending", "Dev", json!({}));
+        a.put(2, "completed", "Dev", json!({}));
+        a.turn("Dev", "d2");
+        assert_eq!(a.started(), [start("Dev", &repo, "")]);
+        a.put(3, "completed", "Dev", json!({}));
+        a.turn("Dev", "d3");
+        assert_eq!(a.started(), [start("Dev", &repo, "")]);
+        a.put(2, "pending", "Dev", json!({}));
+        assert_eq!(a.started(), [start("Dev", &tree, "d2")]);
+        assert_eq!(a.w.trees(), 1);
     }
 
     /// Draws `add` in a panel of `width`, clicks the text `click` if given, and returns the texts and where they are.
@@ -2745,8 +3115,17 @@ mod tests {
         let shown = card(&mut w, 1, Some("Use the team folder instead")).0;
         let last = sh(&w.repo(), &["rev-parse", "HEAD"]);
         assert!(shown.contains(&format!("earlier work is on branch {}, last at {}", w.branch(1), short(&last))), "{shown}");
-        let Place::Ready { note, .. } = w.place("Dev", 1) else { panic!() };
+        let Place::Ready(Spot { note, .. }) = w.place("Dev", 1) else { panic!() };
         assert!(note.contains(&w.branch(1)) && note.contains(short(&last)), "{note}");
+
+        // One that waits before it has a workspace, until it can start.
+        w.put(4, "Check nothing", "pending", "QA", json!({ "metadata": { "reviews": "99" } }));
+        let why = w.why("QA", 4);
+        let shown = card(&mut w, 4, None).0;
+        assert!(why.contains("99") && shown == format!("Paused: {why}"), "{shown}");
+        w.put(4, "Check nothing", "pending", "QA", json!({}));
+        w.folder("QA", 4);
+        assert!(!card(&mut w, 4, None).0.contains("Paused"));
 
         // A setup that failed.
         w.put(3, "Three", "pending", "Dev", json!({}));

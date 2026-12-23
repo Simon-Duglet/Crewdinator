@@ -1,6 +1,7 @@
 use crate::tasks::Task;
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::PathBuf};
+use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
@@ -548,6 +549,11 @@ pub fn data_dir() -> PathBuf {
     dirs::home_dir().expect("no home directory").join(".crewloom")
 }
 
+/// Holds the Git worktrees of each team, in a folder with the team's id.
+pub fn worktrees_dir() -> PathBuf {
+    data_dir().join("worktrees")
+}
+
 impl Store {
     pub fn load() -> Self {
         Self::load_filling_ids().0
@@ -639,8 +645,12 @@ impl Store {
         Ok(self.teams.len() - 1)
     }
 
-    /// The enabled team whose directory holds `cwd` most closely; a team with no directory applies everywhere.
+    /// The enabled team whose directory holds `cwd` most closely; a team with no directory applies everywhere. A worktree
+    /// is its team's, wherever that has its directory.
     pub fn team_for_dir(&self, cwd: &str) -> Option<&Team> {
+        if let Some(id) = Path::new(cwd).strip_prefix(worktrees_dir()).ok().and_then(|rest| rest.components().next()) {
+            return self.teams.iter().find(|t| t.enabled && id.as_os_str() == t.id.as_str());
+        }
         self.teams
             .iter()
             .filter(|t| t.enabled)
@@ -797,6 +807,13 @@ mod tests {
         assert_eq!(store.team_for_dir("/src/MyApp/Linux/Core").unwrap().name, "linux");
         assert_eq!(store.team_for_dir("/src/MyApp").unwrap().name, "myapp");
         assert_eq!(store.team_for_dir("/src/MyAppX").unwrap().name, "global");
+        // A worktree of a team, also of a deleted one, is nobody else's.
+        let mut store = store;
+        store.fill_ids();
+        let tree = |id: &str| worktrees_dir().join(id).join("task-1/Linux").display().to_string();
+        assert_eq!(store.team_for_dir(&tree(&store.teams[1].id)).unwrap().name, "myapp");
+        assert!([tree(&store.teams[3].id), tree("gone")].iter().all(|cwd| store.team_for_dir(cwd).is_none()));
+        assert_eq!(store.team_for_dir(&worktrees_dir().display().to_string()).unwrap().name, "global");
     }
 
     #[test]

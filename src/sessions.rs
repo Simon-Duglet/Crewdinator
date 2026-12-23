@@ -7,11 +7,27 @@ use crate::models::{self, Model};
 use crate::runner::{Agent, Entry, Status, Verdict};
 use crate::tasks::{Board, List, Task};
 use crate::team::{Checked, Member, SessionPolicy, Store, Team};
+use crate::worktree::{self, Help, Place, Spot};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// QA failures of a task in a row that call for a new start: a new session, the stronger model, or both.
 const QA_LIMIT: u32 = 2;
+
+/// For how many refreshes the new session after a completed task waits for the folder of the next one, to be one restart
+/// with the move there.
+const PATIENCE: u32 = 5;
+
+/// Where the members do their tasks: `Workspaces`, or what a test says.
+pub trait Places {
+    /// Where `member` does `task`, a task of the whole, just read `list`. The task is the member's from then on, so only
+    /// one that it can start is asked for.
+    fn place(&mut self, team: &Team, member: &str, task: &Task, list: &List) -> Place;
+    /// Whether the task has a worktree. Then it is done there, also with worktrees turned off since.
+    fn has(&mut self, team: &Team, task: &Task) -> bool;
+    /// Notes that the agent `by`, which runs in `cwd`, found that `task` passes or fails.
+    fn verdict(&mut self, team: &Team, by: &str, cwd: &str, task: &str, pass: bool);
+}
 
 /// What the planner knows of a running agent.
 #[derive(Clone, Default)]
@@ -29,6 +45,8 @@ pub struct Seat {
     pub model: String,
     /// It was started on the team's stronger model.
     pub raised: bool,
+    /// The folder it was started in for a task; None = the team folder.
+    pub spot: Option<Spot>,
 }
 
 /// The running agents by (team, agent), as in `Running`.
@@ -45,6 +63,7 @@ pub fn seats(running: &Running) -> Seats {
         context: a.context(),
         model: a.model(),
         raised: a.raised,
+        spot: a.spot.clone(),
     };
     running.iter().map(|(k, a)| (k.clone(), seat(a))).collect()
 }
@@ -56,6 +75,8 @@ pub struct Restart {
     pub agent: String,
     /// The session to go back to; None = a new one.
     pub resume: Option<String>,
+    /// The folder to start in, that of its task; None = the team folder.
+    pub spot: Option<Spot>,
     /// On the team's stronger model instead of its own.
     pub raised: bool,
     /// The reason, shown in the agent's chat.
@@ -127,6 +148,19 @@ struct Memory {
     kept: HashSet<String>,
     /// The model it last answered on with nothing set for it, in this session or an earlier one.
     answered: String,
+    /// The tasks that it, or an earlier process of it, may have changed files for: the `started` ones, and those that were
+    /// in progress when the team started. None until its list is read whole after that.
+    begun: Option<HashSet<String>>,
+    /// For how many refreshes its new session has waited for a folder.
+    waited: u32,
+}
+
+/// A task that is not started until somebody does something about it.
+struct Pause {
+    key: (String, String),
+    task: String,
+    why: String,
+    help: Help,
 }
 
 /// What was seen of a running team's tasks since its list was last read whole.
@@ -153,8 +187,8 @@ pub struct Planner {
     /// By team name.
     seen: HashMap<String, Seen>,
     memory: HashMap<(String, String), Memory>,
-    /// Verdicts not on record yet, as (team, agent, verdict): a team whose list is stale waits.
-    verdicts: Vec<(String, String, Verdict)>,
+    /// Verdicts not on record yet, as (team, agent, its folder, verdict): a team whose list is stale waits.
+    verdicts: Vec<(String, String, String, Verdict)>,
     /// The tokens each session held when last seen.
     contexts: HashMap<String, u64>,
     /// The models last offered to each team.
@@ -167,6 +201,16 @@ pub struct Planner {
     pub notes: Vec<((String, String), String)>,
     /// Tasks just moved to the stronger model, until the app takes them.
     pub raises: Vec<Raise>,
+    /// Messages for the agents, with the task that one is to start on, until the app sends them.
+    pub tells: Vec<((String, String), Option<String>, String)>,
+    /// What to notify the user of, by the agent it is about, until the app does.
+    pub alerts: Vec<((String, String), String)>,
+    /// The tasks found paused in this refresh.
+    pauses: Vec<Pause>,
+    /// The pauses that the running lead and the user were told of, as (team, task, reason, whom).
+    told: Vec<(String, String, String, Help)>,
+    /// Each running lead's process, and whether its team used worktrees when it was last told how it works.
+    leads: HashMap<String, (u32, bool)>,
 }
 
 impl Planner {
@@ -174,7 +218,7 @@ impl Planner {
     /// tasks the verdicts are about are on them.
     pub fn collect(&mut self, running: &Running) {
         for ((team, agent), a) in running {
-            self.verdicts.extend(a.take_verdicts().into_iter().map(|v| (team.clone(), agent.clone(), v)));
+            self.verdicts.extend(a.take_verdicts().into_iter().map(|v| (team.clone(), agent.clone(), a.cwd.clone(), v)));
         }
         for team in running.keys().map(|(team, _)| team).collect::<HashSet<_>>() {
             let offered = models::offered(team, running);
@@ -200,10 +244,31 @@ impl Planner {
         self.offers.remove(key);
     }
 
+    /// Has `r`, a restart that the user asked for, start in the folder of its task, or of the one that the agent is on
+    /// there; `spot` is where it is now. If that folder cannot be used now, the agent starts in the team folder and is not
+    /// told of the task: the planner then moves it.
+    fn settle(&mut self, team: &Team, r: &mut Restart, spot: Option<&Spot>, board: &Board, places: &mut dyn Places) {
+        let Some(m) = team.members.iter().find(|m| m.name == r.agent) else { return };
+        // Nothing is known of a task while the list cannot be read.
+        let list = board.valid(team).cloned().unwrap_or_default();
+        if !team.worktrees && spot.is_none() && !list.tasks.iter().any(|t| r.task.as_ref() == Some(&t.id) && places.has(team, t)) {
+            return;
+        }
+        let memory = self.memory.entry((team.name.clone(), r.agent.clone())).or_default();
+        let on = |t: &&Task| !t.done() && t.owner.as_ref().is_none_or(|o| *o == m.name) && r.task.as_ref().map_or_else(|| memory.started.contains(&t.id), |id| t.id == *id);
+        let place = list.tasks.iter().filter(on).map(|t| place_of(team, m, t, &list, memory, spot, places));
+        let mut place = place.filter(|p| r.task.is_some() || matches!(p, Place::Ready(s) if s.cwd == folder(team, spot)));
+        match place.next() {
+            Some(Place::Ready(spot)) => r.spot = Some(spot),
+            Some(Place::Off) => {}
+            _ => r.prompt = None,
+        }
+    }
+
     /// Which members to restart, once per refresh. A completion is on record in `store` before its owner is restarted.
-    pub fn decide(&mut self, store: &mut Store, board: &Board, seats: &Seats) -> Vec<Restart> {
-        self.record(store, board, seats);
-        self.plan(store, board, seats)
+    pub fn decide(&mut self, store: &mut Store, board: &Board, seats: &Seats, places: &mut dyn Places) -> Vec<Restart> {
+        self.record(store, board, seats, places);
+        self.plan(store, board, seats, places)
     }
 
     /// Records the session that completed each task and the verdicts collected, and notes the tasks that were reopened. A
@@ -211,7 +276,7 @@ impl Planner {
     /// list is whole again.
     // shortcut: what agents did in the last second before the app is killed is not on record. A task completed again then
     // lacks its session, and its next QA failure does not count; save that it was open, if that turns out to matter.
-    pub fn record(&mut self, store: &mut Store, board: &Board, seats: &Seats) {
+    pub fn record(&mut self, store: &mut Store, board: &Board, seats: &Seats, places: &mut dyn Places) {
         self.refresh += 1;
         for team in &store.teams.clone() {
             let Some(list) = board.list(team) else { continue };
@@ -220,6 +285,7 @@ impl Planner {
                 store.keep_tasks(&team.name, &list.tasks);
             }
             if !seats.keys().any(|(t, _)| *t == team.name) {
+                self.memory.iter_mut().filter(|((t, _), _)| *t == team.name).for_each(|(_, m)| m.begun = None);
                 continue;
             }
             for (key, seat) in seats.iter().filter(|((t, _), _)| *t == team.name) {
@@ -282,43 +348,87 @@ impl Planner {
                     }
                 }
             }
-            for (_, agent, verdict) in self.verdicts.extract_if(.., |(t, ..)| *t == team.name) {
+            for (_, agent, cwd, verdict) in self.verdicts.extract_if(.., |(t, ..)| *t == team.name) {
                 judge(store, team, list, &agent, &verdict);
+                places.verdict(team, &agent, &cwd, &verdict.task, verdict.pass);
             }
         }
     }
 
     /// Which members to restart now, each at most once.
-    fn plan(&mut self, store: &mut Store, board: &Board, seats: &Seats) -> Vec<Restart> {
+    fn plan(&mut self, store: &mut Store, board: &Board, seats: &Seats, places: &mut dyn Places) -> Vec<Restart> {
         let mut restarts = Vec::new();
         for team in &store.teams.clone() {
             let Some(list) = board.valid(team) else { continue };
             for m in &team.members {
-                restarts.extend(self.plan_member(store, team, list, m, seats.get(&(team.name.clone(), m.name.clone()))));
+                restarts.extend(self.plan_member(store, team, list, m, seats.get(&(team.name.clone(), m.name.clone())), places));
             }
+            self.tell_lead(team, list, seats);
         }
         restarts
     }
 
-    /// Whether to restart `m`, and on what, by its team's policy and the QA failures of its task. Both at once: one event
-    /// restarts it once. Only a member at rest is restarted, and one restarted for a task is pointed at it, because the
-    /// lead's message may come while it restarts and fail.
-    fn plan_member(&mut self, store: &mut Store, team: &Team, list: &List, m: &Member, seat: Option<&Seat>) -> Option<Restart> {
+    /// Tells the lead of the tasks found paused that somebody has to do something about, and the user of those that only
+    /// they can help with, once for each reason. Also tells the lead when worktrees were turned on or off.
+    fn tell_lead(&mut self, team: &Team, list: &List, seats: &Seats) {
+        self.told.retain(|(t, id, ..)| *t != team.name || list.tasks.iter().any(|t| t.id == *id && !t.done()));
+        let lead = (team.name.clone(), team.lead_name());
+        let seat = seats.get(&lead).filter(|s| !s.exited);
+        if let Some(seat) = seat {
+            match self.leads.insert(team.name.clone(), (seat.pid, team.worktrees)) {
+                Some((pid, on)) if pid == seat.pid && on != team.worktrees => self.tells.push((lead.clone(), None, worktree::switched(team))),
+                Some((pid, _)) if pid == seat.pid => {}
+                // Another one knows nothing yet.
+                _ => self.told.retain(|(t, .., to)| *t != team.name || *to == Help::User),
+            }
+        }
+        let mut pauses: Vec<Pause> = self.pauses.drain(..).collect();
+        // The same reason for several tasks is one message.
+        while let Some(Pause { key, why, .. }) = pauses.first() {
+            let (key, why) = (key.clone(), why.clone());
+            let same: Vec<Pause> = pauses.extract_if(.., |p| p.why == why).collect();
+            // How many files are not committed is not another reason.
+            let reason: String = why.chars().filter(|c| !c.is_ascii_digit()).collect();
+            let mut new = |to: Help| {
+                let mut of = Vec::new();
+                for p in same.iter().filter(|p| to == Help::Lead || p.help == to) {
+                    let told = (team.name.clone(), p.task.clone(), reason.clone(), to);
+                    if !self.told.contains(&told) {
+                        of.push(format!("task #{} of {}", p.task, p.key.1));
+                        self.told.push(told);
+                    }
+                }
+                Some(format!("Not started: {}. {}", of.join(", "), why.trim_end())).filter(|_| !of.is_empty())
+            };
+            let user = new(Help::User);
+            if let Some(text) = seat.and_then(|_| new(Help::Lead)) {
+                let help = if same[0].help == Help::User { "The user was told too: it is theirs to put right." } else { "Put that right, or have the teammate do it." };
+                self.tells.push((lead.clone(), None, format!("[Crewloom] {text}\n{help} The app then starts the task by itself: do not hand it to someone in another way.")));
+            }
+            self.alerts.extend(user.map(|text| (key, text)));
+        }
+    }
+
+    /// Whether to restart `m`, and on what, by its team's policy and the QA failures of its task, and in which folder. All
+    /// at once: one event restarts it once. Only a member at rest is restarted, and one restarted for a task is pointed at
+    /// it, because the lead's message may come while it restarts and fail. With worktrees the lead sends none.
+    fn plan_member(&mut self, store: &mut Store, team: &Team, list: &List, m: &Member, seat: Option<&Seat>, places: &mut dyn Places) -> Option<Restart> {
         let key = (team.name.clone(), m.name.clone());
         let offered = self.offered.get(&team.name).map_or(&[][..], Vec::as_slice);
         let memory = self.memory.entry(key.clone()).or_default();
         let from = memory.own_model(team, m, seat, offered);
-        let case = Case { store, team, list, m, seat, no_raise: no_raise(team, m, offered, &from), from };
-        let strong = |t: &&Task| case.strong(t);
         let open = open_tasks(store, team, list, &m.name);
+        let case = Case { store, team, list, m, seat, open: &open, no_raise: no_raise(team, m, offered, &from), from };
+        let strong = |t: &&Task| case.strong(t);
         // What it is on, or without that, what it can go on to.
         let on_it = |t: &Task| if seat.is_some() { memory.started.contains(&t.id) } else { t.in_progress() };
         let started: Vec<&Task> = open.iter().copied().filter(|t| on_it(t)).collect();
-        let ready: Vec<&Task> = if started.is_empty() { open.iter().copied().filter(|t| case.free(t)).collect() } else { started.clone() };
+        let mut ready: Vec<&Task> = if started.is_empty() { open.iter().copied().filter(|t| case.free(t)).collect() } else { started.clone() };
         // One that goes on in another session comes before one that can start where the agent is: the agent is told of the
         // move, but not of staying, so it could begin that one here on the lead's message.
         let elsewhere = |t: &Task| !memory.kept.contains(&t.id) && case.link(t).is_some_and(|l| seat.is_some_and(|s| s.session.as_ref() != Some(&l.session)));
-        let on = ready.into_iter().min_by_key(|t| (!strong(t), !t.in_progress(), !elsewhere(t)));
+        ready.sort_by_key(|t| (!strong(t), !t.in_progress(), !elsewhere(t)));
+        let mut on = ready.first().copied();
         if on.as_ref().is_some_and(strong) { self.raised.insert(key.clone()) } else { self.raised.remove(&key) };
 
         let seat = seat?;
@@ -346,18 +456,37 @@ impl Planner {
             return None;
         }
         let new = !done.is_subset(finished);
-        memory.finished = Some(done);
         memory.worked |= new;
         if new {
             memory.kept.clear();
         }
+
+        // With worktrees the app starts it on every task, in the folder of that task.
+        let apart = team.worktrees || folder(team, seat.spot.as_ref()) != team.working_dir() || open.iter().any(|t| places.has(team, t));
+        let mut spot = None;
+        if apart {
+            match case.place(seat, memory, !started.is_empty(), &ready, places, &mut self.pauses) {
+                Ok(found) => (on, spot) = found.unzip(),
+                Err(Waits) if new && team.sessions == SessionPolicy::Fresh && started.is_empty() && memory.waited >= PATIENCE => on = None,
+                Err(Waits) => {
+                    memory.waited += u32::from(new);
+                    return None;
+                }
+            }
+        }
+        let spot = spot.flatten();
+        memory.waited = 0;
+        memory.finished = Some(done);
+        // It began the task in another folder, so it knows what is to be brought over.
+        let astray = !started.is_empty() && on.is_some() && folder(team, spot.as_ref()) != folder(team, seat.spot.as_ref());
+        let led = |t: &&Task| apart || strong(t);
 
         // The task it is restarted for, and the session it goes on with.
         let (task, go) = match team.sessions {
             // One that completed a task gets a new session, so the next task doesn't pay for the old context. One whose
             // task was reopened goes back to the session that completed it, but is not taken off a reopened task for
             // the next one before it is done with it.
-            SessionPolicy::Fresh if (new || memory.back_for.is_none()) && !memory.reopened.is_empty() => {
+            SessionPolicy::Fresh if !apart && (new || memory.back_for.is_none()) && !memory.reopened.is_empty() => {
                 let id = memory.reopened.remove(0);
                 let (t, session) = session_for(&id)?;
                 memory.back_for = Some(id.clone());
@@ -367,33 +496,42 @@ impl Planner {
                 if new {
                     memory.back_for = None;
                 }
-                let task = on.filter(strong);
+                let task = on.filter(led);
+                if apart {
+                    memory.reopened.retain(|id| task.is_none_or(|t| t.id != *id));
+                }
                 // One on the stronger model already is where it belongs, also when the user moved it.
-                match task.filter(|_| !seat.raised).and_then(|t| case.link(t).filter(|l| l.done == t.id)) {
+                let back = |t: &&Task| !astray && (strong(t) && !seat.raised || apart && started.is_empty() && !memory.kept.contains(&t.id));
+                match task.filter(back).and_then(|t| case.link(t).filter(|l| l.done == t.id)) {
                     Some(link) => (task, Go::Back(link)),
-                    None if new => (task, Go::New(New::Completed)),
+                    None if new && !astray => (task, Go::New(New::Completed)),
                     None => (task, Go::Stay),
                 }
             }
-            SessionPolicy::Persistent => (on.filter(strong), Go::Stay),
+            SessionPolicy::Persistent => (on.filter(led), Go::Stay),
             SessionPolicy::Adaptive => match started[..] {
                 // Nothing to do yet: the model is chosen with the next task.
                 [] => match on? {
-                    t if memory.kept.contains(&t.id) => (Some(t).filter(strong), Go::Stay),
+                    t if memory.kept.contains(&t.id) => (Some(t).filter(led), Go::Stay),
                     t => (Some(t), case.adapt(t, seat, memory.worked, &self.contexts)),
                 },
                 [t] if case.failing(t) => (Some(t), case.adapt(t, seat, memory.worked, &self.contexts)),
                 // Its new session waits until the others are done.
                 [_, _, ..] if on.is_some_and(|t| case.failing(t)) => return None,
-                _ => (on.filter(strong), Go::Stay),
+                _ => (on.filter(led), Go::Stay),
             },
         };
         let raised = task.as_ref().is_some_and(strong);
-        let restart = case.restart(seat, task, go, &open, &memory.reopened);
+        let restart = case.restart(seat, task, go, &memory.reopened, spot.as_ref(), astray);
+        // Where it is already nobody else tells it, unless worktrees are off.
+        let tell = task.zip(spot.as_ref()).filter(|(t, _)| restart.is_none() && !memory.started.contains(&t.id));
+        if let Some((t, spot)) = tell {
+            self.tells.push((key.clone(), Some(t.id.clone()), case.told(t, seat, spot)));
+        }
         // One that only waits for the agent, and that it was not told of, is not what this session is for.
-        if let Some(t) = task.filter(|t| restart.is_some() || t.in_progress()) {
+        if let Some(t) = task.filter(|t| restart.is_some() || tell.is_some() || t.in_progress()) {
             memory.started.insert(t.id.clone());
-            memory.given = restart.as_ref().map(|_| t.id.clone());
+            memory.given = (restart.is_some() || tell.is_some()).then(|| t.id.clone());
         }
 
         let (Case { from, no_raise, .. }, to) = (case, team.escalate_to.trim());
@@ -432,7 +570,7 @@ impl Planner {
         let left = board.clear(team)?;
         tasks.retain(|t| left.contains(&t.id));
         store.keep_tasks(&team.name, &tasks);
-        self.verdicts.retain(|(t, _, v)| *t != team.name || left.contains(&v.task));
+        self.verdicts.retain(|(t, _, _, v)| *t != team.name || left.contains(&v.task));
         self.offers.retain(|(t, _), _| *t != team.name);
         if let Some(seen) = self.seen.get_mut(&team.name) {
             seen.completed.retain(|id, _| left.contains(id));
@@ -442,6 +580,7 @@ impl Planner {
         }
         for (_, memory) in self.memory.iter_mut().filter(|((t, _), _)| *t == team.name) {
             memory.started.retain(|id| left.contains(id));
+            memory.begun.iter_mut().for_each(|b| b.retain(|id| left.contains(id)));
             if left.is_empty() {
                 (memory.finished, memory.reopened, memory.back_for, memory.given) = Default::default();
                 memory.inherited = Some(HashSet::new());
@@ -470,6 +609,9 @@ enum New {
     Full(String),
 }
 
+/// No folder is ready for the member, but one may be soon, or what it is on has none.
+struct Waits;
+
 /// What decides where one member goes on.
 struct Case<'a> {
     store: &'a Store,
@@ -477,6 +619,8 @@ struct Case<'a> {
     list: &'a List,
     m: &'a Member,
     seat: Option<&'a Seat>,
+    /// Its tasks that are not done.
+    open: &'a [&'a Task],
     /// The model it runs on without the stronger one; empty when not known.
     from: String,
     /// Why it does not get the team's stronger model, if there is one.
@@ -518,6 +662,37 @@ impl Case<'_> {
         !self.list.tasks.iter().any(|b| !b.done() && t.blocked_by.contains(&b.id))
     }
 
+    /// Which of `tasks`, taken in their order, the member goes on with, and in which folder. It has either `started` them
+    /// all or none; what it started is not left for something else.
+    fn place<'t>(&self, seat: &Seat, memory: &Memory, started: bool, tasks: &[&'t Task], places: &mut dyn Places, pauses: &mut Vec<Pause>) -> Result<Option<(&'t Task, Option<Spot>)>, Waits> {
+        let here = folder(self.team, seat.spot.as_ref());
+        let (mut elsewhere, mut waits) = (None, false);
+        for t in tasks {
+            let spot = match place_of(self.team, self.m, t, self.list, memory, seat.spot.as_ref(), places) {
+                Place::Off => None,
+                Place::Ready(spot) => Some(spot),
+                Place::Preparing if !started => return Err(Waits),
+                Place::Preparing => {
+                    waits = true;
+                    continue;
+                }
+                Place::Paused { why, help } => {
+                    if help != Help::Nobody {
+                        pauses.push(Pause { key: (self.team.name.clone(), self.m.name.clone()), task: t.id.clone(), why, help });
+                    }
+                    waits |= started;
+                    continue;
+                }
+            };
+            // What it began here comes first: it is not taken away from those files. Nor from ones that may be here.
+            if !started || folder(self.team, spot.as_ref()) == here {
+                return Ok(Some((t, spot)));
+            }
+            elsewhere = elsewhere.or(Some((*t, spot)));
+        }
+        if waits { Err(Waits) } else { Ok(elsewhere) }
+    }
+
     /// The Adaptive policy: the session that holds the work `t` goes on with, else one that holds no other work.
     /// `worked`: the one the member is on does.
     fn adapt(&self, t: &Task, seat: &Seat, worked: bool, contexts: &HashMap<String, u64>) -> Go {
@@ -540,20 +715,26 @@ impl Case<'_> {
         }
     }
 
-    /// The restart that takes the member, on `seat`, to `go` for `task`, on the model that calls for. None when it is
-    /// there already. `reopened`: the tasks that wait to go back to a session of their own.
-    fn restart(&self, seat: &Seat, task: Option<&Task>, go: Go, open: &[&Task], reopened: &[String]) -> Option<Restart> {
+    /// The restart that takes the member, on `seat`, to `go` for `task`, on the model that calls for and in `spot`. None
+    /// when it is there already. `reopened`: the tasks that wait to go back to a session of their own. `astray`: it began
+    /// the task in the folder it is in now.
+    fn restart(&self, seat: &Seat, task: Option<&Task>, go: Go, reopened: &[String], spot: Option<&Spot>, astray: bool) -> Option<Restart> {
         let raised = task.is_some_and(|t| self.strong(t));
         let go = if matches!(&go, Go::Back(l) if seat.session.as_ref() == Some(&l.session)) { Go::Stay } else { go };
-        if go == Go::Stay && raised == seat.raised {
+        let (from_folder, to_folder) = (folder(self.team, seat.spot.as_ref()), folder(self.team, spot));
+        // Without a task there is nothing to go to another folder for.
+        let moves = task.is_some() && from_folder != to_folder;
+        if go == Go::Stay && raised == seat.raised && !moves {
             return None;
         }
         let (id, failures) = task.map_or(("", 0), |t| (&t.id, self.failures(t)));
         let what = match &go {
             Go::Stay if task.is_none() => "same session".into(),
+            Go::Stay if moves && !astray => format!("task #{id} starts in this session"),
             Go::Stay => format!("task #{id} goes on in this session"),
             Go::Back(l) if l.done == id => format!("task #{id} reopened, back on the session that completed it"),
             Go::Back(l) => format!("task #{id} follows task #{}, back on the session that completed that one", l.done),
+            Go::New(New::Completed) if spot.is_some() => format!("task completed, new session for task #{id}"),
             Go::New(New::Completed) => "task completed, new session for the next task".into(),
             Go::New(New::Unrelated) => format!("task #{id} is not a follow-up of earlier work, new session"),
             Go::New(New::Failed) => format!("task #{id} failed QA {failures} times in a row, new session"),
@@ -567,6 +748,12 @@ impl Case<'_> {
             (false, true) => format!(", back on {from}"),
             _ => String::new(),
         };
+        let place = match spot {
+            Some(spot) => format!(", {}", spot.name),
+            None if from_folder != to_folder => ", in the team folder".into(),
+            None => String::new(),
+        };
+        let stays = go == Go::Stay;
         let resume = match go {
             Go::Stay => seat.conversation.clone(),
             Go::Back(l) => Some(l.session),
@@ -576,30 +763,63 @@ impl Case<'_> {
             team: self.team.name.clone(),
             agent: self.m.name.clone(),
             raised,
-            why: format!("{}: {what}{model}", self.team.sessions.label()),
+            why: format!("{}: {what}{place}{model}", self.team.sessions.label()),
             task: task.map(|t| t.id.clone()),
-            prompt: task.map(|t| self.prompt(t, resume.as_ref(), open, reopened)),
+            prompt: task.map(|t| match &resume {
+                Some(_) if stays && moves => moved_prompt(&t.id, &to_folder, astray.then_some(&from_folder)) + &self.waiting(t, resume.as_ref()),
+                _ => self.prompt(t, resume.as_ref(), reopened),
+            }),
             resume,
+            spot: spot.cloned(),
         })
     }
 
     /// What to tell the member once it is back for `t`, on session `resume` or on a new one.
-    fn prompt(&self, t: &Task, resume: Option<&String>, open: &[&Task], reopened: &[String]) -> String {
-        let mut prompt = match (resume, self.link(t)) {
+    fn prompt(&self, t: &Task, resume: Option<&String>, reopened: &[String]) -> String {
+        let prompt = match (resume, self.link(t)) {
             (None, _) => next_prompt(&t.id),
             (Some(s), Some(l)) if *s != l.session => go_on_prompt(&t.id),
             (_, Some(l)) if l.done == t.id => reopened_prompt(&t.id, reopened),
             (_, Some(l)) => follow_up_prompt(&t.id, &l.done),
             (_, None) => go_on_prompt(&t.id),
         };
+        prompt + &self.waiting(t, resume)
+    }
+
+    /// What to tell the member of `t` when it can start where it is.
+    fn told(&self, t: &Task, seat: &Seat, spot: &Spot) -> String {
+        let session = seat.session.as_ref();
+        let again = self.link(t).is_some_and(|l| l.done == t.id && Some(&l.session) == session);
+        told_prompt(&t.id, again, spot) + &self.waiting(t, session)
+    }
+
+    /// Tells the member, on session `resume` for `t`, to leave the choice of a session for its other tasks to the app.
+    fn waiting(&self, t: &Task, resume: Option<&String>) -> String {
         // Those that may need another session; one that follows this task stays with it.
         let apart = |o: &Task| o.id != t.id && self.free(o) && followed(o).as_ref() != Some(&t.id) && self.link(o).is_none_or(|l| Some(&l.session) != resume);
-        let others: Vec<&str> = open.iter().filter(|o| apart(o)).map(|o| o.id.as_str()).collect();
-        if self.team.sessions == SessionPolicy::Adaptive && !others.is_empty() {
-            prompt += &format!(" Also waiting for you: #{}. Finish #{} and end your turn first: the app then picks the session for the next one.", others.join(", #"), t.id);
+        let others: Vec<&str> = self.open.iter().filter(|o| apart(o)).map(|o| o.id.as_str()).collect();
+        if self.team.sessions != SessionPolicy::Adaptive || others.is_empty() {
+            return String::new();
         }
-        prompt
+        format!(" Also waiting for you: #{}. Finish #{} and end your turn first: the app then picks the session for the next one.", others.join(", #"), t.id)
     }
+}
+
+/// The folder that `spot` stands for.
+fn folder(team: &Team, spot: Option<&Spot>) -> String {
+    spot.map_or_else(|| team.working_dir(), |s| s.cwd.clone())
+}
+
+/// Where `m`, now in `spot`, does `task`. What was begun in the team folder before it could get a worktree is not moved
+/// away from its files.
+fn place_of(team: &Team, m: &Member, task: &Task, list: &List, memory: &Memory, spot: Option<&Spot>, places: &mut dyn Places) -> Place {
+    // Begun in this session, it was begun in this folder.
+    let there = !memory.started.contains(&task.id) || folder(team, spot) == team.working_dir();
+    let begun = memory.started.contains(&task.id) || task.in_progress() && memory.begun.as_ref().is_some_and(|b| b.contains(&task.id));
+    if team.worktrees && begun && there && !places.has(team, task) {
+        return Place::Ready(Spot::begun(team, m, task));
+    }
+    places.place(team, &m.name, task, list)
 }
 
 /// Why `m`, on model `from`, does not move to the team's stronger one; None when it can, or when there is none.
@@ -657,6 +877,9 @@ impl Memory {
         self.started.extend(busy.difference(inherited).cloned());
         self.worked |= self.started.len() > before;
         self.started.retain(|id| open.iter().any(|t| t.id == *id));
+        let begun = self.begun.get_or_insert_with(|| busy.clone());
+        begun.extend(self.started.iter().cloned());
+        begun.retain(|id| open.iter().any(|t| t.id == *id));
     }
 }
 
@@ -772,12 +995,30 @@ fn go_on_prompt(task: &str) -> String {
     format!("[Crewloom] You were restarted on another model, in the same session. Go on with task #{task}. TaskGet #{task}: its description says what to do. {WORK_FROM_IT}")
 }
 
+/// The first message after a restart in another folder, `to`, on the same session. `from`: where it began the task.
+fn moved_prompt(task: &str, to: &str, from: Option<&String>) -> String {
+    let what = match from {
+        None => format!("Your next task is #{task}. You are in the same session, but now in the folder of that task, {to}."),
+        Some(from) => format!(
+            "Task #{task} is to be done in {to}, so you were moved there, in the same session. If you changed anything for it in {from}, \
+             bring that over and undo it there, but nothing that belongs to other work. Then go on."
+        ),
+    };
+    format!("[Crewloom] {what} TaskGet #{task}: its description says what to do. {WORK_FROM_IT}")
+}
+
+/// The message that starts an agent on a task where it is. `again`: it completed the task in this session before.
+fn told_prompt(task: &str, again: bool, spot: &Spot) -> String {
+    let what = if again { format!("Task #{task}, which you completed in this session, was reopened for a follow-up.") } else { format!("Your next task is #{task}, in this session.") };
+    format!("[Crewloom] {what} {} TaskGet #{task}: its description says what to do. {WORK_FROM_IT}", spot.note)
+}
+
 /// The restart the user asks for with an offer.
 pub fn take_offer(team: &Team, agent: &str, offer: &Offer) -> Restart {
     let Offer { task, session, raised } = offer;
     let why = format!("Task #{task} reopened: back on the session that completed it, as you asked");
     let prompt = Some(reopened_prompt(task, &[]));
-    Restart { team: team.name.clone(), agent: agent.into(), resume: Some(session.clone()), raised: *raised, why, task: Some(task.clone()), prompt }
+    Restart { team: team.name.clone(), agent: agent.into(), resume: Some(session.clone()), raised: *raised, why, task: Some(task.clone()), prompt, spot: None }
 }
 
 /// The first message of a session resumed for its reopened task, while the `others` it completed wait for their own.
@@ -798,14 +1039,17 @@ fn reopened_prompt(task: &str, others: &[String]) -> String {
 }
 
 /// `restart_seat` for what the user asked in the agent's chat.
-pub fn restart_by_hand(team: &Team, r: Restart, chat: Option<Log>, running: &mut Running, tags: &mut HashMap<String, String>, planner: &mut Planner, ledger: &mut Ledger) {
+#[allow(clippy::too_many_arguments)]
+pub fn restart_by_hand(team: &Team, mut r: Restart, chat: Option<Log>, running: &mut Running, tags: &mut HashMap<String, String>, planner: &mut Planner, ledger: &mut Ledger, board: &Board, places: &mut dyn Places) {
     // The verdicts since the last refresh would go with the old agent.
     planner.collect(running);
     let key = (team.name.clone(), r.agent.clone());
     // Started again where it was, it goes on as before.
     let same = r.resume.is_some() && running.get(&key).is_some_and(|a| a.conversation() == r.resume);
+    planner.settle(team, &mut r, running.get(&key).and_then(|a| a.spot.as_ref()), board, places);
     if !same {
-        planner.chosen(&key, r.task.as_deref());
+        // One that it is not told of yet is not what it is on.
+        planner.chosen(&key, r.task.as_deref().filter(|_| r.prompt.is_some()));
     }
     restart_seat(team, r, chat, running, tags, ledger);
 }
@@ -826,28 +1070,34 @@ pub fn restart_seat(team: &Team, r: Restart, chat: Option<Log>, running: &mut Ru
     // Stop the old session first: two sessions must not share the name.
     drop(old);
     chat.push(Entry::Tool(r.why.clone()));
-    // None when it is no longer in the team.
-    if let Some(started) = crate::start_seat(team, &tag, &r) {
-        let mut agent = match started {
-            Ok(mut agent) => {
-                agent.preload(chat);
-                if let Some(prompt) = &r.prompt {
-                    agent.send(prompt, &[]);
-                }
-                agent
-            }
-            Err(e) => {
-                chat.push(Entry::Error(format!("{} could not be started: {e}", key.1)));
-                let agent = Agent::failed(&crate::prompt::tagged(&key.1, &tag), r.resume);
-                agent.preload(chat);
-                agent
-            }
-        };
-        agent.raised = r.raised;
-        agent.given = r.task.zip(r.prompt);
+    if let Some(agent) = take_seat(team, &tag, r, chat) {
         running.insert(key, agent);
     }
     tags.insert(team.name.clone(), tag);
+}
+
+/// Starts an agent as `r` says, below `chat`. One that does not start is there all the same, stopped, with the error.
+/// None when it is no longer in the team.
+pub fn take_seat(team: &Team, tag: &str, r: Restart, mut chat: Log) -> Option<Agent> {
+    let mut agent = match crate::start_seat(team, tag, &r)? {
+        Ok(mut agent) => {
+            agent.preload(chat);
+            if let Some(prompt) = &r.prompt {
+                agent.send(prompt, &[]);
+            }
+            agent
+        }
+        Err(e) => {
+            chat.push(Entry::Error(format!("{} could not be started: {e}", r.agent)));
+            let agent = Agent::failed(&crate::prompt::tagged(&r.agent, tag), r.resume);
+            agent.preload(chat);
+            agent
+        }
+    };
+    agent.raised = r.raised;
+    agent.given = r.task.zip(r.prompt);
+    agent.spot = r.spot;
+    Some(agent)
 }
 
 #[cfg(test)]
@@ -856,12 +1106,44 @@ mod tests {
     use crate::tasks::tests::Lists;
     use crate::team::{Member, PastSession, Role};
 
+    /// The places of the tasks by id, as a test says; off for the others.
+    #[derive(Default)]
+    struct Script {
+        places: HashMap<String, Place>,
+        /// The tasks with a workspace: made once one that can have a folder is asked for.
+        has: HashSet<String>,
+        /// The verdicts passed on, as (agent, its folder, task, pass).
+        verdicts: Vec<(String, String, String, bool)>,
+    }
+
+    impl Places for Script {
+        fn place(&mut self, team: &Team, _: &str, task: &Task, _: &List) -> Place {
+            if !team.worktrees && !self.has.contains(&task.id) {
+                return Place::Off;
+            }
+            let place = self.places.get(&task.id).cloned().unwrap_or(Place::Off);
+            if matches!(place, Place::Preparing | Place::Ready(_)) {
+                self.has.insert(task.id.clone());
+            }
+            place
+        }
+
+        fn has(&mut self, _: &Team, task: &Task) -> bool {
+            self.has.contains(&task.id)
+        }
+
+        fn verdict(&mut self, _: &Team, by: &str, cwd: &str, task: &str, pass: bool) {
+            self.verdicts.push((by.into(), cwd.into(), task.into(), pass));
+        }
+    }
+
     /// A team "T" of Dev and QA on a temporary task list, with the agents' state set by hand.
     struct World {
         lists: Lists,
         board: Board,
         store: Store,
         planner: Planner,
+        places: Script,
         seats: Seats,
         pids: u32,
     }
@@ -872,7 +1154,7 @@ mod tests {
             let mut team = Team::new("T");
             team.members.extend([Member::new("Dev", Role::Developer), Member::new("QA", Role::Qa)]);
             let store = Store { teams: vec![team, Team::new("U")], ..Store::default() };
-            let mut w = World { board: lists.board(), lists, store, planner: Planner::default(), seats: Seats::new(), pids: 0 };
+            let mut w = World { board: lists.board(), lists, store, planner: Planner::default(), places: Script::default(), seats: Seats::new(), pids: 0 };
             ["T-lead", "Dev", "QA"].iter().for_each(|agent| w.start(agent, &format!("{agent} 1")));
             w
         }
@@ -915,7 +1197,7 @@ mod tests {
         fn decide(&mut self) -> Vec<Restart> {
             self.board.refresh(&self.store.teams, 0, &self.seats, &HashMap::from([("T".into(), "ab12".into())]));
             self.record_sessions();
-            self.planner.decide(&mut self.store, &self.board, &self.seats)
+            self.planner.decide(&mut self.store, &self.board, &self.seats, &mut self.places)
         }
 
         /// With Dev at rest on "Dev 1", on Sonnet, and Opus as the stronger model.
@@ -944,7 +1226,7 @@ mod tests {
         fn carry_out(&mut self, r: &Restart) {
             self.pids += 1;
             let session = Some(r.resume.clone().unwrap_or_else(|| format!("{} {}", r.agent, self.pids)));
-            let seat = Seat { pid: self.pids, conversation: r.resume.clone(), session, at_rest: true, raised: r.raised, ..Seat::default() };
+            let seat = Seat { pid: self.pids, conversation: r.resume.clone(), session, at_rest: true, raised: r.raised, spot: r.spot.clone(), ..Seat::default() };
             self.seats.insert(("T".into(), r.agent.clone()), seat);
         }
 
@@ -980,7 +1262,7 @@ mod tests {
         }
 
         fn verdict(&mut self, agent: &str, task: u32, pass: bool) {
-            self.planner.verdicts.push(("T".into(), agent.into(), Verdict { task: task.to_string(), pass }));
+            self.planner.verdicts.push(("T".into(), agent.into(), format!("/at/{agent}"), Verdict { task: task.to_string(), pass }));
         }
 
         /// QA fails the task, and the lead reopens it.
@@ -1023,6 +1305,278 @@ mod tests {
 
     fn back_on_dev_1() -> Vec<(String, Option<String>)> {
         vec![("Dev".into(), Some("Dev 1".into()))]
+    }
+
+    /// The folder of a task, on a branch of its own.
+    fn tree(id: u32) -> Spot {
+        Spot { cwd: format!("/w/{id}"), note: format!("Work on #{id} in /w/{id}."), name: format!("in its worktree on branch b{id}") }
+    }
+
+    fn paused(why: &str, help: Help) -> Place {
+        Place::Paused { why: why.into(), help }
+    }
+
+    impl World {
+        /// `with`, in a team that uses worktrees.
+        fn apart(test: &str, sessions: SessionPolicy) -> Self {
+            let mut w = World::with(test, sessions);
+            w.store.teams[0].worktrees = true;
+            // The lead is told, once.
+            assert_eq!(w.decide(), []);
+            assert_eq!(w.tells(), [("T-lead".into(), None)]);
+            w
+        }
+
+        fn place(&mut self, id: u32, place: Place) {
+            self.places.places.insert(id.to_string(), place);
+        }
+
+        /// Whom the app sends a message, and the task it is to start with that. Forgets them.
+        fn tells(&mut self) -> Vec<(String, Option<String>)> {
+            self.planner.tells.drain(..).map(|((_, agent), task, _)| (agent, task)).collect()
+        }
+
+        fn dev_in(&mut self) -> String {
+            let team = self.store.teams[0].clone();
+            folder(&team, self.dev().spot.as_ref())
+        }
+    }
+
+    fn dev(task: &str) -> Vec<(String, Option<String>)> {
+        vec![("Dev".into(), Some(task.into()))]
+    }
+
+    #[test]
+    fn one_restart_takes_a_member_to_its_task_its_session_and_its_folder() {
+        for (policy, then) in [
+            (Fresh, "Fresh: task completed, new session for task #2, in its worktree on branch b2"),
+            (Persistent, "Persistent: task #2 starts in this session, in its worktree on branch b2"),
+            (Adaptive, "Adaptive: task #2 is not a follow-up of earlier work, new session, in its worktree on branch b2"),
+        ] {
+            let mut w = World::apart(&format!("apart-{}", policy.label()), policy);
+            w.task(1, "pending", NONE);
+            w.place(1, Place::Preparing);
+            assert_eq!(w.step(), [""; 0], "nothing is started before the folder is there");
+            w.place(1, Place::Ready(tree(1)));
+            let restarts = w.decide();
+            let [r] = &restarts[..] else { panic!("{restarts:?}") };
+            assert_eq!(r.why, format!("{}: task #1 starts in this session, in its worktree on branch b1", policy.label()));
+            assert_eq!((r.resume.as_deref(), r.spot.as_ref(), r.task.as_deref()), (Some("Dev 1"), Some(&tree(1)), Some("1")));
+            assert!(r.prompt.as_ref().unwrap().contains("Your next task is #1. You are in the same session, but now in the folder of that task, /w/1."));
+            w.carry_out(r);
+            assert_eq!(w.step(), [""; 0]);
+            // The next one waits too, and is in another folder.
+            w.task(2, "pending", NONE);
+            w.place(2, Place::Preparing);
+            assert_eq!(w.done(1), [""; 0]);
+            w.place(2, Place::Ready(tree(2)));
+            assert_eq!(w.step(), [then]);
+            assert_eq!(w.dev_in(), "/w/2");
+            // Reopened: back to its folder, and with Fresh and Adaptive to its session.
+            w.task(1, "pending", NONE);
+            assert_eq!(w.step(), [""; 0], "not before it is done with the other one");
+            let back = w.done(2);
+            let how = if policy == Persistent { "starts in this session" } else { "reopened, back on the session that completed it" };
+            assert_eq!(back, [format!("{}: task #1 {how}, in its worktree on branch b1", policy.label())]);
+            assert_eq!((w.dev_in().as_str(), w.dev_on().0.as_str()), ("/w/1", "Dev 1"));
+            // Reopened where it still is: no restart, but nobody else tells it.
+            if policy != Fresh {
+                w.done(1);
+            } else {
+                w.dev().at_rest = false;
+                w.task(1, "completed", NONE);
+                w.decide();
+            }
+            assert_eq!(w.tells(), []);
+            w.task(1, "pending", NONE);
+            w.rest("Dev", true);
+            assert_eq!(w.decide(), []);
+            let (_, task, text) = &w.planner.tells[0];
+            assert_eq!(task.as_deref(), Some("1"));
+            assert!(text.starts_with("[Crewloom] Task #1, which you completed in this session, was reopened for a follow-up. Work on #1 in /w/1. TaskGet #1"), "{text}");
+            assert_eq!(w.tells(), dev("1"));
+            assert_eq!((w.step(), w.tells()), (vec![], vec![]), "once");
+        }
+    }
+
+    #[test]
+    fn the_new_session_after_a_task_does_not_wait_for_a_folder_for_long() {
+        let mut w = World::apart("patience", Fresh);
+        w.task(1, "pending", NONE);
+        w.place(1, Place::Ready(tree(1)));
+        w.step();
+        w.task(2, "pending", NONE);
+        w.place(2, Place::Preparing);
+        assert_eq!(w.done(1), [""; 0]);
+        // `step` asks twice.
+        let waits = (0..PATIENCE).find_map(|_| Some(w.decide()).filter(|r| !r.is_empty())).unwrap();
+        assert_eq!((waits[0].why.as_str(), &waits[0].spot), ("Fresh: task completed, new session for the next task, in the team folder", &None));
+        w.carry_out(&waits[0]);
+        assert_eq!(w.step(), [""; 0]);
+        w.place(2, Place::Ready(tree(2)));
+        assert_eq!(w.step(), ["Fresh: task #2 starts in this session, in its worktree on branch b2"]);
+        // With nothing to wait for, at once.
+        w.task(3, "pending", NONE);
+        w.place(3, paused("Ann is on it.", Help::Nobody));
+        assert_eq!(w.done(2), ["Fresh: task completed, new session for the next task, in the team folder"]);
+    }
+
+    #[test]
+    fn a_paused_task_is_reported_once_and_holds_no_other_back() {
+        let mut w = World::apart("paused", Fresh);
+        w.task(1, "pending", NONE);
+        w.task(2, "pending", NONE);
+        w.place(1, paused("Task #7 has 3 uncommitted files.", Help::Lead));
+        w.place(2, Place::Ready(tree(2)));
+        assert_eq!(w.step(), ["Fresh: task #2 starts in this session, in its worktree on branch b2"]);
+        let text = w.planner.tells[0].2.clone();
+        assert!(text.starts_with("[Crewloom] Not started: task #1 of Dev. Task #7 has 3 uncommitted files.\n"), "{text}");
+        assert_eq!(w.tells(), [("T-lead".into(), None)]);
+        assert_eq!(w.planner.alerts, []);
+        w.done(2);
+        // One more file is no news, and what ends by itself never is.
+        for (place, told, alerts) in [
+            (paused("Task #7 has 12 uncommitted files.", Help::Lead), 0, 0),
+            (paused("Ann is on task #4.", Help::Nobody), 0, 0),
+            (paused("Not set up: no space", Help::User), 1, 1),
+            (Place::Preparing, 0, 0),
+            (paused("Not set up: no space", Help::User), 0, 0),
+        ] {
+            w.place(1, place.clone());
+            w.decide();
+            w.decide();
+            assert_eq!((w.tells().len(), w.planner.alerts.drain(..).count()), (told, alerts), "{place:?}");
+        }
+        // Another lead knows nothing of it. The user does.
+        w.place(3, paused("Not set up: no space", Help::User));
+        w.start("T-lead", "T-lead 2");
+        w.task(3, "pending", NONE);
+        w.decide();
+        assert_eq!(w.planner.alerts.drain(..).map(|(_, text)| text).collect::<Vec<_>>(), ["Not started: task #3 of Dev. Not set up: no space"]);
+        assert!(w.planner.tells[0].2.contains("Not started: task #1 of Dev, task #3 of Dev. Not set up"), "{:?}", w.planner.tells);
+        // Put right.
+        w.tells();
+        w.place(1, Place::Ready(tree(1)));
+        assert_eq!(w.step(), ["Fresh: task #1 starts in this session, in its worktree on branch b1"]);
+    }
+
+    #[test]
+    fn work_under_way_stays_where_its_files_are() {
+        // Dev is on #1 in the team folder when the user turns worktrees on.
+        for policy in [Fresh, Persistent, Adaptive] {
+            let mut w = World::with(&format!("turned-on-{}", policy.label()), policy);
+            w.dev().at_rest = false;
+            w.task(1, "in_progress", NONE);
+            w.decide();
+            w.store.teams[0].worktrees = true;
+            (1..4).for_each(|id| w.place(id, Place::Ready(tree(id))));
+            w.rest("Dev", true);
+            assert_eq!(w.step(), [""; 0], "{policy:?}");
+            assert_eq!(w.tells(), [("T-lead".into(), None)]);
+            // Also after the app was restarted, though Dev has to be told then.
+            (w.planner, w.board) = (Planner::default(), w.lists.board());
+            w.start("Dev", "Dev 2");
+            w.decide();
+            w.rest("Dev", true);
+            assert_eq!(w.decide(), []);
+            assert!(w.planner.tells[0].2.contains("Your next task is #1, in this session. Task #1 was begun in the team folder, "), "{:?}", w.planner.tells);
+            assert_eq!(w.tells(), dev("1"));
+            assert_eq!((w.step(), w.places.has.len()), (vec![], 0));
+            // The next one has a folder of its own. It keeps that when worktrees are turned off, and the one after it gets none.
+            w.task(2, "pending", NONE);
+            assert_eq!(w.done(1).len(), 1, "{policy:?}");
+            assert_eq!(w.dev_in(), "/w/2");
+            w.store.teams[0].worktrees = false;
+            assert_eq!(w.step(), [""; 0]);
+            assert_eq!(w.tells(), [("T-lead".into(), None)]);
+            w.task(3, "pending", NONE);
+            let back = w.done(2);
+            assert!(back.len() == 1 && back[0].ends_with(", in the team folder"), "{back:?}");
+            assert_eq!((w.dev().spot.clone(), w.places.has.len()), (None, 1));
+            assert_eq!(w.tells(), []);
+        }
+        // The lead put #1 in progress, so Dev has not begun it.
+        let mut w = World::apart("by-the-lead-apart", Fresh);
+        w.task(1, "in_progress", NONE);
+        w.place(1, Place::Ready(tree(1)));
+        assert_eq!(w.step(), ["Fresh: task #1 starts in this session, in its worktree on branch b1"]);
+    }
+
+    #[test]
+    fn a_task_begun_in_the_wrong_folder_is_moved_with_what_the_agent_knows() {
+        for policy in [Fresh, Persistent, Adaptive] {
+            let mut w = World::apart(&format!("astray-{}", policy.label()), policy);
+            (1..3).for_each(|id| w.place(id, Place::Ready(tree(id))));
+            w.task(1, "pending", NONE);
+            w.step();
+            // Dev goes on to #2 in the turn in which it completes #1. It is not ready at first.
+            w.dev().at_rest = false;
+            w.place(2, Place::Preparing);
+            w.task(1, "completed", NONE);
+            w.task(2, "in_progress", NONE);
+            w.decide();
+            w.rest("Dev", true);
+            for _ in 0..PATIENCE + 2 {
+                assert_eq!(w.decide(), [], "{policy:?}");
+            }
+            w.place(2, Place::Ready(tree(2)));
+            let restarts = w.decide();
+            assert_eq!(restarts[0].why, format!("{}: task #2 goes on in this session, in its worktree on branch b2", policy.label()));
+            assert_eq!((restarts[0].resume.as_deref(), restarts.len()), (Some("Dev 1"), 1));
+            let prompt = restarts[0].prompt.as_ref().unwrap();
+            assert!(prompt.contains("Task #2 is to be done in /w/2, so you were moved there") && prompt.contains("anything for it in /w/1"), "{prompt}");
+            w.carry_out(&restarts[0]);
+            assert_eq!((w.step(), w.tells()), (vec![], vec![]));
+        }
+    }
+
+    #[test]
+    fn a_restart_by_hand_keeps_the_folder_of_the_task_only() {
+        let settle = |w: &mut World, r: Restart| {
+            let (team, spot) = (w.store.teams[0].clone(), w.dev().spot.clone());
+            let mut r = Restart { agent: "Dev".into(), ..r };
+            w.planner.settle(&team, &mut r, spot.as_ref(), &w.board, &mut w.places);
+            r
+        };
+        let for_task = |id: &str| Restart { task: Some(id.into()), prompt: Some("Go".into()), ..Restart::default() };
+        let mut w = World::apart("by-hand", Persistent);
+        (1..4).for_each(|id| w.place(id, Place::Ready(tree(id))));
+        assert_eq!(settle(&mut w, Restart::default()).spot, None);
+        w.task(1, "pending", NONE);
+        w.step();
+        assert_eq!(settle(&mut w, Restart::default()).spot, Some(tree(1)));
+        // Offered another task: to the folder of that one, or it is not told of it yet.
+        w.task(2, "pending", NONE);
+        w.decide();
+        let r = settle(&mut w, for_task("2"));
+        assert_eq!((r.spot, r.prompt.as_deref()), (Some(tree(2)), Some("Go")));
+        for place in [Place::Preparing, paused("Ann is there.", Help::Nobody)] {
+            w.place(2, place);
+            let r = settle(&mut w, for_task("2"));
+            assert_eq!((r.spot, r.prompt, r.task.as_deref()), (None, None, Some("2")));
+        }
+        // Its folder is gone, or it is done there.
+        w.place(1, Place::Preparing);
+        assert_eq!(settle(&mut w, Restart::default()).spot, None);
+        w.place(1, Place::Ready(tree(1)));
+        w.done(1);
+        assert_eq!(settle(&mut w, Restart::default()).spot, None);
+        // Without worktrees nothing is asked, and the task stays.
+        let mut w = World::with("by-hand-off", Persistent);
+        w.task(1, "pending", NONE);
+        w.decide();
+        let r = settle(&mut w, for_task("1"));
+        assert_eq!((r.spot, r.prompt.as_deref()), (None, Some("Go")));
+    }
+
+    #[test]
+    fn a_verdict_is_passed_on_with_the_folder_it_was_found_in() {
+        let mut w = World::with("verdict-folder", Adaptive);
+        w.done(1);
+        w.verdict("QA", 1, false);
+        w.decide();
+        assert_eq!(w.places.verdicts, [("QA".to_string(), "/at/QA".to_string(), "1".to_string(), false)]);
+        assert_eq!(w.store.teams[0].worktrees, false);
     }
 
     #[test]
@@ -1690,8 +2244,8 @@ mod tests {
             ] {
                 running.values().for_each(|a| a.replay(Some(event)));
             }
-            restart_by_hand(&team, restart(), None, running, &mut HashMap::new(), &mut w.planner, &mut records.ledger());
-            assert_eq!(w.planner.verdicts, [("T".to_string(), "Dev".to_string(), Verdict { task: "3".into(), pass: false })]);
+            restart_by_hand(&team, restart(), None, running, &mut HashMap::new(), &mut w.planner, &mut records.ledger(), &w.board, &mut w.places);
+            assert_eq!(w.planner.verdicts, [("T".to_string(), "Dev".to_string(), String::new(), Verdict { task: "3".into(), pass: false })]);
             w.carry_out(&restart());
             let whys: &[&str] = match (again, failed) {
                 (true, true) => &["Adaptive: task #3 failed QA 2 times in a row, new session"],
@@ -1779,7 +2333,7 @@ mod tests {
         ledger.refresh(&w.store.teams, 0, &w.board, &running, std::time::Instant::now(), |_| true);
         running[&key].replay(Some(&result("d1", 0.25, 0.25)));
         for resume in [Some("d1".to_string()), None] {
-            let restart = Restart { team: "T".into(), agent: "Dev".into(), resume: resume.clone(), raised: true, why: "Why".into(), task: Some("1".into()), prompt: Some("Do #1".into()) };
+            let restart = Restart { team: "T".into(), agent: "Dev".into(), resume: resume.clone(), raised: true, why: "Why".into(), task: Some("1".into()), prompt: Some("Do #1".into()), spot: None };
             restart_seat(&team, restart, None, &mut running, &mut HashMap::new(), &mut ledger);
             let dev = &running[&key];
             assert!(dev.status() == Status::Exited && dev.raised && dev.given == Some(("1".into(), "Do #1".into())));
@@ -1869,9 +2423,70 @@ mod tests {
         /// The (agent, task id) of what each agent has begun in its session: it was restarted for it, or the task was put
         /// in progress, by itself or by others, which the list does not tell.
         begun: HashSet<(String, String)>,
+        /// With worktrees: what each agent has begun itself, or was told to, in its session.
+        on: HashMap<(String, u32), Begun>,
+        worktrees: bool,
+        /// The agents started since the list was last read, and the tasks in progress then.
+        fresh: HashSet<String>,
+        in_progress: HashSet<u32>,
+        /// What each process was told to start, as (its id, uid, how often it was reopened by then).
+        told: HashSet<(u32, usize, usize)>,
+        /// The pauses each lead was told of, as (its process, uid, how often it was reopened, reason).
+        reported: HashSet<(u32, usize, usize, String)>,
+    }
+
+    /// A task that an agent has begun.
+    struct Begun {
+        /// The agent was seen in a turn since. Else it looks as if somebody else put the task in progress.
+        busy: bool,
+        /// And the list was read since.
+        known: bool,
     }
 
     impl Truth {
+        /// The user, the lead or Git changes something about the workspaces.
+        fn place_event(&mut self, w: &mut World, rng: &mut Rng) {
+            if rng.below(12) == 0 {
+                w.store.teams[0].worktrees ^= true;
+            }
+            for id in self.ids(|t| t.status != "completed") {
+                if !w.places.places.contains_key(&id.to_string()) || rng.below(4) == 0 {
+                    let t = &self.tasks[&id];
+                    let place = match rng.below(10) {
+                        0 => Place::Off,
+                        1..3 => Place::Preparing,
+                        3 => paused(&format!("#{id} waits for the lead."), Help::Lead),
+                        4 => paused(&format!("#{id} waits for the user."), Help::User),
+                        5 => paused("It waits.", Help::Nobody),
+                        6 => Place::Ready(Spot { cwd: w.store.teams[0].working_dir(), note: "Here".into(), name: "in the team folder".into() }),
+                        // Or in the folder of another one, which may be done.
+                        7 => Place::Ready(tree(t.uid.saturating_sub(1) as u32)),
+                        _ => Place::Ready(tree(t.uid as u32)),
+                    };
+                    w.place(id, place);
+                }
+            }
+        }
+
+        /// The task `id` is deleted: another one may take its id.
+        fn forget(w: &mut World, id: u32) {
+            w.places.places.remove(&id.to_string());
+            w.places.has.remove(&id.to_string());
+        }
+
+        /// The agent goes on with the task, unless it was quicker than the app.
+        fn begin(&mut self, agent: &str, id: u32) {
+            if self.tasks.get(&id).is_some_and(|t| t.status != "completed") {
+                self.on.insert((agent.into(), id), Begun { busy: true, known: true });
+            }
+        }
+
+        /// The agent, on `seat`, is told to start the task.
+        fn tell(&mut self, agent: &str, seat: &Seat, id: u32, uid: usize) {
+            let new = self.told.insert((seat.pid, uid, self.reopened.get(&uid).copied().unwrap_or_default()));
+            assert!(new, "{agent} was told of #{id} twice");
+            self.begin(agent, id);
+        }
         fn write(&mut self, w: &World, rng: &mut Rng, id: u32) {
             let t = &self.tasks[&id];
             let owner = t.owner.map(|o| format!("{o}{}", ["-ab12", "-71d1", ""][rng.below(3)]));
@@ -1908,6 +2523,11 @@ mod tests {
                     });
                     let session = session.clone();
                     self.begun.insert((agent.into(), id.to_string()));
+                    // One that somebody else put in progress already looks the same after that, and what is in progress when
+                    // an agent is first seen may be somebody else's doing.
+                    if self.tasks[&id].status == "pending" && !self.fresh.contains(agent) && !self.in_progress.contains(&id) {
+                        self.on.entry((agent.into(), id)).or_insert(Begun { busy: false, known: false });
+                    }
                     seat.conversation = Some(session.clone());
                     seat.context = [None, Some(20_000), Some(20_000), Some(200_000)][rng.below(4)];
                     let t = self.tasks.get_mut(&id).unwrap();
@@ -1917,6 +2537,7 @@ mod tests {
                         t.status = "completed";
                         seat.at_rest = adaptive;
                         self.completed.insert((t.uid, agent.into(), session));
+                        self.on.retain(|(_, on), _| *on != id);
                     }
                     self.write(w, rng, id);
                 }
@@ -1927,6 +2548,7 @@ mod tests {
                     t.status = "completed";
                     seat.at_rest = adaptive;
                     self.completed.insert((t.uid, agent.into(), session));
+                    self.on.retain(|(_, on), _| *on != id);
                     self.write(w, rng, id);
                 }
                 _ => seat.at_rest = true,
@@ -1979,9 +2601,11 @@ mod tests {
                     let gone = if rng.below(2) == 0 { ids } else { rng.pick(&ids).into_iter().collect() };
                     for id in gone {
                         w.delete(id);
+                        Self::forget(w, id);
+                        self.on.retain(|(_, on), _| *on != id);
                         self.tasks.remove(&id);
                         self.broken.remove(&id);
-                        w.planner.verdicts.retain(|(_, _, v)| v.task != id.to_string());
+                        w.planner.verdicts.retain(|(.., v)| v.task != id.to_string());
                     }
                     if self.tasks.is_empty() {
                         self.next_id = 0;
@@ -1990,6 +2614,7 @@ mod tests {
                 18 => {
                     if *displayed == 0 && w.board.can_clear(&w.store.teams[0]) {
                         assert!(w.clear().is_empty());
+                        (w.places.places, w.places.has, self.on) = Default::default();
                         (self.tasks, self.taken, self.broken, self.next_id) = Default::default();
                     }
                 }
@@ -2004,19 +2629,28 @@ mod tests {
                     let past: Vec<String> = w.store.history.iter().filter(|h| h.agent == agent).map(|h| h.id.clone()).collect();
                     let session = rng.pick(&past).filter(|_| rng.below(2) == 0);
                     let key = ("T".to_string(), agent.to_string());
+                    let mut r = Restart { agent: agent.into(), resume: session.clone(), ..Restart::default() };
+                    if let Some(seat) = w.seats.get(&key) {
+                        let (team, spot) = (w.store.teams[0].clone(), seat.spot.clone());
+                        w.planner.settle(&team, &mut r, spot.as_ref(), &w.board, &mut w.places);
+                        assert!(r.spot.is_none() || folder(&team, r.spot.as_ref()) == folder(&team, spot.as_ref()));
+                    }
                     // Or started again where it was.
                     if session.is_none() || w.seats.get(&key).is_none_or(|s| s.conversation != session) {
                         w.planner.chosen(&key, None);
                     }
-                    self.restart(w, agent, session, w.planner.raised(&key), true);
+                    // What the planner had not seen yet it takes for the lead's.
+                    self.on.retain(|(on, _), begun| on != agent || begun.known);
+                    self.restart(w, agent, session, w.planner.raised(&key), true, r.spot);
                 }
                 21 => {
                     // Stop team, or Start team.
                     if w.seats.is_empty() {
                         self.begun.clear();
+                        self.on.clear();
                         for agent in ["T-lead", "Dev", "QA"] {
                             let raised = w.planner.raised(&("T".into(), agent.into()));
-                            self.restart(w, agent, None, raised, true);
+                            self.restart(w, agent, None, raised, true, None);
                         }
                     } else {
                         w.seats.clear();
@@ -2036,14 +2670,79 @@ mod tests {
             let before = &w.seats[&("T".to_string(), r.agent.clone())].session;
             if r.resume.is_none() || r.resume != *before {
                 self.begun.retain(|(agent, _)| *agent != r.agent);
+                self.on.retain(|(agent, _), _| *agent != r.agent);
             }
-            self.begun.extend(r.task.map(|id| (r.agent.clone(), id)));
-            self.restart(w, &r.agent, r.resume, r.raised, at_rest);
+            self.begun.extend(r.task.clone().map(|id| (r.agent.clone(), id)));
+            self.restart(w, &r.agent, r.resume, r.raised, at_rest, r.spot);
+            if let Some(id) = r.task.and_then(|id| id.parse().ok()) {
+                let begun = r.why.contains("goes on");
+                self.begin(&r.agent, id);
+                // It goes on with that one, else it is told to start it.
+                if let Some(uid) = self.tasks.get(&id).map(|t| t.uid).filter(|_| self.worktrees && !begun) {
+                    let seat = w.seats[&("T".to_string(), r.agent.clone())].clone();
+                    self.tell(&r.agent, &seat, id, uid);
+                }
+            }
         }
 
-        fn restart(&mut self, w: &mut World, agent: &str, session: Option<String>, raised: bool, at_rest: bool) {
+        fn restart(&mut self, w: &mut World, agent: &str, session: Option<String>, raised: bool, at_rest: bool, spot: Option<Spot>) {
             w.pids += 1;
-            w.seats.insert(("T".into(), agent.into()), Seat { pid: w.pids, conversation: session.clone(), session, at_rest, raised, ..Seat::default() });
+            self.fresh.insert(agent.into());
+            w.seats.insert(("T".into(), agent.into()), Seat { pid: w.pids, conversation: session.clone(), session, at_rest, raised, spot, ..Seat::default() });
+        }
+
+        /// Checks where the agents go and what they are told of, with the workspaces that were there before.
+        fn check_places(&mut self, w: &mut World, seats: &Seats, had: &HashSet<String>, restarts: &[Restart], real: &std::collections::BTreeMap<u32, Real>) {
+            let team = w.store.teams[0].clone();
+            let place = |id: &str| if team.worktrees || had.contains(id) { w.places.places.get(id).cloned().unwrap_or(Place::Off) } else { Place::Off };
+            // Begun in the team folder before it could have a folder of its own.
+            let begun = self.begun.clone();
+            let begun_there = |agent: &str, id: &str| team.worktrees && !had.contains(id) && (real[&id.parse().unwrap()].status == "in_progress" || begun.contains(&(agent.into(), id.into())));
+            let goes_to = |agent: &str, id: &str, spot: Option<&Spot>| match (place(id), spot) {
+                (Place::Ready(at), Some(spot)) if at == *spot => {}
+                (Place::Off, None) => {}
+                (_, Some(spot)) if spot.name == "in the team folder" && begun_there(agent, id) => {}
+                (place, spot) => panic!("#{id} is started in {spot:?}, not in {place:?}"),
+            };
+            for r in restarts {
+                match &r.task {
+                    Some(id) => goes_to(&r.agent, id, r.spot.as_ref()),
+                    None => assert_eq!(r.spot, None, "{}", r.why),
+                }
+                let seat = &seats[&("T".to_string(), r.agent.clone())];
+                let here = folder(&team, seat.spot.as_ref());
+                if folder(&team, r.spot.as_ref()) == here {
+                    continue;
+                }
+                for ((_, id), _) in self.on.iter().filter(|((agent, id), b)| *agent == r.agent && b.known && real.get(id).is_some_and(|t| t.status == "in_progress" && t.owner.is_some_and(|o| o == r.agent))) {
+                    let home = match place(&id.to_string()) {
+                        _ if team.worktrees && !had.contains(&id.to_string()) && here == team.working_dir() => Some(here.clone()),
+                        Place::Ready(at) => Some(at.cwd),
+                        Place::Off => Some(team.working_dir()),
+                        _ => None,
+                    };
+                    assert!(home.is_some_and(|home| home != here), "#{id} is under way in {here}: {}", r.why);
+                }
+            }
+            for ((_, agent), task, text) in std::mem::take(&mut w.planner.tells) {
+                let seat = seats[&("T".to_string(), agent.clone())].clone();
+                let Some(id) = task else {
+                    assert_eq!(agent, "T-lead");
+                    let Some((tasks, why)) = text.strip_prefix("[Crewloom] Not started: ").map(|t| t.split_once(". ").unwrap()) else { continue };
+                    for id in tasks.split('#').skip(1).map(|t| t.split_once(' ').unwrap().0.parse::<u32>().unwrap()) {
+                        let uid = real[&id].uid;
+                        let reopened = self.reopened.get(&uid).copied().unwrap_or_default();
+                        assert!(self.reported.insert((seat.pid, uid, reopened, why.into())), "#{id} reported twice: {why}");
+                    }
+                    continue;
+                };
+                assert!(seat.at_rest && restarts.iter().all(|r| r.agent != agent), "{agent} is not there to be told of #{id}");
+                let here = folder(&team, seat.spot.as_ref());
+                let there = matches!(place(&id), Place::Ready(at) if at.cwd == here) || begun_there(&agent, &id) && here == team.working_dir();
+                assert!(there, "{agent} was told of #{id} in {here}, which is in {:?}", place(&id));
+                let id = id.parse().unwrap();
+                self.tell(&agent, &seat, id, real[&id].uid);
+            }
         }
 
         /// One refresh of the app, checking each restart against what really happened. Returns (resumed, new) sessions.
@@ -2061,7 +2760,19 @@ mod tests {
             (0..rng.below(3)).for_each(|_| self.agent_event(w, rng));
             w.record_sessions();
             seats.iter_mut().for_each(|(k, s)| s.at_rest &= w.seats[k].at_rest);
-            let restarts = w.planner.decide(&mut w.store, &w.board, &seats);
+            let whole = w.board.valid(&w.store.teams[0]).is_some();
+            self.on.retain(|(agent, id), begun| {
+                begun.busy |= seats.get(&("T".to_string(), agent.clone())).is_some_and(|s| !s.at_rest);
+                let read = whole && real.get(id).is_some_and(|t| t.status == "in_progress" && t.owner == Some(if agent == "Dev" { "Dev" } else { "QA" }));
+                begun.known |= read && begun.busy;
+                begun.known || !read
+            });
+            if whole {
+                self.fresh.clear();
+                self.in_progress = real.iter().filter(|(_, t)| t.status == "in_progress").map(|(id, _)| *id).collect();
+            }
+            let had = w.places.has.clone();
+            let restarts = w.planner.decide(&mut w.store, &w.board, &seats, &mut w.places);
             let after = scans(w);
             assert!((0..2).all(|i| after[i] - before[i] <= 1), "{before:?} {after:?}");
             assert_eq!(after[displayed] - before[displayed], 1);
@@ -2073,6 +2784,7 @@ mod tests {
                 assert!(self.failed.get(&t.uid).is_some_and(|n| *n >= QA_LIMIT), "#{} did not fail twice in a row", raise.task);
                 assert!(raise.agent == "Dev" || team.members[1].model.is_empty(), "a pin was moved");
             }
+            self.check_places(w, &seats, &had, &restarts, &real);
             let mut restarted = HashSet::new();
             let mut counts = (0, 0);
             for r in restarts {
@@ -2082,7 +2794,7 @@ mod tests {
                 let task = r.task.as_ref().map(|id| &real[&id.parse::<u32>().unwrap()]);
                 let open = |t: &Real| t.status != "completed" && t.owner.is_none_or(|o| o == r.agent);
                 assert!(task.is_none_or(open), "#{:?} is not {}'s to go on with", r.task, r.agent);
-                let moved = r.raised != seat.raised;
+                let moved = r.raised != seat.raised || folder(&team, r.spot.as_ref()) != folder(&team, seat.spot.as_ref());
                 assert!(!r.raised || r.agent == "Dev" || team.members[1].model.is_empty(), "a pin is on the stronger model");
                 match (&r.resume, team.sessions) {
                     // Another model on the same session is the one reason to resume that.
@@ -2093,7 +2805,7 @@ mod tests {
                         let followed = t.follows.and_then(|id| real.get(&id)).filter(|_| policy == Adaptive);
                         let did = |t: &Real| self.completed.contains(&(t.uid, r.agent.clone(), session.clone()));
                         assert!(did(t) || followed.is_some_and(did), "{} is wrong of {session}", r.why);
-                        if policy == Fresh && team.escalate_to.is_empty() {
+                        if policy == Fresh && team.escalate_to.is_empty() && !self.worktrees {
                             let resumed = self.resumed.entry(t.uid).or_default();
                             *resumed += 1;
                             assert!(*resumed <= self.reopened[&t.uid], "{}: more often than it was reopened", r.why);
@@ -2116,12 +2828,25 @@ mod tests {
         /// Everybody comes to rest and nothing else happens: each event was good for one restart, and the agents are on
         /// the models they belong on.
         fn settle(&mut self, w: &mut World, displayed: usize) {
-            for round in 0..2 {
+            let mut acted: HashMap<String, usize> = HashMap::new();
+            // Turned off, an agent that comes back to the team folder is then where the rules without worktrees apply.
+            let limit = if self.worktrees && !w.store.teams[0].worktrees { 2 } else { 1 };
+            let rounds = if self.worktrees { PATIENCE as usize + 3 } else { 2 };
+            for round in 0..rounds {
                 w.seats.values_mut().for_each(|s| s.at_rest = true);
                 w.board.refresh(&w.store.teams, displayed, &w.seats, &HashMap::from([("T".into(), "ab12".into())]));
                 w.record_sessions();
-                let restarts = w.planner.decide(&mut w.store, &w.board, &w.seats.clone());
-                assert!(round == 0 || restarts.is_empty(), "restarted again: {restarts:?}");
+                let (seats, had, real) = (w.seats.clone(), w.places.has.clone(), self.tasks.clone());
+                let restarts = w.planner.decide(&mut w.store, &w.board, &seats, &mut w.places);
+                assert!(round == 0 || restarts.is_empty() || self.worktrees && round + 1 < rounds, "restarted again: {restarts:?}");
+                let told: Vec<String> = w.planner.tells.iter().filter(|(_, task, _)| task.is_some()).map(|((_, agent), ..)| agent.clone()).collect();
+                for agent in restarts.iter().map(|r| r.agent.clone()).chain(told) {
+                    let times = acted.entry(agent.clone()).or_default();
+                    *times += 1;
+                    assert!(*times <= limit, "{agent} got more than one restart or message: {restarts:?}");
+                }
+                self.on.values_mut().for_each(|b| b.known = b.busy);
+                self.check_places(w, &seats, &had, &restarts, &real);
                 for raise in std::mem::take(&mut w.planner.raises) {
                     let t = &self.tasks[&raise.task.parse::<u32>().unwrap()];
                     assert!(self.raised.insert((t.uid, t.subject.clone())), "#{} moved up twice", raise.task);
@@ -2136,6 +2861,17 @@ mod tests {
                 let up = |t: &&Task| w.store.check(&team.name, t).is_some_and(|c| c.escalated);
                 // Or already on it when the task failed, with another one to finish before it is that one's turn.
                 let due = |t: &&Task| w.store.check(&team.name, t).is_some_and(|c| c.failures >= QA_LIMIT);
+                // One that waits for a folder waits on the model it is on.
+                if self.worktrees {
+                    // Whatever can start has started.
+                    let free = |t: &&&Task| matches!(w.places.places.get(&t.id), Some(Place::Ready(_)) | None);
+                    let off = open.iter().any(|t| matches!(w.places.places.get(&t.id), Some(Place::Off)) || !w.places.has.contains(&t.id));
+                    let started = &w.planner.memory[&(team.name.clone(), m.name.clone())].started;
+                    let mine = open_tasks(&w.store, team, list, &m.name);
+                    let waits = mine.iter().any(|t| matches!(w.places.places.get(&t.id), Some(Place::Preparing)));
+                    assert!(off || waits || !started.is_empty() || !mine.iter().any(|t| free(&t)), "{} is left without {mine:?}", m.name);
+                    continue;
+                }
                 // Adaptive changes the model with the next task only.
                 assert!(!seat.raised || open.iter().any(|t| up(t) || due(t)) || team.sessions == Adaptive && open.iter().all(|t| t.owner.is_none()), "{} is on the stronger model for nothing", m.name);
                 let own: Vec<&Task> = open.iter().copied().filter(|t| t.owner.is_some()).collect();
@@ -2171,20 +2907,24 @@ mod tests {
     }
 
     /// Returns how many sessions were resumed, how many were new, and how many tasks moved to the stronger model.
-    fn sequences(policy: SessionPolicy, escalate_to: &str) -> (usize, usize, usize) {
+    fn sequences(policy: SessionPolicy, escalate_to: &str, worktrees: bool) -> (usize, usize, usize) {
         let (mut resumed, mut new, mut raised) = (0, 0, 0);
         for seed in 0..1000 {
             let mut rng = Rng(seed);
-            let mut w = World::new(&format!("sequences-{}-{escalate_to}", policy.label()));
+            let mut w = World::new(&format!("sequences-{}-{escalate_to}-{worktrees}", policy.label()));
             let team = &mut w.store.teams[0];
+            team.worktrees = worktrees;
             (team.sessions, team.escalate_to, team.lead_model) = (policy, escalate_to.into(), "sonnet".into());
             if seed % 2 == 1 {
                 team.members[1].model = "haiku".into();
             }
             w.lists.put(&w.store.teams[1], 1, "of the other team", "pending", None);
             w.seats.values_mut().for_each(|s| s.session = None);
-            let (mut truth, mut displayed) = (Truth::default(), 0);
+            let (mut truth, mut displayed) = (Truth { worktrees, ..Truth::default() }, 0);
             for _ in 0..150 {
+                if worktrees && rng.below(4) == 0 {
+                    truth.place_event(&mut w, &mut rng);
+                }
                 match rng.below(10) {
                     0..4 => truth.agent_event(&mut w, &mut rng),
                     4..6 => truth.other_event(&mut w, &mut rng, &mut displayed),
@@ -2192,7 +2932,7 @@ mod tests {
                         let (r, n) = truth.refresh(&mut w, &mut rng, displayed);
                         resumed += r;
                         new += n;
-                        if w.judged() && rng.below(8) == 0 {
+                        if (w.judged() || worktrees) && rng.below(8) == 0 {
                             truth.settle(&mut w, displayed);
                         }
                     }
@@ -2206,32 +2946,50 @@ mod tests {
     // One test for each, so that they run side by side.
     #[test]
     fn a_thousand_scripted_sequences_with_escalation() {
-        let (resumed, new, raised) = sequences(Fresh, "opus");
+        let (resumed, new, raised) = sequences(Fresh, "opus", false);
         assert!(resumed > 500 && new > 1000 && raised > 100, "{resumed} resumed, {new} new sessions, {raised} moved up");
     }
 
     #[test]
     fn a_thousand_scripted_sequences_with_persistent_sessions() {
-        let (resumed, _, raised) = sequences(Persistent, "opus");
+        let (resumed, _, raised) = sequences(Persistent, "opus", false);
         assert!(resumed > 100 && raised > 100, "{resumed} resumed, {raised} moved up");
-        assert_eq!(sequences(Persistent, ""), (0, 0, 0), "without escalation nothing restarts");
+        assert_eq!(sequences(Persistent, "", false), (0, 0, 0), "without escalation nothing restarts");
     }
 
     #[test]
     fn a_thousand_scripted_sequences_with_adaptive_sessions() {
-        let (resumed, new, raised) = sequences(Adaptive, "opus");
+        let (resumed, new, raised) = sequences(Adaptive, "opus", false);
         assert!(resumed > 50 && new > 1000 && raised > 100, "{resumed} resumed, {new} new sessions, {raised} moved up");
     }
 
     #[test]
     fn a_thousand_scripted_sequences_with_adaptive_sessions_and_no_escalation() {
-        let (resumed, new, raised) = sequences(Adaptive, "");
+        let (resumed, new, raised) = sequences(Adaptive, "", false);
         assert!(resumed > 50 && new > 1000 && raised == 0, "{resumed} resumed, {new} new sessions");
     }
 
     #[test]
+    fn a_thousand_scripted_sequences_with_worktrees() {
+        let (resumed, new, _) = sequences(Fresh, "", true);
+        assert!(resumed > 500 && new > 1000, "{resumed} resumed, {new} new sessions");
+    }
+
+    #[test]
+    fn a_thousand_scripted_sequences_with_worktrees_and_persistent_sessions() {
+        let (resumed, _, raised) = sequences(Persistent, "opus", true);
+        assert!(resumed > 200 && raised > 50, "{resumed} resumed, {raised} moved up");
+    }
+
+    #[test]
+    fn a_thousand_scripted_sequences_with_worktrees_and_adaptive_sessions() {
+        let (resumed, new, raised) = sequences(Adaptive, "opus", true);
+        assert!(resumed > 100 && new > 500 && raised > 50, "{resumed} resumed, {new} new sessions, {raised} moved up");
+    }
+
+    #[test]
     fn a_thousand_scripted_sequences_resume_no_wrong_session() {
-        let (resumed, new, _) = sequences(Fresh, "");
+        let (resumed, new, _) = sequences(Fresh, "", false);
         // The sequences do reach what they check.
         assert!(resumed > 500 && new > 1000, "{resumed} resumed, {new} new sessions");
     }

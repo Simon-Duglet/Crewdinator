@@ -1,5 +1,6 @@
 use crate::chat_log::Log;
 use crate::handoff::{self, Asked, Attempt, Outcome, SendState};
+use crate::worktree::Spot;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -328,8 +329,10 @@ pub struct Agent {
     fake: bool,
     /// Started on the team's stronger model instead of its own.
     pub raised: bool,
-    /// The task it was restarted for, and what it was told of it.
+    /// The task it was given last, and what it was told of it.
     pub given: Option<(String, String)>,
+    /// The folder it was started in for a task; None = the team folder.
+    pub spot: Option<Spot>,
 }
 
 impl Agent {
@@ -388,7 +391,8 @@ impl Agent {
         }
         #[cfg(test)]
         if STARTED.with_borrow_mut(|s| s.as_mut().map(|s| s.push(cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()))).is_some() {
-            let agent = Self::fake(u32::MAX - next_launch(), launch.name);
+            let mut agent = Self::fake(u32::MAX - next_launch(), launch.name);
+            agent.cwd = launch.cwd.into();
             return Ok(match launch.resume {
                 Some(id) => agent.resuming(id),
                 None => agent,
@@ -459,6 +463,7 @@ impl Agent {
             fake: false,
             raised: false,
             given: None,
+            spot: None,
         })
     }
 
@@ -484,6 +489,7 @@ impl Agent {
             fake: true,
             raised: false,
             given: None,
+            spot: None,
         }
     }
 
@@ -623,6 +629,11 @@ impl Agent {
     /// Takes the PushNotification messages this agent sent since the last call.
     pub fn take_notifications(&self) -> Vec<String> {
         std::mem::take(&mut self.shared.lock().unwrap().notifications)
+    }
+
+    /// Has the app notify the user, as if the agent had asked for it.
+    pub fn notify(&self, text: String) {
+        self.shared.lock().unwrap().notifications.push(text);
     }
 
     /// The questions waiting for the user; each comes back with `new` set exactly once.

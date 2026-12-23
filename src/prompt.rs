@@ -1,4 +1,5 @@
 use crate::team::{Member, SessionPolicy, Team};
+use crate::worktree::Spot;
 use std::fmt::Write;
 
 /// Tells an agent which secrets the team has and how to fetch them; empty when it has none.
@@ -51,8 +52,9 @@ pub fn render(team: &Team) -> String {
 }
 
 /// The system prompt of one teammate the app runs as its own session.
-/// `tag` is appended to every session name (`<name>-<tag>`) so names stay unique on the machine.
-pub fn render_member(team: &Team, me: &Member, tag: &str) -> String {
+/// `tag` is appended to every session name (`<name>-<tag>`) so names stay unique on the machine. `spot`: the folder it is
+/// started in, if that is for a task.
+pub fn render_member(team: &Team, me: &Member, tag: &str, spot: Option<&Spot>) -> String {
     let mut out = format!("# Agent team: {}\n\n", team.name);
     if !team.rules.trim().is_empty() {
         let _ = write!(out, "## Team rules\n{}\n\n", team.rules.trim());
@@ -66,10 +68,15 @@ pub fn render_member(team: &Team, me: &Member, tag: &str) -> String {
     out.push_str(
         "\n## Shared task list\n\
          The team shares one task list, which the user watches. When you start a task, TaskUpdate it to \
-         `in_progress` with `owner` set to your name; mark it `completed` when it is done. Check TaskList for \
-         unblocked tasks that are yours.\n",
+         `in_progress` with `owner` set to your name; mark it `completed` when it is done. ",
     );
-    out.push_str(verdict_section(team));
+    let worktrees = team.worktrees || spot.is_some();
+    out.push_str(if worktrees {
+        "The app starts you on your tasks, one at a time: do not take one from the list yourself.\n"
+    } else {
+        "Check TaskList for unblocked tasks that are yours.\n"
+    });
+    out.push_str(verdict_section(team, worktrees));
     out.push_str(
         "\n## Your teammates\n\
          Each teammate is a separate Claude Code session on this machine. Reach one with the SendMessage tool, \
@@ -86,7 +93,7 @@ pub fn render_member(team: &Team, me: &Member, tag: &str) -> String {
         }
         out.push('\n');
     }
-    out += &crate::worktree::member_section(team);
+    out += &crate::worktree::member_section(team, spot);
     out
 }
 
@@ -104,10 +111,20 @@ pub fn render_lead(team: &Team, tag: &str) -> String {
          Do not do a teammate's work yourself and do not spawn subagents or teammates for it.\n\n\
          ## Shared task list\n\
          The whole team shares one task list. Plan with it: TaskCreate one task per piece of work, with `owner` set \
-         to the teammate who does it and `blockedBy` for ordering (QA after the developer), then give the teammate \
-         the task id when you hand it over. Keep the list true: it is what the user watches.\n\n",
+         to the teammate who does it and `blockedBy` for ordering (QA after the developer)",
     );
-    out.push_str(sessions_section(team.sessions));
+    // With worktrees the app does that.
+    out.push_str(if team.worktrees { "" } else { ", then give the teammate the task id when you hand it over" });
+    out.push_str(". Keep the list true: it is what the user watches.\n\n");
+    out.push_str(if team.worktrees { worktree_sessions_section(team.sessions) } else { sessions_section(team.sessions) });
+    if team.worktrees {
+        out.push_str(
+            "When you do message a teammate, for example to answer a question, the app may just be restarting it, which \
+             takes a few seconds: if SendMessage says the teammate is not reachable, call ListAgents and send it again \
+             only once it lists the teammate's exact name. If it does not, end your turn: the app tells you when the \
+             teammate is ready.\n\n",
+        );
+    }
     out.push_str(
         "## Notifications\n\
          When an event matches a notification rule in the team rules (for example \"notify me when a PR is \
@@ -174,8 +191,42 @@ fn sessions_section(policy: SessionPolicy) -> &'static str {
     }
 }
 
-/// How a member records what it found of another's task; empty when nothing depends on it.
-fn verdict_section(team: &Team) -> &'static str {
+/// The same with worktrees, where the app itself starts a teammate on a new or reopened task.
+fn worktree_sessions_section(policy: SessionPolicy) -> &'static str {
+    match policy {
+        SessionPolicy::Fresh => {
+            "Each teammate starts a new session after it completes a task, so it does not remember earlier tasks. For a \
+             change to work a teammate already completed, do not create a new task: reopen that same task (TaskUpdate its \
+             status back to `pending` and add what to change to its description) and end your turn. The app puts the \
+             teammate back on the session that completed the task, so it keeps that context, and points it at the task. "
+        }
+        SessionPolicy::Persistent => {
+            "Each teammate keeps its session from task to task, so it remembers its earlier work until the user gives it a \
+             new session. For a change to work a teammate already completed, do not create a new task: reopen that same \
+             task (TaskUpdate its status back to `pending` and add what to change to its description) and end your turn. \
+             The app points the teammate at it. "
+        }
+        SessionPolicy::Adaptive => {
+            "The app picks the session for each teammate's next task from the task list. For a reopened task, and for one \
+             that is linked to a task the same teammate completed, it is the session that did the earlier work, so the \
+             teammate remembers it. For any other task it is a new session, which remembers nothing. For a change to work a \
+             teammate already completed, do not create a new task: reopen that same task (TaskUpdate its status back to \
+             `pending` and add what to change to its description) and end your turn. For new work that builds on a completed \
+             task, give it to the same teammate and link it, with TaskCreate or TaskUpdate metadata `{\"follows\": \
+             \"<task id>\"}`. Set the link before the task has an owner, or in the same call: the app picks the session as \
+             soon as it has one. Do not link work that is only about the same project. "
+        }
+    }
+}
+
+/// How a member records what it found of another's task; empty when nothing depends on it. With worktrees, the note of
+/// its folder says on which task and how.
+fn verdict_section(team: &Team, worktrees: bool) -> &'static str {
+    if worktrees {
+        return "When you check a task that another agent did, record your verdict before you report the result, once for \
+                each time you checked it, and only for a result you saw. When the check itself could not run (the \
+                network, the build machine, a tool error), record nothing and report that instead.\n";
+    }
     if team.sessions != SessionPolicy::Adaptive && team.escalate_to.trim().is_empty() {
         return "";
     }
@@ -239,7 +290,7 @@ mod tests {
         team.members.push(Member::new("Alice", Role::Developer));
         team.members.push(Member::new("Bob", Role::Qa));
 
-        let text = render_member(&team, &team.members[0], "");
+        let text = render_member(&team, &team.members[0], "", None);
         assert!(text.contains("You are **Alice**, the Developer"));
         assert!(text.contains("Never create PRs."));
         assert!(text.contains("- **Bob**: QA"));
@@ -264,7 +315,7 @@ mod tests {
         // As in the version before the session policies, to the letter.
         let fresh = "Keep the list true: it is what the user watches.\n\nEach teammate starts a new session after it completes a task, so it does not remember earlier tasks. For a change to work a teammate already completed, do not create a new task: reopen that same task first (TaskUpdate its status back to `pending` and add what to change to its description), then message the teammate. The app puts the teammate back on the session that completed the task, so it keeps that context, and points it at the task. The restart takes a few seconds: if SendMessage says the teammate is not reachable, call ListAgents and send it again only once it lists the teammate's exact name. If it does not, end your turn: the app tells you when the teammate is ready.\n\n## Notifications\nWhen an event";
         assert!(lead.contains(fresh), "{lead}");
-        let members: Vec<String> = team.members.iter().map(|m| render_member(&team, m, "x1")).collect();
+        let members: Vec<String> = team.members.iter().map(|m| render_member(&team, m, "x1", None)).collect();
         for text in members.iter().chain([&lead]) {
             assert!(!text.contains("metadata") && !text.contains("follows"), "{text}");
         }
@@ -276,7 +327,7 @@ mod tests {
         let mut team = Team::new("T");
         team.members.extend([Member::new("Alice", Role::Developer), Member::new("Bob", Role::Qa)]);
         let verdict = r#"`{"qa": "pass"}` or `{"qa": "fail"}`"#;
-        let texts = |team: &Team| (render_lead(team, ""), render_member(team, &team.members[1], ""));
+        let texts = |team: &Team| (render_lead(team, ""), render_member(team, &team.members[1], "", None));
         team.sessions = SessionPolicy::Persistent;
         let (lead, qa) = texts(&team);
         assert!(lead.contains("keeps its session from task to task") && lead.contains("reopen that same task first") && !lead.contains("starts a new session after"));
@@ -313,7 +364,7 @@ mod tests {
     #[test]
     fn full_role_text_is_only_in_the_lead_prompt_and_its_owners() {
         let (team, nouns) = ten_role_team();
-        let members: Vec<String> = team.members.iter().map(|m| render_member(&team, m, "x1")).collect();
+        let members: Vec<String> = team.members.iter().map(|m| render_member(&team, m, "x1", None)).collect();
         for (i, noun) in nouns.iter().enumerate() {
             let prompt = &team.roles[i].prompt;
             for lead in [render_lead(&team, "x1"), render(&team)] {
@@ -339,7 +390,7 @@ mod tests {
         let (team, _) = ten_role_team();
         // Before summaries, a member's prompt gave each peer's full prompt after its role.
         let old_member = |me: &Member| {
-            let mut text = render_member(&team, me, "x1");
+            let mut text = render_member(&team, me, "x1", None);
             for m in team.members.iter().filter(|m| m.name != me.name) {
                 let start = format!("- **{}-x1**: {}", m.name, m.role_label());
                 let summary = m.role_summary(&team.roles);
@@ -351,7 +402,7 @@ mod tests {
         };
         let lead = render_lead(&team, "x1").chars().count();
         let old = lead + team.members.iter().map(|m| old_member(m).chars().count()).sum::<usize>();
-        let new = lead + team.members.iter().map(|m| render_member(&team, m, "x1").chars().count()).sum::<usize>();
+        let new = lead + team.members.iter().map(|m| render_member(&team, m, "x1", None).chars().count()).sum::<usize>();
         println!("eleven complete prompts: {old} characters before, {new} now ({:.1}% fewer)", 100.0 * (old - new) as f64 / old as f64);
         assert!(new * 2 <= old, "{old} -> {new}");
     }
@@ -362,13 +413,13 @@ mod tests {
         team.members.push(Member::new("Alice", Role::Developer));
         let mut bob = Member { override_prompt: true, instructions: "Test on Windows only.".into(), ..Member::new("Bob", Role::Qa) };
         team.members.push(bob.clone());
-        let text = render_member(&team, &team.members[0], "");
+        let text = render_member(&team, &team.members[0], "", None);
         assert!(text.contains("- **Bob**: QA\n") && !text.contains("Windows"));
         bob.summary = " Tests on Windows. ".into();
         team.members[1] = bob;
-        assert!(render_member(&team, &team.members[0], "").contains("- **Bob**: QA. Tests on Windows.\n"));
-        assert!(render_member(&team, &team.members[1], "").contains("the QA of this team. Test on Windows only."));
-        assert!(render_member(&team, &team.members[1], "").contains(&format!("- **Alice**: Developer. {}\n", Role::Developer.default_summary())));
+        assert!(render_member(&team, &team.members[0], "", None).contains("- **Bob**: QA. Tests on Windows.\n"));
+        assert!(render_member(&team, &team.members[1], "", None).contains("the QA of this team. Test on Windows only."));
+        assert!(render_member(&team, &team.members[1], "", None).contains(&format!("- **Alice**: Developer. {}\n", Role::Developer.default_summary())));
         assert!(render_lead(&team, "").contains("- **Bob**: QA. Test on Windows only.\n"));
     }
 
@@ -402,7 +453,7 @@ mod tests {
         team.members.push(Member::new("Alice", Role::Developer));
         assert!(!render_lead(&team, "").contains("## Secrets"));
         team.secrets = vec!["GITHUB_TOKEN".into(), "DB_PASS".into()];
-        for text in [render(&team), render_lead(&team, "x"), render_member(&team, &team.members[0], "x")] {
+        for text in [render(&team), render_lead(&team, "x"), render_member(&team, &team.members[0], "x", None)] {
             assert!(text.contains("## Secrets") && text.contains("`GITHUB_TOKEN`, `DB_PASS`"));
             assert!(text.contains(" secret get <name>`") && text.contains("Never write a secret's value"));
         }
@@ -425,7 +476,7 @@ mod tests {
         assert!(master.contains("call `remote_teams`") && master.contains("`start_remote_team`") && master.contains("`message_remote_lead`"));
         assert!(master.contains("started by hand"));
         assert!(!worker.contains("remote_teams") && !worker.contains("start_remote_team"));
-        assert!(!render_member(&team, &team.members[0], "").contains("Remote queue"));
+        assert!(!render_member(&team, &team.members[0], "", None).contains("Remote queue"));
     }
 
     #[test]

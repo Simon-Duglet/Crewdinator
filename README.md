@@ -118,6 +118,39 @@ its chat stays, with **Start again** on the same session and **New session**.
 A task is recognized by its number and subject together, so one that was renamed, or a new one with an old number, does
 not bring a session back.
 
+### Git worktrees
+
+With **Give each task its own Git worktree** in the **Design** tab, developers do not see each other's unfinished edits
+and QA checks exactly what was finished. The team's directory must be in a Git repository with a commit. Off by default.
+
+- **Lead**: creates the tasks, stays in the team's directory, and merges the branches there. The app never merges.
+- **Developers**: each task gets a branch, `crewloom/task-<number>-<subject>`, and a folder of its own, made at the
+  commit the team's directory is at. A reopened task goes on in its own branch and folder, and so does one that the lead
+  linked to an earlier task.
+- **QA and reviewers**: their task gets a checkout of the commit that the task they check was completed at. After a
+  rework they get the new commit, and the card marks the earlier verdict as out of date.
+
+The app starts the agents on their tasks, each in the task's folder and with the session the policy asks for. So
+**Start team** puts them to work on every open task of theirs that waits on no other. The folders are in
+`~/.crewloom/worktrees/<team id>/`, and a task's card shows its branch, commit, folder and verdicts.
+
+**When a task is paused**, its card says why, and the agent takes its next task meanwhile. The lead is told once if
+someone has to act, and you are notified of a failed setup.
+
+- The worktree could not be set up: **Try again**, or **Use the team folder instead** for that task.
+- The finished work has uncommitted files: **Ask … to commit**, or **Review the last commit anyway**.
+
+**Cleanup** is yours: the **Design** tab lists every folder with what is in it. **Remove the folder** keeps a branch that
+is not merged, and Git refuses while there are uncommitted changes. Files that Git ignores go with the folder. Nothing is
+removed by itself, not even with the team.
+
+**A worktree has only what is in Git.** Files such as `.env`, installed packages, build output and the files of
+submodules are not there: say in the team rules how to get them, for example "Run `npm ci` first in a new folder." The
+MCP servers and Claude Code settings of the team's directory do apply.
+
+You can turn it on or off while the team runs. Work under way stays where it is: a task begun in the team's directory is
+finished there, and one with a worktree keeps it until it is done, also when it is reopened.
+
 ### Escalation
 
 With **Escalate to** set in the **Design** tab, a task that failed QA twice in a row goes on with that stronger model.
@@ -125,13 +158,14 @@ This happens once per task, and the agent's next task gets its own model back. A
 it, and its chat says so.
 
 A failure is one that an agent recorded on another agent's completed task, with `{"qa": "fail"}` in the task's
-metadata; `{"qa": "pass"}` starts the count over. Agents are told to do so when the policy is Adaptive or escalation is
-on. Errors and stopped agents do not count. Changes to these settings reach the prompts at the next start.
+metadata; `{"qa": "pass"}` starts the count over. Agents are told to do so when the policy is Adaptive, or escalation or
+worktrees are on. Errors and stopped agents do not count. Changes to these settings reach the prompts at the next start.
 
 ### Usage
 
-A run goes from **Start team** to **Stop team**, or until the app exits. The **Usage** tab shows the run and the
-earlier ones: the cost by task, agent and role, with every session the agents went through, restarted ones included.
+A run goes from **Start team** to **Stop team**, or until the app exits; one in which nothing happened is not kept. The
+**Usage** tab shows the run and the earlier ones: the cost by task, agent and role, with every session the agents went
+through, restarted ones included.
 
 - An agent's turn counts for a task when it is the only one the agent had in progress, or completed, since its last
   turn. The lead's turns and unclear ones are under **Shared**, so the parts always add up to the total.
@@ -233,6 +267,7 @@ tab to turn this off for a team.
 |---|---|
 | `~/.crewloom/teams.json` | The teams, theme, layout, session history and QA results. |
 | `~/.crewloom/usage/<team id>.json` | What each team's sessions used: ids, names and numbers, no message or task text. |
+| `~/.crewloom/worktrees/<team id>/` | The Git worktrees of the team's tasks; `<team id>.json` next to it says what each is for. |
 | `~/.crewloom/remote/` | The remote queue, on a master. |
 | `~/.claude/tasks/crewloom-<team>/` | The team's shared task list, in Claude Code's own format. |
 | `~/.claude/projects/` | Claude Code's transcripts, which History reads. |

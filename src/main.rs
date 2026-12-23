@@ -342,7 +342,7 @@ impl Factory {
                 store,
                 tasks::Board::new(dirs::home_dir().expect("no home directory").join(".claude/tasks")),
                 ledger::Ledger::new(team::data_dir().join("usage")),
-                worktree::Workspaces::new(team::data_dir().join("worktrees")),
+                worktree::Workspaces::new(team::worktrees_dir()),
             )
         }
     }
@@ -424,12 +424,23 @@ impl Factory {
         self.run_routines();
         // A message may have started a turn since.
         seats.iter_mut().for_each(|(k, s)| s.at_rest &= self.running[k].at_rest());
-        let restarts = self.planner.decide(&mut self.store, &self.board, &seats);
+        let restarts = self.planner.decide(&mut self.store, &self.board, &seats, &mut self.workspaces);
         self.ledger.refresh(&self.store.teams, self.selected, &self.board, &self.running, Instant::now(), Agent::registered);
         self.planner.raises.drain(..).for_each(|r| self.ledger.escalated(r));
         for (key, text) in self.planner.notes.drain(..) {
             if let Some(agent) = self.running.get(&key) {
                 agent.note(text);
+            }
+        }
+        for (key, text) in self.planner.alerts.drain(..) {
+            if let Some(agent) = self.running.get(&key) {
+                agent.notify(text);
+            }
+        }
+        for (key, task, text) in self.planner.tells.drain(..) {
+            if let Some(agent) = self.running.get_mut(&key) {
+                agent.send(&text, &[]);
+                agent.given = task.map(|task| (task, text)).or(agent.given.take());
             }
         }
         for r in restarts {
@@ -447,7 +458,7 @@ impl Factory {
         self.planner.collect(&self.running);
         self.board.refresh(&self.store.teams, self.selected, &seats, &self.tags);
         self.record_sessions();
-        self.planner.record(&mut self.store, &self.board, &seats);
+        self.planner.record(&mut self.store, &self.board, &seats, &mut self.workspaces);
         self.ledger.refresh(&self.store.teams, self.selected, &self.board, &self.running, Instant::now(), Agent::registered);
         self.ledger.stop(team, &mut self.running);
     }
@@ -997,6 +1008,8 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
                 handoffs: &mut f.handoffs,
                 planner: &mut f.planner,
                 ledger: &mut f.ledger,
+                board: &f.board,
+                workspaces: &mut f.workspaces,
                 chat_with: &mut f.chat_with,
                 draft: &mut f.draft,
                 attachments: &mut f.attachments,
@@ -2027,6 +2040,8 @@ struct Chat<'a> {
     handoffs: &'a mut handoff::Handoffs,
     planner: &'a mut sessions::Planner,
     ledger: &'a mut ledger::Ledger,
+    board: &'a tasks::Board,
+    workspaces: &'a mut worktree::Workspaces,
     chat_with: &'a mut String,
     draft: &'a mut String,
     attachments: &'a mut Vec<std::path::PathBuf>,
@@ -2038,7 +2053,7 @@ struct Chat<'a> {
 const CHAT_INPUT_MAX_HEIGHT: f32 = 160.0;
 
 fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryView, past: &[PastSession], messages: &mut Vec<(String, String)>) {
-    let Chat { views, running, tags, handoffs, planner, ledger, chat_with, draft, attachments, stop } = chat;
+    let Chat { views, running, tags, handoffs, planner, ledger, board, workspaces, chat_with, draft, attachments, stop } = chat;
     let team_running = running.keys().any(|(t, _)| *t == team.name);
     ui.horizontal(|ui| {
         if team_running {
@@ -2084,7 +2099,7 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
         if let Some((summary, entries)) = history_view(ui, team, &key.1, past, hv, live_id) {
             let why = "Reopened from the history".into();
             let restart = sessions::Restart { team: team.name.clone(), agent: key.1.clone(), resume: Some(summary.id), raised: planner.raised(&key), why, ..Default::default() };
-            sessions::restart_by_hand(team, restart, Some(entries), running, tags, planner, ledger);
+            sessions::restart_by_hand(team, restart, Some(entries), running, tags, planner, ledger, board, workspaces);
             hv.open = false;
             hv.viewing = None;
         }
@@ -2187,7 +2202,7 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
         }
     });
     if let Some(r) = restart {
-        sessions::restart_by_hand(team, r, None, running, tags, planner, ledger);
+        sessions::restart_by_hand(team, r, None, running, tags, planner, ledger, board, workspaces);
     }
 }
 
@@ -2225,7 +2240,7 @@ fn start_again(team: &Team, name: &str, agent: &Agent, raised: bool) -> Vec<(&'s
     let mut ways = vec![("New session", "Start this agent without what it remembers. The chat stays here.", new_session(team, name, agent, raised))];
     if let Some(session) = agent.conversation() {
         let (task, prompt) = agent.given.clone().filter(|_| agent.context().is_none()).unzip();
-        let restart = sessions::Restart { team: team.name.clone(), agent: name.into(), resume: Some(session), raised, why: "Started again on the same session".into(), task, prompt };
+        let restart = sessions::Restart { team: team.name.clone(), agent: name.into(), resume: Some(session), raised, why: "Started again on the same session".into(), task, prompt, spot: None };
         ways.insert(0, ("Start again", "Start this agent on the same session, so it goes on where it left off", restart));
     }
     ways
@@ -2409,30 +2424,30 @@ fn start_team(team: &Team, running: &mut Running, tags: &mut HashMap<String, Str
     for name in names {
         let key = (team.name.clone(), name.clone());
         let start = sessions::Restart { agent: name, raised: planner.raised(&key), ..Default::default() };
-        if let Some(Ok(mut agent)) = start_seat(team, &tag, &start) {
-            agent.raised = start.raised;
+        if let Some(agent) = sessions::take_seat(team, &tag, start, Log::default()) {
             running.insert(key, agent);
         }
     }
     tags.insert(team.name.clone(), tag);
 }
 
-/// Starts the lead or a member as `start` says; None when the team has no such agent.
+/// Starts the lead or a member as `start` says; None when the team has no such agent. Whatever is the project's, such as
+/// its MCP servers, is that of the team folder, also for one that works in another.
 fn start_seat(team: &Team, tag: &str, start: &sessions::Restart) -> Option<std::io::Result<Agent>> {
     let name = start.agent.as_str();
     // The lead runs on the team's lead model; each member on its own pick, or the lead's when it has none.
-    let cwd = team.working_dir();
+    let dir = team.working_dir();
     let (model, effort, system_prompt, mcp_args) = if name == team.lead_name() {
         (team.lead_model.clone(), team.lead_effort.clone(), prompt::render_lead(team, tag), lead_mcp_args(team))
     } else {
         let m = team.members.iter().find(|m| m.name == name)?;
-        let mcp_args = team.role_of(m).and_then(|r| r.mcp_servers.as_ref()).map_or_else(Vec::new, |sel| mcp::launch_args(&mcp::available(&cwd), sel));
-        (team.runs_on(m, start.raised), team.effort_of(m), prompt::render_member(team, m, tag), mcp_args)
+        let mcp_args = team.role_of(m).and_then(|r| r.mcp_servers.as_ref()).map_or_else(Vec::new, |sel| mcp::launch_args(&mcp::available(&dir), sel));
+        (team.runs_on(m, start.raised), team.effort_of(m), prompt::render_member(team, m, tag, start.spot.as_ref()), mcp_args)
     };
     let session_name = prompt::tagged(name.trim(), tag);
     let launch = runner::Launch {
         name: &session_name,
-        cwd: &cwd,
+        cwd: start.spot.as_ref().map_or(&dir, |s| &s.cwd),
         model: &model,
         effort: &effort,
         permission_mode: &team.permission_mode,
@@ -2931,6 +2946,22 @@ mod tests {
     }
 
     #[test]
+    fn a_team_keeps_the_seat_of_an_agent_that_could_not_be_started() {
+        let lists = crate::tasks::tests::Lists::new("app-start-failed");
+        let mut f = app(&lists);
+        let team = &mut f.store.teams[0];
+        team.members.push(Member::new("Dev", Role::Developer));
+        // Nothing starts in a folder that is not there.
+        team.directory = lists.dir(team).join("missing").display().to_string();
+        super::start_team(&f.store.teams[0], &mut f.running, &mut f.tags, &f.planner);
+        for name in ["A-lead", "Dev"] {
+            let agent = &f.running[&("A".to_string(), name.to_string())];
+            let error = |e: &crate::runner::Entry| matches!(e, crate::runner::Entry::Error(text) if text.starts_with(&format!("{name} could not be started: ")));
+            assert!(agent.status() == crate::runner::Status::Exited && agent.log(|log| log.iter().any(error)), "{name}");
+        }
+    }
+
+    #[test]
     fn a_refresh_goes_through_the_planner() {
         let lists = crate::tasks::tests::Lists::new("app-planner");
         let mut f = app(&lists);
@@ -3384,6 +3415,8 @@ mod tests {
                     handoffs: &mut f.handoffs,
                     planner: &mut f.planner,
                     ledger: &mut f.ledger,
+                    board: &f.board,
+                    workspaces: &mut f.workspaces,
                     chat_with: &mut f.chat_with,
                     draft: &mut f.draft,
                     attachments: &mut f.attachments,

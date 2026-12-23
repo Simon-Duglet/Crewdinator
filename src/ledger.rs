@@ -238,6 +238,11 @@ impl Run {
         }
     }
 
+    /// Whether nothing happened in it that is worth a record.
+    fn is_empty(&self) -> bool {
+        self.spent.is_empty() && self.completed.is_empty() && self.gaps.is_empty() && self.escalations.is_empty()
+    }
+
     pub fn total(&self) -> Usage {
         self.spent.iter().fold(Usage::default(), |sum, s| sum.plus(s.usage))
     }
@@ -634,6 +639,7 @@ impl Ledger {
                 under_way = self.seats.values().any(|s| s.book == *id);
                 if !under_way {
                     run.end = End::Stopped;
+                    book.runs.pop_if(|r| r.is_empty());
                     book.dirty = true;
                 }
             }
@@ -668,6 +674,9 @@ fn load(dir: &std::path::Path, id: &str) -> Book {
         read => read.and_then(|text| Ok(serde_json::from_str::<Book>(&text)?)),
     };
     let mut book = read.unwrap_or_else(|e| Book { lost: Some(format!("{} ({e})", path.display())), in_the_way: true, dirty: true, ..Book::default() });
+    let runs = book.runs.len();
+    book.runs.retain(|r| r.end != End::UnderWay || !r.is_empty());
+    book.dirty |= book.runs.len() < runs;
     for run in book.runs.iter_mut().filter(|r| r.end == End::UnderWay) {
         run.end = End::Crashed;
         book.dirty = true;
@@ -1275,7 +1284,7 @@ pub mod tests {
     #[test]
     fn a_session_cut_off_in_its_first_turn_is_counted_whole_when_it_comes_back() {
         let answer = r#"{"type":"assistant","session_id":"d1","message":{"model":"claude-opus-5-6","content":[]}}"#;
-        for (how, before, gap) in [("stopped", 1, true), ("crashed", 1, false), ("restarted", 0, false)] {
+        for (how, before, gap) in [("stopped", 1, true), ("crashed", 0, false), ("restarted", 0, false)] {
             let mut w = World::new(&format!("first-{how}"));
             w.says("Dev", answer);
             w.refresh();
@@ -1296,6 +1305,29 @@ pub mod tests {
             assert!(runs.len() == before + 1 && near(runs[before].total().cost_usd, 5.0), "{how}: {runs:?}");
             assert!(runs[before].gaps.is_empty(), "{how}: {:?}", runs[before].gaps);
             assert_eq!(!runs[0].gaps.is_empty(), gap, "{how}");
+        }
+    }
+
+    #[test]
+    fn a_run_in_which_nothing_happened_is_not_kept() {
+        let mut w = World::new("empty");
+        w.says("Dev", &result("d1", 0.5, 0.5));
+        w.refresh();
+        w.ledger.stop(None, &mut w.running);
+        for how in ["stopped", "crashed"] {
+            w.start("Dev");
+            w.refresh();
+            assert_eq!(w.ledger.book(&w.teams[0]).unwrap().runs.len(), 2, "{how}: shown while it is under way");
+            if how == "stopped" {
+                w.ledger.stop(None, &mut w.running);
+            } else {
+                w.running.clear();
+                w.ledger = w.records.ledger();
+                w.refresh();
+            }
+            let runs = &w.ledger.book(&w.teams[0]).unwrap().runs;
+            assert!(runs.len() == 1 && near(runs[0].total().cost_usd, 0.5), "{how}: {runs:?}");
+            assert_eq!(w.records.read(&w.teams[0]).runs.len(), 1, "{how}");
         }
     }
 
