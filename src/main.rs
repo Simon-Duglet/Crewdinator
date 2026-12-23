@@ -548,9 +548,8 @@ fn ui_system(
     if let Some(target) = output.right_clicked.take() {
         f.menu_on = target;
     }
-    // A left click on a context menu item also lands on the node under it.
     if let Some(key) = output.clicked.take()
-        && !egui::Popup::is_any_open(&ctx)
+        && !click_on_ui(&ctx)
     {
         f.chat_with = key;
         f.view = View::Chat;
@@ -748,6 +747,12 @@ fn scene_id() -> egui::Id {
 /// handle reaches a few points into the scene, and windows float over it.
 fn press_on_ui(ctx: &egui::Context) -> bool {
     ctx.viewport(|v| v.hits.click.iter().chain(&v.hits.drag).any(|w| w.id != scene_id()))
+}
+
+/// Whether the click the scene reports went to egui instead: a click on a context menu item also lands on the node
+/// under it, and the scene cannot know yet who got a press that is released in the same frame.
+fn click_on_ui(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx) || ctx.input(|i| i.pointer.primary_pressed()) && press_on_ui(ctx)
 }
 
 fn legend(ctx: &egui::Context, rect: egui::Rect, empty: bool) {
@@ -3058,7 +3063,9 @@ mod tests {
         // Laid out as `ui_system` does it: the scene is what the details panel leaves free.
         let mut frame = |events| {
             let mut on_ui = None;
+            let mut click_on_ui = false;
             let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                click_on_ui = super::click_on_ui(ui.ctx());
                 let panel = egui::Panel::right("details").resizable(true).default_size(470.0).size_range(340.0..=760.0).show(ui, |ui| {
                     ui.allocate_rect(ui.available_rect_before_wrap(), egui::Sense::hover());
                 });
@@ -3071,16 +3078,20 @@ mod tests {
                 ui.interact(screen.with_max_x(edge), super::scene_id(), egui::Sense::click());
             });
             output.drop_without_applying_deltas();
-            (on_ui, edge)
+            (on_ui, click_on_ui, edge)
         };
         // Areas need a frame to learn their size before they are drawn in place.
         frame(vec![]);
-        let (_, edge) = frame(vec![]);
+        let (.., edge) = frame(vec![]);
         let mut press = |x, y| {
             let at = egui::pos2(x, y);
             frame(vec![egui::Event::PointerMoved(at)]);
-            let (on_ui, _) = frame(vec![Log::button(at, egui::PointerButton::Primary, true)]);
-            frame(vec![Log::button(at, egui::PointerButton::Primary, false)]);
+            let button = |pressed| Log::button(at, egui::PointerButton::Primary, pressed);
+            let (on_ui, ..) = frame(vec![button(true)]);
+            frame(vec![button(false)]);
+            // A quick click, both in one frame.
+            let (_, click_on_ui, _) = frame(vec![button(true), button(false)]);
+            assert_eq!(Some(click_on_ui), on_ui, "a click at {at}");
             on_ui.expect("a press")
         };
         for (x, y, on_ui, what) in [
