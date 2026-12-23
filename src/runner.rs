@@ -121,6 +121,8 @@ struct Shared {
     desktop: bool,
     thumbnail: Option<Arc<Thumbnail>>,
     entries: Log,
+    /// How many of them are from before the agent was started.
+    earlier: usize,
     status: Option<Status>,
     /// Messages this agent sent, and those Claude could not send, until the app routes them.
     outbox: (Vec<Attempt>, Vec<Attempt>),
@@ -579,9 +581,11 @@ impl Agent {
         self.shared.lock().unwrap().session_id.clone()
     }
 
-    /// The first message the agent got, typed or from a teammate, as (from, text); `from` is None for the user.
+    /// The first message of the session the agent was started on, typed or from a teammate, as (from, text); `from` is None
+    /// for the user. None on a resumed session, which had it before.
     pub fn first_message(&self) -> Option<(Option<String>, String)> {
-        self.shared.lock().unwrap().entries.iter().find_map(|e| match e {
+        let shared = self.shared.lock().unwrap();
+        shared.entries.iter().skip(shared.earlier).filter(|_| shared.resume.is_none()).find_map(|e| match e {
             Entry::User(t) => Some((None, t.clone())),
             Entry::Incoming { from, text } => Some((Some(from.clone()), text.clone())),
             _ => None,
@@ -592,6 +596,7 @@ impl Agent {
     pub fn preload(&self, mut earlier: Log) {
         handoff::unconfirm(&mut earlier, SESSION_ENDED);
         let mut shared = self.shared.lock().unwrap();
+        shared.earlier += earlier.len();
         let later = std::mem::take(&mut shared.entries);
         shared.entries = earlier.followed_by(later);
     }

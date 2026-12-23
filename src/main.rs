@@ -2913,6 +2913,32 @@ mod tests {
     }
 
     #[test]
+    fn a_session_is_listed_with_its_own_first_message() {
+        use crate::runner::{Agent, Entry};
+        let lists = crate::tasks::tests::Lists::new("app-preview");
+        let mut f = app(&lists);
+        let key = ("A".to_string(), f.store.teams[0].lead_name());
+        let init = |id: &str| serde_json::json!({ "type": "system", "subtype": "init", "session_id": id }).to_string();
+        let mut previews = |agent: Agent, said: Option<&str>| {
+            agent.preload([Entry::User("Of an earlier session".into())].into_iter().collect());
+            f.running.insert(key.clone(), agent);
+            f.record_sessions();
+            let agent = f.running.get_mut(&key).unwrap();
+            said.into_iter().for_each(|text| agent.send(text, &[]));
+            f.record_sessions();
+            f.store.history.iter().map(|h| format!("{}: {}", h.id, h.preview)).collect::<Vec<_>>()
+        };
+        let new = Agent::fake(56, "lead");
+        new.replay(Some(&init("s1")));
+        assert_eq!(previews(new, None), ["s1: "], "it has none yet");
+        let new = Agent::fake(57, "lead");
+        new.replay(Some(&init("s2")));
+        assert_eq!(previews(new, Some("Fix login")), ["s1: ", "s2: Fix login"]);
+        // Its transcript says what the first one was.
+        assert_eq!(previews(Agent::fake(58, "lead").resuming("s0"), Some("Go on")), ["s1: ", "s2: Fix login", "s0: "]);
+    }
+
+    #[test]
     fn a_team_that_is_stopped_keeps_what_its_agents_just_recorded() {
         let lists = crate::tasks::tests::Lists::new("app-stop-verdict");
         let mut f = app(&lists);
