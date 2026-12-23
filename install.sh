@@ -35,7 +35,8 @@ if [ -n "$missing_names" ]; then
 fi
 
 cargo install --path .
-bin="$(command -v crewloom || echo "$HOME/.cargo/bin/crewloom")"
+# Not `command -v crewloom`: the setup wizard's older copy in ~/.local/bin may come first on the PATH.
+bin="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/crewloom"
 apps="$HOME/.local/share/applications"
 icons="$HOME/.local/share/icons/hicolor/256x256/apps"
 mkdir -p "$apps" "$icons"
