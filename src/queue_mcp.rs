@@ -275,7 +275,7 @@ fn parse_response(raw: &[u8]) -> Result<(u16, String), String> {
 /// The `claude` flags that add this server to a lead's session, next to its other servers.
 /// `master`: the master team's lead, which also gets the worker-team tools.
 pub fn launch_args(url: &str, token: &str, machine: &str, master: bool) -> Vec<String> {
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "crewdinator".into());
+    let exe = crate::update::exe().map_or("crewdinator".into(), |p| p.display().to_string());
     let config = json!({ "mcpServers": { "crewdinator-queue": {
         "command": exe,
         "args": ["queue-mcp"],

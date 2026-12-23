@@ -35,6 +35,8 @@ if [ -n "$missing_names" ]; then
 fi
 
 cargo install --path .
+# An update that the app has downloaded would take the place of this build at its first start.
+rm -f "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}"/bin/.crewdinator-*
 # Not `command -v crewdinator`: the setup wizard's older copy in ~/.local/bin may come first on the PATH.
 bin="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/crewdinator"
 apps="$HOME/.local/share/applications"

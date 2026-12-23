@@ -42,6 +42,17 @@ The first start opens the **setup wizard**. It shows which steps are already don
 **Skip** closes it without installing anything. The wizard does not open by itself again; use **Setup…** in the top
 bar, or run `crewdinator setup`.
 
+### Updates
+
+The app asks GitHub for the latest release at the start and every 6 hours, with `curl`, and sends nothing about you or your
+teams. A new version is downloaded in the background, next to the program, and checked: it must have the checksum GitHub
+publishes for it and run on your system. It is installed at the next start, or right away with **Restart to update** in the
+top bar while no team runs. **What's new** next to it opens the release's page.
+
+Untick **Keep Crewdinator up to date** in **Setup…** to only be told about new versions and update with a click. Where the
+app cannot replace itself, for example in a folder you may not write to, the top bar has a link to the download instead.
+Version 1.0.0 and older do not have this: get the next one by hand.
+
 On Windows, `claude` must be the native install (`claude.exe`): the app cannot start the npm package's `claude.cmd`.
 
 Bevy needs a GPU through Vulkan. In a display without one (a nested Xephyr desktop, for instance), run it on
@@ -336,12 +347,17 @@ The setup wizard adds the Start Menu shortcut. To check the Windows build from L
 ### After a change
 
 The menu entry, the `crewdinator` command and the mod's hook all run the installed binary, not `target/`. Install again
-and restart the app, or you are still running the old code.
+and restart the app, or you are still running the old code. Untick **Keep Crewdinator up to date** in **Setup…** while you
+work on a version older than the latest release, or the app replaces your build with that.
 
 ### Publish a release
 
 Bump `version` in `Cargo.toml` and `Cargo.lock`, push to `master`, then start **Actions → Build → Run workflow**. It
 builds both binaries and publishes them as release `v<version>`. It stops right away if that release already exists.
+
+Installed apps then update themselves to it, so keep what they rely on: the version as three numbers, the names of the two
+files, and `crewdinator version`, which must print `crewdinator <version>`. A release that is deleted and built again under the same
+version does not reach apps that already have it: bump the version instead.
 
 ## Coming from Crewloom or Claude Factory
 

@@ -115,7 +115,7 @@ pub fn fetch(store: &dyn SecretStore, team: &Team, name: &str) -> Result<String,
 
 /// How agents call this binary; its full path, so it works without it being on PATH.
 pub fn command() -> String {
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "crewdinator".into());
+    let exe = crate::update::exe().map_or("crewdinator".into(), |p| p.display().to_string());
     if exe.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c)) { exe } else { format!("'{}'", exe.replace('\'', r"'\''")) }
 }
 

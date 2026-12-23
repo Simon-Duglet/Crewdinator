@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 /// `Command::new` that, on Windows, opens no console window for a console program started from this GUI app.
-pub fn command(program: &str) -> Command {
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(program);
     #[cfg(windows)]

@@ -455,6 +455,9 @@ pub struct Store {
     /// Live thumbnails of the agents' nested desktops in the agent list; off means no screenshots at all.
     #[serde(default = "yes")]
     pub desktop_preview: bool,
+    /// Download new versions of the app without being asked; they are installed at the next start.
+    #[serde(default = "yes")]
+    pub auto_update: bool,
     /// Sessions the app ran, so the History view can list them by team and agent.
     #[serde(default)]
     pub history: Vec<PastSession>,
@@ -536,7 +539,7 @@ pub struct Checked {
 
 impl Default for Store {
     fn default() -> Self {
-        Self { teams: Vec::new(), desktop_preview: true, history: Vec::new(), checked: Vec::new(), theme: Default::default(), layout: Layout::default() }
+        Self { teams: Vec::new(), desktop_preview: true, auto_update: true, history: Vec::new(), checked: Vec::new(), theme: Default::default(), layout: Layout::default() }
     }
 }
 

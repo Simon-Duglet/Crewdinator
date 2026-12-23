@@ -24,6 +24,8 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 # Already in the tree; local time everywhere, plus process groups, signals and PR_SET_PDEATHSIG on Unix.
 libc = "0.2"
+# Already in keyring's tree on Linux; checks a downloaded update against its published checksum.
+sha2 = "0.10"
 # Team secrets live in the OS keychain: Secret Service on Linux (libdbus, already on every desktop), Keychain on macOS,
 # Credential Manager on Windows.
 keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust", "apple-native", "windows-native"] }

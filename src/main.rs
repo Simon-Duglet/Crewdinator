@@ -25,6 +25,7 @@ mod setup;
 mod tasks;
 mod team;
 mod theme;
+mod update;
 mod usage;
 mod usage_view;
 mod wizard;
@@ -73,6 +74,12 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("secret") {
         std::process::exit(secrets::cli(&std::env::args().skip(2).collect::<Vec<_>>()));
     }
+    // An update is asked for it before it is installed: later versions must keep it.
+    if let Some("version" | "--version" | "-V") = std::env::args().nth(1).as_deref() {
+        println!("crewdinator {}", update::VERSION);
+        return;
+    }
+    update::apply();
     wizard::extend_path();
     let migrated = match setup::migrate_from_legacy() {
         Ok(migrated) => migrated,
@@ -88,6 +95,7 @@ fn main() {
     let open_setup = std::env::args().nth(1).as_deref() == Some("setup") || wizard::first_run() || migrated.is_some() && !wizard::is_installed();
     let factory = Factory::new(open_setup, migrated);
     usage::start();
+    update::start();
     let tick = UpdateMode::reactive_low_power(std::time::Duration::from_millis(100));
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -112,10 +120,18 @@ fn main() {
         // A new texture, such as one with letters not used before, is drawn in the frame it is made, not in the next one.
         .configure_sets(PostUpdate, EguiPostUpdateSet::PostProcessOutput.before(bevy::asset::AssetEventSystems))
         .add_systems(EguiPrimaryContextPass, ui_system)
-        .add_systems(Update, set_window_icon)
+        .add_systems(Update, (set_window_icon, close_to_restart))
         .add_systems(Last, redraw_resized)
         .add_systems(Last, (stop_agents_on_exit, save_on_exit).chain().after(bevy::window::ExitSystems))
         .run();
+    update::finish();
+}
+
+/// Closes the app as its window does when it is to start again as a new version.
+fn close_to_restart(mut exit: MessageWriter<AppExit>) {
+    if update::restarting() {
+        exit.write(AppExit::Success);
+    }
 }
 
 /// Stops every team when the app exits, so that what the agents did and used last is on record.
@@ -516,7 +532,7 @@ fn ui_system(mut contexts: EguiContexts, mut factory: ResMut<Factory>, mut clear
     let mut root = egui::Ui::new(ctx.clone(), "root".into(), UiBuilder::new().layer_id(LayerId::background()).max_rect(ctx.viewport_rect()));
     shell(&mut root, f, remotes.as_ref());
     if let Some(w) = &mut f.wizard
-        && !w.show(&ctx)
+        && !w.show(&ctx, &mut f.store.auto_update)
     {
         f.wizard = None;
         f.installed = setup::is_installed();
@@ -589,6 +605,9 @@ fn top_bar(ui: &mut egui::Ui, f: &mut Factory) {
             if ui.button("Setup…").on_hover_text("Install Claude Code, the app, its menu entry and the programs it uses").clicked() {
                 f.wizard = Some(wizard::Wizard::new());
             }
+            if let Some(update) = update::latest() {
+                update_notice(ui, f, &update);
+            }
             // Once it is set up there is nothing left to do here.
             if !f.installed
                 && ui
@@ -619,6 +638,35 @@ fn top_bar(ui: &mut egui::Ui, f: &mut Factory) {
             });
         });
     });
+}
+
+/// Tells of a newer version of the app, with what there is to do about it.
+fn update_notice(ui: &mut egui::Ui, f: &Factory, update::Update { version, step, .. }: &update::Update) {
+    match step {
+        update::Step::Found if f.store.auto_update => update::download(),
+        update::Step::Found => {
+            let text = format!("You have {}. Downloads the new version, which is installed at the next start.", update::VERSION);
+            if ui.add(theme::primary(ui, &format!("Update to {version}"))).on_hover_text(text).clicked() {
+                update::download();
+            }
+        }
+        update::Step::Downloading => _ = ui.label(theme::small(ui, format!("Downloading {version}…"))),
+        update::Step::Ready => {
+            let button = ui.add_enabled(f.running.is_empty(), theme::primary(ui, &format!("Restart to update to {version}")));
+            let button = button.on_hover_text(format!("You have {}. The new version is downloaded, and also installed when you next start the app.", update::VERSION));
+            if button.on_disabled_hover_text("Restarting would stop the team that is running. The new version is also installed when you next start the app.").clicked() {
+                update::restart();
+            }
+        }
+        update::Step::Failed(why) | update::Step::Manual(why) => {
+            if ui.button(format!("Get {version}")).on_hover_text(format!("You have {}. The app could not install the new version itself: {why}\nOpens its download page.", update::VERSION)).clicked() {
+                os::open_url(&update::page(version));
+            }
+        }
+    }
+    if ui.link("What's new").clicked() {
+        os::open_url(&update::page(version));
+    }
 }
 
 /// The teams, the pages of the selected one, and the user's plan limits.

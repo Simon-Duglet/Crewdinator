@@ -2052,6 +2052,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "sha2",
  "skrifa 0.44.0",
  "tungstenite",
  "windows-sys 0.61.2",

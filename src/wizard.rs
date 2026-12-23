@@ -3,7 +3,7 @@
 //! Each step shows whether it is already done and is only run if ticked.
 
 use crate::theme::{self, NodeState};
-use crate::{setup, state_color, team};
+use crate::{setup, state_color, team, update};
 use bevy_egui::egui;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -113,7 +113,7 @@ fn local_bin() -> PathBuf {
 pub fn extend_path() {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     let mut extra = vec![local_bin()];
-    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+    if let Some(dir) = update::exe().and_then(|e| e.parent().map(Path::to_path_buf)) {
         extra.push(dir);
     }
     let before = dirs.len();
@@ -142,7 +142,7 @@ fn install_target() -> PathBuf {
 /// `cargo install` (what install.sh does) counts as installed: copying that binary elsewhere would go stale on the
 /// next rebuild.
 fn cargo_bin() -> Option<PathBuf> {
-    let current = std::env::current_exe().ok()?;
+    let current = update::exe()?;
     let cargo = dirs::home_dir()?.join(".cargo").join("bin");
     (current.parent() == Some(cargo.as_path())).then_some(current)
 }
@@ -155,13 +155,13 @@ fn same_size(a: &Path, b: &Path) -> bool {
 
 /// Whether this program is where it is installed to, or a copy of it is, and no menu entry starts an earlier one.
 pub fn is_installed() -> bool {
-    let (current, target) = (std::env::current_exe().unwrap_or_default(), install_target());
+    let (current, target) = (update::exe().unwrap_or_default(), install_target());
     (cargo_bin().is_some() || current == target || same_size(&current, &target)) && !legacy_shortcuts().iter().any(|p| p.exists())
 }
 
 /// The binary that shortcuts should start: this one if it is installed, else the installed copy if there is one.
 fn launcher() -> PathBuf {
-    let current = std::env::current_exe().unwrap_or_default();
+    let current = update::exe().unwrap_or_default();
     let target = install_target();
     if cargo_bin().is_some() || current == target || !target.exists() { current } else { target }
 }
@@ -235,7 +235,7 @@ impl Wizard {
     fn detect(&mut self) {
         let claude = which("claude");
         let claude_installer = if cfg!(windows) { "irm https://claude.ai/install.ps1 | iex" } else { "curl -fsSL https://claude.ai/install.sh | bash" };
-        let current = std::env::current_exe().unwrap_or_default();
+        let current = update::exe().unwrap_or_default();
         let target = install_target();
         let (app_done, app_status) = if let Some(cargo) = cargo_bin() {
             (true, format!("Installed by cargo at {}", cargo.display()))
@@ -375,7 +375,7 @@ impl Wizard {
     }
 
     /// Draws the wizard. Returns false once it is closed.
-    pub fn show(&mut self, ctx: &egui::Context) -> bool {
+    pub fn show(&mut self, ctx: &egui::Context, auto_update: &mut bool) -> bool {
         let mut open = true;
         let running = self.running();
         let finished = self.progress.as_ref().is_some_and(|p| p.lock().unwrap().finished);
@@ -424,12 +424,19 @@ impl Wizard {
                         }
                     });
                 });
-                if p.finished && p.results.iter().any(|(k, r)| *k == Kind::App && r.is_ok()) && cargo_bin().is_none() && std::env::current_exe().ok() != Some(install_target()) {
+                if p.finished && p.results.iter().any(|(k, r)| *k == Kind::App && r.is_ok()) && cargo_bin().is_none() && update::exe() != Some(install_target()) {
                     ui.label(format!("Next time, start Crewdinator from the menu or {}. You can delete this copy.", install_target().display()));
                 }
             }
             ui.add_space(8.0);
-            theme::split(ui, |_| {}, |ui| {
+            let updates = |ui: &mut egui::Ui| {
+                let tick = theme::checkbox(ui, auto_update, "Keep Crewdinator up to date")
+                    .on_hover_text("Downloads new versions by itself and installs them at the next start. Off: the top bar only tells you about them.");
+                if tick.changed() && !*auto_update {
+                    update::cancel();
+                }
+            };
+            theme::split(ui, updates, |ui| {
                 if finished {
                     if ui.add(theme::primary(ui, "Close")).clicked() {
                         open = false;
@@ -479,7 +486,7 @@ fn run_step(kind: Kind, desktop_shortcut: bool, log: &dyn Fn(String)) -> Result<
             }
         }
         Kind::App => {
-            let current = std::env::current_exe().map_err(|e| e.to_string())?;
+            let current = update::exe().ok_or("The app does not know where it is.")?;
             let target = install_target();
             if current != target {
                 std::fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
