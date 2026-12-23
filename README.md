@@ -317,6 +317,7 @@ closest directory wins; a team without a directory applies everywhere. Untick **
 | `~/.crewdinator/usage/<team id>.json` | What each team's sessions used: ids, names and numbers, no message or task text. |
 | `~/.crewdinator/worktrees/<team id>/` | The Git worktrees of the team's tasks; `<team id>.json` next to it says what each is for. |
 | `~/.crewdinator/remote/` | The remote queue, on a master. |
+| `~/.crewdinator/mcp/` | The MCP servers of each running agent that has its own, with their keys and the remote link's token. Only you can read these files, and each is deleted when its agent stops. |
 | `~/.claude/tasks/crewdinator-<team>/` | The team's shared task list, in Claude Code's own format. |
 | `~/.claude/projects/` | Claude Code's transcripts, which History reads. |
 | `mod/hooks/hooks.json` | A SessionStart hook that runs `crewdinator session-start`, which prints the team prompt for the session's folder. |

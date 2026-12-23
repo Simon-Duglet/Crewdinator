@@ -272,9 +272,9 @@ fn parse_response(raw: &[u8]) -> Result<(u16, String), String> {
     Ok((status, String::from_utf8_lossy(body).into_owned()))
 }
 
-/// The `claude` flags that add this server to a lead's session, next to its other servers.
+/// What adds this server to a lead's session, next to its other servers.
 /// `master`: the master team's lead, which also gets the worker-team tools.
-pub fn launch_args(url: &str, token: &str, machine: &str, master: bool) -> Vec<String> {
+pub fn launch_args(url: &str, token: &str, machine: &str, master: bool) -> crate::mcp::Args {
     let exe = crate::update::exe().map_or("crewdinator".into(), |p| p.display().to_string());
     let config = json!({ "mcpServers": { "crewdinator-queue": {
         "command": exe,
@@ -282,7 +282,7 @@ pub fn launch_args(url: &str, token: &str, machine: &str, master: bool) -> Vec<S
         "env": { "CREWDINATOR_QUEUE_URL": url, "CREWDINATOR_QUEUE_TOKEN": token, "CREWDINATOR_MACHINE": machine,
             "CREWDINATOR_QUEUE_ROLE": if master { "master" } else { "worker" } },
     } } });
-    vec!["--mcp-config".into(), config.to_string()]
+    crate::mcp::Args { flags: Vec::new(), config: Some(config) }
 }
 
 #[cfg(test)]
@@ -415,8 +415,7 @@ mod tests {
     #[test]
     fn launch_args_name_the_role() {
         let env = |master| {
-            let args = launch_args("http://h:1", "t", "m", master);
-            let config: Value = serde_json::from_str(&args[1]).unwrap();
+            let config = launch_args("http://h:1", "t", "m", master).config.unwrap();
             config["mcpServers"]["crewdinator-queue"]["env"]["CREWDINATOR_QUEUE_ROLE"].as_str().unwrap().to_string()
         };
         assert_eq!((env(true).as_str(), env(false).as_str()), ("master", "worker"));

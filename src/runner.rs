@@ -132,6 +132,8 @@ struct Shared {
     questions: Vec<Question>,
     /// Here rather than on Agent so the reader thread can answer permission requests.
     stdin: Option<Box<dyn Write + Send>>,
+    /// Goes when the session ends, even while the agent keeps its seat.
+    mcp_config: Option<crate::mcp::ConfigFile>,
     /// Slash commands (skills included) the session accepts, as (name, description).
     commands: Vec<(String, String)>,
     /// The models the session's Claude Code offers; empty until it says, and with `model_flag`.
@@ -341,8 +343,8 @@ pub struct Launch<'a> {
     pub task_list_id: &'a str,
     /// Continue this past session (`--resume`) instead of starting a new one.
     pub resume: Option<&'a str>,
-    /// Flags that limit the MCP servers (`mcp::launch_args`); empty = all of them.
-    pub mcp_args: Vec<String>,
+    /// What limits the MCP servers (`mcp::launch_args`) or adds to them.
+    pub mcp_args: crate::mcp::Args,
     /// The team's id, for `crewdinator secret get` (`secrets::TEAM_ENV`).
     pub team_id: &'a str,
 }
@@ -408,7 +410,6 @@ impl Agent {
         if let Some(id) = launch.resume {
             cmd.args(["--resume", id]);
         }
-        cmd.args(&launch.mcp_args);
         if !launch.model.trim().is_empty() {
             cmd.args(["--model", launch.model.trim()]);
         }
@@ -437,6 +438,8 @@ impl Agent {
                 None => agent,
             });
         }
+        let (mcp_flags, mcp_config) = launch.mcp_args.write(&crate::mcp::config_dir())?;
+        cmd.args(mcp_flags);
         let mut child = cmd.spawn()?;
         NAMES.lock().unwrap().insert(child.id(), launch.name.into());
         #[cfg(unix)]
@@ -445,7 +448,7 @@ impl Agent {
         let job = Job::adopt(&child);
         let resume = launch.resume.map(String::from);
         // A resumed session keeps its id.
-        let shared = Shared { status: Some(Status::Starting), launch: next_launch(), session_id: resume.clone(), resume, model_flag: !launch.model.trim().is_empty(), ..Default::default() };
+        let shared = Shared { status: Some(Status::Starting), launch: next_launch(), session_id: resume.clone(), resume, model_flag: !launch.model.trim().is_empty(), mcp_config, ..Default::default() };
         let shared = Arc::new(Mutex::new(shared));
 
         let stdout = child.stdout.take().expect("piped stdout");
@@ -814,7 +817,11 @@ impl Agent {
 
 impl Drop for Agent {
     fn drop(&mut self) {
-        self.shared.lock().unwrap().stdin.take();
+        {
+            let mut shared = self.shared.lock().unwrap();
+            shared.stdin.take();
+            shared.mcp_config.take();
+        }
         if self.fake {
             return;
         }
@@ -1101,6 +1108,7 @@ const SESSION_ENDED: &str = "The session ended before Claude said whether it was
 /// The session's output closed: nothing more comes from it.
 fn ended(shared: &mut Shared) {
     shared.status = Some(Status::Exited);
+    shared.mcp_config = None;
     shared.desktop = false;
     shared.questions.clear();
     handoff::unconfirm(&mut shared.entries, SESSION_ENDED);

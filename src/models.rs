@@ -97,7 +97,7 @@ pub fn check(cwd: String) -> Arc<OnceLock<Catalogue>> {
         claude
             .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"])
             .args(["--settings", r#"{"disableAllHooks":true}"#])
-            .args(crate::mcp::launch_args(&[], &[]))
+            .args(["--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#])
             .env(AGENT_ENV, "1")
             .current_dir(cwd);
         let _ = answer.set(ask(claude, WAIT));

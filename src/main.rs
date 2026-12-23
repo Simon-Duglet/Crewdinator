@@ -286,6 +286,7 @@ impl Factory {
         // New team ids must reach teams.json before an agent is started with one, so autosave right away.
         let saved = if new_ids { String::new() } else { serde_json::to_string(&store).unwrap_or_default() };
         runner::reap_leftovers();
+        mcp::clear_leftovers(&mcp::config_dir());
         let status = match setup::write_mod() {
             Ok(()) => migrated.unwrap_or_default(),
             Err(e) => format!("Could not write the mod to {}: {e}", setup::mod_dir()),
@@ -2804,7 +2805,7 @@ fn start_seat(team: &Team, tag: &str, start: &sessions::Restart) -> Option<std::
         (team.lead_model.clone(), team.lead_effort.clone(), prompt::render_lead(team, tag), lead_mcp_args(team))
     } else {
         let m = team.members.iter().find(|m| m.name == name)?;
-        let mcp_args = team.role_of(m).and_then(|r| r.mcp_servers.as_ref()).map_or_else(Vec::new, |sel| mcp::launch_args(&mcp::available(&dir), sel));
+        let mcp_args = team.role_of(m).and_then(|r| r.mcp_servers.as_ref()).map_or_else(mcp::Args::default, |sel| mcp::launch_args(&mcp::available(&dir), sel));
         (team.runs_on(m, start.raised), team.effort_of(m), prompt::render_member(team, m, tag, start.spot.as_ref()), mcp_args)
     };
     let session_name = prompt::tagged(name.trim(), tag);
@@ -2826,8 +2827,8 @@ fn start_seat(team: &Team, tag: &str, start: &sessions::Restart) -> Option<std::
 
 /// The lead's extra MCP servers: the remote queue tools when the team's remote link is on (plus the worker-team
 /// tools on a master).
-fn lead_mcp_args(team: &Team) -> Vec<String> {
-    let Some(url) = team.remote.queue_url() else { return Vec::new() };
+fn lead_mcp_args(team: &Team) -> mcp::Args {
+    let Some(url) = team.remote.queue_url() else { return mcp::Args::default() };
     let token = remote::token(&team.id).inspect_err(|e| eprintln!("could not read the remote link token: {e}")).ok().flatten();
     queue_mcp::launch_args(&url, &token.unwrap_or_default(), &team.remote.machine_name(), team.remote.mode == remote::Mode::Master)
 }
