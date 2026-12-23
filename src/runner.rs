@@ -314,6 +314,8 @@ pub struct Agent {
     pid: u32,
     /// The session name it was started with.
     name: String,
+    /// The folder it was started in.
+    pub cwd: String,
     shared: Arc<Mutex<Shared>>,
     /// The agent's NESTED_DISPLAY, to stop a Xephyr that outlives the agent.
     #[cfg(unix)]
@@ -448,6 +450,7 @@ impl Agent {
         Ok(Self {
             pid: child.id(),
             name: launch.name.into(),
+            cwd: launch.cwd.into(),
             shared,
             #[cfg(unix)]
             display,
@@ -472,6 +475,7 @@ impl Agent {
         Self {
             pid,
             name: name.into(),
+            cwd: String::new(),
             shared: Arc::new(Mutex::new(shared)),
             #[cfg(unix)]
             display: String::new(),

@@ -9,15 +9,27 @@ use std::sync::{Arc, OnceLock};
 /// A model and an effort, as in the settings; empty = not set.
 type Setting = (String, String);
 
+const REVIEW: [&str; 2] = ["reviewer", "review"];
+const TEST: [&str; 5] = ["qa", "tester", "test", "testing", "quality"];
+
+/// Whether one of `words` is in the role's name.
+fn has(role: &str, words: &[&str]) -> bool {
+    role.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| words.contains(&w))
+}
+
+/// Whether a role with that name checks the work of others.
+pub fn verifies(role: &str) -> bool {
+    has(role, &REVIEW) || has(role, &TEST)
+}
+
 /// The setting to start from for a role with these words in its name; None for a role to leave alone. The narrower
 /// job wins: a "QA developer" tests, and a "Lead reviewer" reviews.
 fn recommended(name: &str) -> Option<Setting> {
-    let name = name.to_lowercase();
-    let has = |words: &[&str]| name.split(|c: char| !c.is_alphanumeric()).any(|w| words.contains(&w));
+    let has = |words: &[&str]| has(name, words);
     let developer = has(&["developer", "dev", "engineer", "programmer"]);
-    let (model, effort) = if has(&["reviewer", "review"]) {
+    let (model, effort) = if has(&REVIEW) {
         ("opus", "high")
-    } else if has(&["qa", "tester", "test", "testing", "quality"]) {
+    } else if has(&TEST) {
         ("sonnet", "medium")
     } else if has(&["documentation", "docs", "writer", "exploration", "explorer"]) {
         ("haiku", "medium")

@@ -86,6 +86,7 @@ pub fn render_member(team: &Team, me: &Member, tag: &str) -> String {
         }
         out.push('\n');
     }
+    out += &crate::worktree::member_section(team);
     out
 }
 
@@ -129,6 +130,7 @@ pub fn render_lead(team: &Team, tag: &str) -> String {
         }
         out.push('\n');
     }
+    out += &crate::worktree::lead_section(team);
     out += &remote_section(team);
     out
 }

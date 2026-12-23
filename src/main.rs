@@ -27,6 +27,7 @@ mod team;
 mod usage;
 mod usage_view;
 mod wizard;
+mod worktree;
 
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraOutputMode, Viewport};
@@ -269,6 +270,8 @@ struct Factory {
     handoffs: handoff::Handoffs,
     /// What each team's agents used.
     ledger: ledger::Ledger,
+    /// The Git worktrees of the teams' tasks.
+    workspaces: worktree::Workspaces,
     secret_form: SecretForm,
     /// The action being created or edited in the Actions tab's dialog.
     action_edit: Option<ActionEdit>,
@@ -339,12 +342,13 @@ impl Factory {
                 store,
                 tasks::Board::new(dirs::home_dir().expect("no home directory").join(".claude/tasks")),
                 ledger::Ledger::new(team::data_dir().join("usage")),
+                worktree::Workspaces::new(team::data_dir().join("worktrees")),
             )
         }
     }
 
-    /// The app on `store`, `board` and `ledger`, with nothing running and nothing read yet.
-    fn of(store: Store, board: tasks::Board, ledger: ledger::Ledger) -> Self {
+    /// The app on `store`, `board`, `ledger` and `workspaces`, with nothing running and nothing read yet.
+    fn of(store: Store, board: tasks::Board, ledger: ledger::Ledger, workspaces: worktree::Workspaces) -> Self {
         Self {
             store,
             saved: String::new(),
@@ -370,6 +374,7 @@ impl Factory {
             planner: sessions::Planner::default(),
             handoffs: handoff::Handoffs::default(),
             ledger,
+            workspaces,
             secret_form: SecretForm::default(),
             action_edit: None,
             action_run: None,
@@ -414,6 +419,7 @@ impl Factory {
         self.planner.collect(&self.running);
         self.board.refresh(&self.store.teams, self.selected, &seats, &self.tags);
         self.record_sessions();
+        self.workspaces.refresh(&self.store.teams, self.selected, &self.board, &self.running, Instant::now());
         self.handoffs.tick(&mut self.running, &self.tags, Instant::now(), Agent::registered);
         self.run_routines();
         // A message may have started a turn since.
@@ -461,6 +467,7 @@ impl Factory {
         let cleared = self.planner.clear(&mut self.store, &mut self.board, &team);
         if let Ok(left) = &cleared {
             self.ledger.cleared(&team, left);
+            self.workspaces.cleared(&team, left);
         }
         let problem = match cleared {
             Ok(left) if left.is_empty() => return,
@@ -933,6 +940,7 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
             egui::ScrollArea::vertical().show(ui, |ui| {
                 team_editor(ui, team, &models::offered(&team.name, &f.running), &mut delete, &mut export);
                 ui.add_space(8.0);
+                section(ui, "Git worktrees", |ui| f.workspaces.settings(ui, team, &f.running, &f.sessions));
                 section(ui, "Agents", |ui| members_editor(ui, team));
                 section(ui, "Prompt sent at session start", |ui| prompt_preview(ui, team));
             });
@@ -1013,6 +1021,10 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
         let team = f.store.teams.remove(f.selected);
         if let Err(e) = secrets::remove_all(&secrets::Keychain, &team) {
             f.status = format!("Deleted {}, but not all of its secrets: {e}", team.name);
+        }
+        if let Some(dir) = f.workspaces.left_by(&team) {
+            let left = format!("The team is deleted; the Git worktrees and branches of its tasks are not. The folders are in {}", dir.display());
+            f.notifications.push((team.name, left));
         }
         f.show_team(f.selected.saturating_sub(1));
     }
@@ -1136,7 +1148,7 @@ fn task_panel(ui: &mut egui::Ui, f: &mut Factory, remotes: Option<&remote::Remot
         ui.separator();
         stale_note(ui, stale.as_deref());
         if !list.is_empty() {
-            task_list(ui, &list);
+            task_list(ui, &list, &mut |_, _| {});
         } else if stale.is_none() {
             ui.label("No tasks on that team's list.");
         }
@@ -1168,14 +1180,15 @@ fn task_panel(ui: &mut egui::Ui, f: &mut Factory, remotes: Option<&remote::Remot
     if clear {
         f.clear_tasks();
     }
-    team_list(ui, list.as_deref());
+    let team = &f.store.teams[f.selected];
+    team_list(ui, list.as_deref(), &mut |ui, task| f.workspaces.card(ui, team, task, &mut f.running));
 }
 
-/// The displayed team's own list, or that it is not read yet.
-fn team_list(ui: &mut egui::Ui, list: Option<&tasks::List>) {
+/// The displayed team's own list, or that it is not read yet. `more` adds to a task's card.
+fn team_list(ui: &mut egui::Ui, list: Option<&tasks::List>, more: &mut dyn FnMut(&mut egui::Ui, &tasks::Task)) {
     stale_note(ui, list.and_then(|l| l.stale.as_deref()));
     match list {
-        Some(l) if !l.tasks.is_empty() => task_list(ui, &l.tasks),
+        Some(l) if !l.tasks.is_empty() => task_list(ui, &l.tasks, more),
         Some(l) if l.version > 0 => {
             ui.label("No tasks yet. The lead plans the work here once you give it something to do.");
         }
@@ -1193,7 +1206,7 @@ fn stale_note(ui: &mut egui::Ui, stale: Option<&str>) {
 }
 
 /// The task cards: what is being worked on first, then what is waiting, then what is done.
-fn task_list(ui: &mut egui::Ui, list: &[tasks::Task]) {
+fn task_list(ui: &mut egui::Ui, list: &[tasks::Task], more: &mut dyn FnMut(&mut egui::Ui, &tasks::Task)) {
     egui::ScrollArea::vertical().id_salt("tasks").show(ui, |ui| {
         let order = |t: &tasks::Task| if t.in_progress() { 0 } else if t.done() { 2 } else { 1 };
         let mut sorted: Vec<&tasks::Task> = list.iter().collect();
@@ -1243,6 +1256,7 @@ fn task_list(ui: &mut egui::Ui, list: &[tasks::Task]) {
                 if task.in_progress() && task.description.trim() != task.subject.trim() && !task.description.trim().is_empty() {
                     ui.label(egui::RichText::new(ellipsize(task.description.trim(), 160)).small());
                 }
+                more(ui, task);
             });
         }
     });
@@ -2725,7 +2739,7 @@ mod tests {
 
     /// Every non-ASCII character in the string literals of the files that build UI text, skipping comment lines.
     fn ui_symbols() -> Vec<char> {
-        let sources = [include_str!("main.rs"), include_str!("runner.rs"), include_str!("history.rs"), include_str!("markdown.rs"), include_str!("sessions.rs"), include_str!("tasks.rs"), include_str!("handoff.rs"), include_str!("models.rs"), include_str!("presets.rs"), include_str!("usage_view.rs"), include_str!("remote_view.rs"), include_str!("chat_log.rs"), include_str!("team.rs")];
+        let sources = [include_str!("main.rs"), include_str!("runner.rs"), include_str!("history.rs"), include_str!("markdown.rs"), include_str!("sessions.rs"), include_str!("tasks.rs"), include_str!("handoff.rs"), include_str!("models.rs"), include_str!("presets.rs"), include_str!("usage_view.rs"), include_str!("remote_view.rs"), include_str!("chat_log.rs"), include_str!("team.rs"), include_str!("worktree.rs")];
         let mut symbols: Vec<char> = sources
             .iter()
             .flat_map(|s| s.lines())
@@ -2764,7 +2778,7 @@ mod tests {
     fn a_task_list_says_when_it_is_not_read_or_not_up_to_date() {
         use crate::tasks::{List, Task};
         let shown = |list: Option<&List>| {
-            let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| super::team_list(ui, list));
+            let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| super::team_list(ui, list, &mut |_, _| {}));
             let texts = output.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None });
             let text = texts.collect::<Vec<_>>().join("\n");
             output.drop_without_applying_deltas();
@@ -2787,7 +2801,7 @@ mod tests {
     }
 
     fn app_with(lists: &crate::tasks::tests::Lists, records: &crate::ledger::tests::Records) -> super::Factory {
-        super::Factory::of(Store { teams: vec![Team::new("A"), Team::new("B")], ..Store::default() }, lists.board(), records.ledger())
+        super::Factory::of(Store { teams: vec![Team::new("A"), Team::new("B")], ..Store::default() }, lists.board(), records.ledger(), crate::worktree::Workspaces::new(records.0.join("worktrees")))
     }
 
     #[test]

@@ -151,6 +151,9 @@ pub struct Team {
     pub enabled: bool,
     /// Sessions started in this directory (or below) get the team. Empty = every session.
     pub directory: String,
+    /// Each task gets a Git worktree of its own instead of the directory (see `worktree`).
+    #[serde(default)]
+    pub worktrees: bool,
     pub rules: String,
     /// `--model` of the lead the app runs, and of members whose own model is empty. Empty = Claude Code's default.
     #[serde(default)]
@@ -379,6 +382,7 @@ impl Team {
             name: name.into(),
             enabled: true,
             directory: String::new(),
+            worktrees: false,
             rules: String::new(),
             lead_model: String::new(),
             lead_effort: String::new(),
@@ -649,7 +653,7 @@ impl Store {
 }
 
 /// Whether a remembered (id, subject) is `task`: the id alone may be a later task's.
-fn is_task((id, subject): &(String, String), task: &Task) -> bool {
+pub fn is_task((id, subject): &(String, String), task: &Task) -> bool {
     *id == task.id && *subject == task.subject
 }
 
