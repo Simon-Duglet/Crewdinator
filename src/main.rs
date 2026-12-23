@@ -769,14 +769,14 @@ fn team_header(ui: &mut egui::Ui, f: &mut Factory) {
         }
         ui.add_space(8.0);
         ui.add_enabled_ui(!running, |ui| {
-            theme::combo("perm", &team.permission_mode).width(0.0).show_ui(ui, |ui| {
+            let hint = "What the agents may do without asking you. auto: Claude Code judges each call. acceptEdits: file edits in the team folder. manual: little more than reading. The rest comes to you as a card with Allow and Deny, and the agent waits. dontAsk denies it instead, and bypassPermissions allows everything.";
+            let combo = theme::combo("perm", &team.permission_mode).width(0.0).show_ui(ui, |ui| {
                 for mode in team::PERMISSION_MODES {
                     ui.selectable_value(&mut team.permission_mode, mode.to_string(), mode);
                 }
             });
-        })
-        .response
-        .on_hover_text("The agents run without a terminal, so nobody can answer a permission prompt: anything the mode does not allow is denied.");
+            combo.response.on_hover_text(hint).on_disabled_hover_text(hint);
+        });
         ui.label("Permissions");
         ui.add_space(8.0);
         if running {
@@ -795,9 +795,17 @@ fn team_header(ui: &mut egui::Ui, f: &mut Factory) {
     }
 }
 
-/// The agents' pending questions, then their notifications newest first, in the page's top-right corner.
+/// What the agents wait for the user to answer, as (team, agent, its session, question). Oldest first, so that a new one
+/// does not move the buttons of those on screen.
+fn questions(running: &Running) -> Vec<(&String, &String, &Agent, runner::Question)> {
+    let mut all: Vec<_> = running.iter().flat_map(|((team, agent), a)| a.questions().into_iter().map(move |q| (team, agent, a, q))).collect();
+    all.sort_by_key(|(.., q)| q.at);
+    all
+}
+
+/// The agents' pending questions and permission requests, then their notifications newest first, in the page's top-right corner.
 fn notifications(ctx: &egui::Context, rect: egui::Rect, f: &mut Factory) {
-    let questions: Vec<_> = f.running.iter().flat_map(|((team, agent), a)| a.questions().into_iter().map(move |q| (team, agent, a, q))).collect();
+    let questions = questions(&f.running);
     if f.notifications.is_empty() && questions.is_empty() {
         return;
     }
@@ -809,6 +817,17 @@ fn notifications(ctx: &egui::Context, rect: egui::Rect, f: &mut Factory) {
             ui.set_max_width(320.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             for (team, agent, a, q) in &questions {
+                if let Some(tool) = &q.tool {
+                    if q.new {
+                        let call = runner::tool_summary(&serde_json::json!({ "name": tool, "input": q.input }));
+                        os::notify(&format!("{agent} ({team}) needs your permission"), &call, true);
+                        f.links.forward_notification(&f.store.teams, team, &format!("{agent} needs permission on that machine: {call}"));
+                    }
+                    if let Some(allow) = ui.push_id(&q.request_id, |ui| permission_card(ui, agent, tool, &q.input)).inner {
+                        a.permit(&q.request_id, allow);
+                    }
+                    continue;
+                }
                 if q.new {
                     let first = q.input["questions"][0]["question"].as_str().unwrap_or("");
                     os::notify(&format!("{agent} ({team}) asks"), first, true);
@@ -845,6 +864,44 @@ fn notifications(ctx: &egui::Context, rect: egui::Rect, f: &mut Factory) {
 /// The box of a notification or a question, which is over the page.
 fn notice(ui: &egui::Ui) -> egui::Frame {
     theme::card(ui).fill(ui.visuals().window_fill).shadow(ui.visuals().popup_shadow)
+}
+
+/// One permission request, with all of the call's input; returns whether the user allows it once they decided.
+fn permission_card(ui: &mut egui::Ui, agent: &str, tool: &str, input: &serde_json::Value) -> Option<bool> {
+    let mut decision = None;
+    notice(ui).stroke(egui::Stroke::new(1.5, ui.visuals().hyperlink_color)).show(ui, |ui| {
+        ui.label(theme::bold(ui, format!("{agent} wants to use {tool}")));
+        // Always with its bar when there is more to read than fits.
+        ui.spacing_mut().scroll = egui::style::ScrollStyle { foreground_color: true, ..egui::style::ScrollStyle::solid() };
+        egui::ScrollArea::vertical().max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
+            for (name, value) in input_fields(input) {
+                if !name.is_empty() {
+                    ui.label(theme::small(ui, name));
+                }
+                ui.add(egui::Label::new(egui::RichText::new(value).monospace()).wrap());
+            }
+        });
+        ui.horizontal(|ui| {
+            // The next card moves up to where this one was: the second click of a double click is not for it.
+            let clicked = |r: egui::Response| r.clicked() && !r.double_clicked();
+            if clicked(ui.add(theme::primary(ui, "Allow"))) {
+                decision = Some(true);
+            }
+            if clicked(ui.button("Deny")) {
+                decision = Some(false);
+            }
+        });
+    });
+    decision
+}
+
+/// Every field of a tool's input as (name, text): first what the call is about, without a name.
+fn input_fields(input: &serde_json::Value) -> Vec<(&str, String)> {
+    let text = |v: &serde_json::Value| v.as_str().map_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default(), String::from);
+    let Some(fields) = input.as_object() else { return vec![("", text(input))] };
+    let main = ["command", "file_path", "notebook_path", "url"].into_iter().find(|k| fields.contains_key(*k));
+    let rest = fields.iter().filter(|(k, _)| Some(k.as_str()) != main);
+    main.map(|k| ("", text(&fields[k]))).into_iter().chain(rest.map(|(k, v)| (k.as_str(), text(v)))).collect()
 }
 
 /// One AskUserQuestion: every question with its options and an "Other" field; returns the answers once submitted.
@@ -4010,6 +4067,110 @@ mod tests {
         f.running.insert((name.clone(), "Dev".into()), crate::runner::Agent::fake(96, "Dev"));
         write(&mut f, 1, team(1), "Z");
         assert_eq!(f.store.teams[1].name, name);
+    }
+
+    #[test]
+    fn a_permission_card_shows_the_whole_call_and_takes_the_answer() {
+        let draw = |input: &serde_json::Value, click| {
+            let mut decision = None;
+            let texts = crate::worktree::tests::draw(&context(), 320.0, click, |ui| decision = decision.or(super::permission_card(ui, "Dev", "Bash", input)));
+            (texts, decision)
+        };
+        let input = serde_json::json!({"command": "cargo build", "dangerouslyDisableSandbox": true});
+        let (texts, decision) = draw(&input, None);
+        let texts: Vec<_> = texts.into_iter().map(|(_, t)| t).collect();
+        assert_eq!((texts, decision), (["Dev wants to use Bash", "cargo build", "dangerouslyDisableSandbox", "true", "Allow", "Deny"].map(String::from).to_vec(), None));
+        assert_eq!((draw(&input, Some("Allow")).1, draw(&input, Some("Deny")).1), (Some(true), Some(false)));
+        // A long one is whole, and leaves the buttons in reach.
+        let long = (0..500).map(|i| format!("echo {i}")).collect::<Vec<_>>().join("\n");
+        let (texts, decision) = draw(&serde_json::json!({ "command": long }), Some("Allow"));
+        assert!(decision == Some(true) && texts.iter().any(|(_, t)| *t == long));
+        assert!(texts.iter().find(|(_, t)| t == "Allow").unwrap().0.bottom() < 320.0);
+    }
+
+    #[test]
+    fn the_permissions_menu_explains_itself_while_the_team_runs_too() {
+        let lists = crate::tasks::tests::Lists::new("app-permissions");
+        let mut f = app(&lists);
+        let mode = f.store.teams[0].permission_mode.clone();
+        for running in [false, true] {
+            if running {
+                f.running.insert(("A".into(), "Dev".into()), crate::runner::Agent::fake(96, "Dev"));
+            }
+            let ctx = context();
+            let mut time = 0.0;
+            let mut frame = |events| {
+                time += 1.0;
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+                let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| super::team_header(ui, &mut f));
+                let texts = output.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.visual_bounding_rect().center())) } else { None });
+                let texts: Vec<_> = texts.collect();
+                output.drop_without_applying_deltas();
+                texts
+            };
+            frame(vec![]);
+            let at = frame(vec![]).iter().find(|(t, _)| *t == mode).expect("the menu").1;
+            frame(vec![egui::Event::PointerMoved(at)]);
+            frame(vec![]);
+            let texts = frame(vec![]);
+            assert!(texts.iter().any(|(t, _)| t.starts_with("What the agents may do without asking you.")), "running: {running}, {texts:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_request_comes_under_those_on_screen() {
+        let running = super::Running::from(["Zoe", "Dev"].map(|n| (("T".to_string(), n.to_string()), crate::runner::Agent::fake(95, n))));
+        let ask = |agent: &str, id: &str| {
+            let request = serde_json::json!({"type": "control_request", "request_id": id, "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {}}});
+            running[&("T".to_string(), agent.to_string())].replay(Some(&request.to_string()));
+        };
+        for (agent, id) in [("Zoe", "1"), ("Dev", "2"), ("Zoe", "3")] {
+            ask(agent, id);
+        }
+        assert_eq!(super::questions(&running).iter().map(|(.., q)| q.request_id.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn the_second_click_of_a_double_click_does_not_answer_the_next_request() {
+        let ctx = context();
+        let mut waiting = vec!["first", "second"];
+        let mut time = 0.0;
+        let mut frame = |waiting: &mut Vec<&'static str>, events: Vec<egui::Event>| {
+            time += 0.05;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 800.0));
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+            let mut at = egui::Pos2::ZERO;
+            let output = ctx.run_ui(input, |ui| {
+                let mut answered = None;
+                for id in waiting.iter() {
+                    if ui.push_id(id, |ui| super::permission_card(ui, "Dev", "Bash", &serde_json::json!({ "command": "ls" }))).inner.is_some() {
+                        answered = Some(*id);
+                    }
+                }
+                waiting.retain(|id| Some(*id) != answered);
+            });
+            for s in output.shapes.iter().rev() {
+                if let egui::Shape::Text(t) = &s.shape && t.galley.text() == "Allow" {
+                    at = t.visual_bounding_rect().center();
+                }
+            }
+            output.drop_without_applying_deltas();
+            at
+        };
+        frame(&mut waiting, vec![]);
+        let at = frame(&mut waiting, vec![]);
+        frame(&mut waiting, vec![egui::Event::PointerMoved(at)]);
+        let click = |frame: &mut dyn FnMut(&mut Vec<&'static str>, Vec<egui::Event>) -> egui::Pos2, waiting: &mut Vec<&'static str>| {
+            for pressed in [true, false] {
+                frame(waiting, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+            }
+        };
+        click(&mut frame, &mut waiting);
+        assert_eq!(waiting, ["second"]);
+        // The second card is drawn where the first one was before the button goes down again.
+        frame(&mut waiting, vec![]);
+        click(&mut frame, &mut waiting);
+        assert_eq!(waiting, ["second"]);
     }
 
     #[test]

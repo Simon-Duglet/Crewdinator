@@ -163,7 +163,7 @@ pub struct Team {
     #[serde(default)]
     pub lead_effort: String,
     pub members: Vec<Member>,
-    /// `--permission-mode` of the sessions the app runs; nobody can answer a prompt in them.
+    /// `--permission-mode` of the sessions the app runs; the user answers its prompts in the app.
     #[serde(default = "default_permission_mode")]
     pub permission_mode: String,
     /// Prompts the app sends to the lead on a schedule, while the app and the lead are running.
@@ -374,7 +374,7 @@ fn default_context_limit() -> u64 {
     150_000
 }
 
-pub const PERMISSION_MODES: [&str; 4] = ["auto", "acceptEdits", "dontAsk", "bypassPermissions"];
+pub const PERMISSION_MODES: [&str; 5] = ["auto", "acceptEdits", "manual", "dontAsk", "bypassPermissions"];
 
 impl Team {
     pub fn new(name: &str) -> Self {

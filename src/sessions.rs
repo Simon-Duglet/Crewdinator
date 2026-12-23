@@ -3193,6 +3193,7 @@ pub mod tests {
             ("a turn", vec![json!({ "type": "command_lifecycle", "state": "started" })], vec![result.clone()]),
             ("background work", vec![json!({ "type": "system", "subtype": "task_started", "task_id": "b1" })], vec![json!({ "type": "system", "subtype": "task_notification", "task_id": "b1" })]),
             ("a question", vec![json!({ "type": "control_request", "request_id": "q1", "request": { "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": { "questions": [] } } })], vec![json!({ "type": "control_cancel_request", "request_id": "q1" })]),
+            ("a permission request", vec![json!({ "type": "control_request", "request_id": "p1", "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "ls" } } })], vec![json!({ "type": "control_cancel_request", "request_id": "p1" })]),
             ("a retry", vec![json!({ "type": "result", "is_error": true, "result": "API Error: Connection error." })], vec![json!({ "type": "command_lifecycle", "state": "started" }), result.clone()]),
             ("a message", vec![use_tool(json!({ "type": "tool_use", "id": "m1", "name": "SendMessage", "input": { "to": "QA", "message": "Please test" } }))], vec![result]),
         ];

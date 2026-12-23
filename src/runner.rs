@@ -128,7 +128,7 @@ struct Shared {
     asked: Vec<Asked>,
     /// PushNotification messages this agent sent, until the app shows them.
     notifications: Vec<String>,
-    /// AskUserQuestion calls waiting for the user's answer, oldest first.
+    /// Questions and permission requests waiting for the user's answer, oldest first.
     questions: Vec<Question>,
     /// Here rather than on Agent so the reader thread can answer permission requests.
     stdin: Option<Box<dyn Write + Send>>,
@@ -285,12 +285,20 @@ const RETRY_DELAY: Duration = Duration::from_secs(20);
 const STALL: Duration = Duration::from_secs(10 * 60);
 const RESUME_PROMPT: &str = "[Crewdinator] The connection to the API dropped and your last turn was cut off. Continue where you left off.";
 
-/// An AskUserQuestion call the session is blocked on until the app answers its `can_use_tool` request.
+/// A tool call that waits until the app answers its `can_use_tool` request: a question of the agent, or a call the
+/// permission mode leaves to the user.
 #[derive(Clone)]
 pub struct Question {
     pub request_id: String,
-    /// The tool input: `questions`, each with `question`, `header`, `options` (`label`, `description`) and `multiSelect`.
+    /// The tool that needs permission; None for AskUserQuestion.
+    pub tool: Option<String>,
+    /// The tool input. That of AskUserQuestion has `questions`, each with `question`, `header`, `options` (`label`,
+    /// `description`) and `multiSelect`.
     pub input: Value,
+    /// Asked by a subagent, which can go on in the background after the turn.
+    subagent: bool,
+    /// When it was asked.
+    pub at: Instant,
     /// Not yet handed out by `Agent::questions`, so the app alerts the user once.
     pub new: bool,
 }
@@ -350,7 +358,7 @@ impl Agent {
         cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
             .args(["--name", launch.name])
             .args(["--permission-mode", launch.permission_mode])
-            // Prompts come to the app over stdio: it answers AskUserQuestion from the user and denies the rest (see `apply`).
+            // Questions and permission prompts come to the app over stdio, for the user to answer (see `apply`).
             .args(["--permission-prompts", "host", "--permission-prompt-tool", "stdio"])
             // Teammates must receive each other's messages whatever the permission modes are.
             .args(["--settings", r#"{"crossSessionInbound":"accept"}"#])
@@ -653,7 +661,7 @@ impl Agent {
         std::mem::take(&mut self.shared.lock().unwrap().notifications)
     }
 
-    /// The questions waiting for the user; each comes back with `new` set exactly once.
+    /// The questions and permission requests waiting for the user; each comes back with `new` set exactly once.
     pub fn questions(&self) -> Vec<Question> {
         let mut shared = self.shared.lock().unwrap();
         let out = shared.questions.clone();
@@ -675,7 +683,7 @@ impl Agent {
             Status::Exited => Some("It is stopped."),
             Status::Working if shared.status == Some(Status::Idle) => Some("It has work running in the background."),
             Status::Working => Some("It is in the middle of a turn."),
-            Status::Idle if !shared.questions.is_empty() => Some("It waits for your answer to its question."),
+            Status::Idle if !shared.questions.is_empty() => Some("It waits for your answer."),
             Status::Idle if shared.retry_at.is_some() => Some("It is about to try again after a connection error."),
             Status::Idle => {
                 let routed = shared.outbox.0.is_empty() && shared.outbox.1.is_empty();
@@ -694,6 +702,17 @@ impl Agent {
         input["answers"] = Value::Object(answers);
         shared.reply(request_id, json!({ "behavior": "allow", "updatedInput": input }));
         shared.entries.push(Entry::User(shown.join("\n")));
+    }
+
+    /// Allows or denies the call of a pending permission request, and only that one.
+    pub fn permit(&self, request_id: &str, allow: bool) {
+        let mut shared = self.shared.lock().unwrap();
+        let Some(i) = shared.questions.iter().position(|q| q.request_id == request_id) else { return };
+        let Question { tool, input, .. } = shared.questions.remove(i);
+        let call = tool_summary(&json!({ "name": tool, "input": input }));
+        let response = if allow { json!({ "behavior": "allow", "updatedInput": input }) } else { json!({ "behavior": "deny", "message": "The user denied this." }) };
+        shared.reply(request_id, response);
+        shared.entries.push(Entry::Tool(format!("You {} {call}", if allow { "allowed" } else { "denied" })));
     }
 
     /// Shows a teammate's message in this agent's chat: the stream never echoes messages received from other sessions.
@@ -973,6 +992,17 @@ impl Shared {
         let line = json!({ "type": "control_response",
             "response": { "subtype": "success", "request_id": request_id, "response": response } });
         self.write(&line.to_string());
+        // The wait was for the user, not for the API.
+        self.last_event = Some(Instant::now());
+    }
+
+    /// Its turn has waited on the model with no output for `STALL`.
+    fn stalled(&self, now: Instant) -> bool {
+        self.status == Some(Status::Working)
+            && !self.interrupted
+            && self.running_tools.is_empty()
+            && self.questions.is_empty()
+            && self.last_event.is_some_and(|t| now.saturating_duration_since(t) > STALL)
     }
 }
 
@@ -982,6 +1012,7 @@ const SESSION_ENDED: &str = "The session ended before Claude said whether it was
 fn ended(shared: &mut Shared) {
     shared.status = Some(Status::Exited);
     shared.desktop = false;
+    shared.questions.clear();
     handoff::unconfirm(&mut shared.entries, SESSION_ENDED);
 }
 
@@ -1069,20 +1100,25 @@ fn apply(shared: &mut Shared, event: &Value) {
                     }
                 }
                 for b in blocks.iter().filter(|b| b["type"] == "text") {
-                    let text = b["text"].as_str().unwrap_or("").into();
-                    shared.entries.push(Entry::Incoming { from: "another session".into(), text });
+                    let text = b["text"].as_str().unwrap_or("");
+                    // Claude's own note that a turn or a subagent was cut off; nobody sent it.
+                    if !matches!(text.trim(), "[Request interrupted by user]" | "[Request interrupted by user for tool use]") {
+                        shared.entries.push(Entry::Incoming { from: "another session".into(), text: text.into() });
+                    }
                 }
             }
             _ => {}
         },
         (Some("control_request"), _) if event["request"]["subtype"] == "can_use_tool" => {
-            let id = event["request_id"].as_str().unwrap_or("").to_string();
-            if event["request"]["tool_name"] == "AskUserQuestion" {
-                shared.questions.push(Question { request_id: id, input: event["request"]["input"].clone(), new: true });
-            } else {
-                // Nobody watches for permission prompts: deny, as `--permission-prompts none` would.
-                shared.reply(&id, json!({ "behavior": "deny", "message": "Permission prompts are not available in this session." }));
-            }
+            let request = &event["request"];
+            shared.questions.push(Question {
+                request_id: event["request_id"].as_str().unwrap_or("").into(),
+                tool: Some(request["tool_name"].as_str().unwrap_or("a tool")).filter(|t| *t != "AskUserQuestion").map(String::from),
+                input: request["input"].clone(),
+                subagent: request["agent_id"].is_string(),
+                at: Instant::now(),
+                new: true,
+            });
         }
         (Some("control_cancel_request"), _) => shared.questions.retain(|q| q.request_id != event["request_id"].as_str().unwrap_or("")),
         (Some("control_response"), _) => {
@@ -1121,6 +1157,8 @@ fn apply(shared: &mut Shared, event: &Value) {
             shared.status = Some(Status::Idle);
             shared.running_tools.clear();
             shared.updating.clear();
+            // Claude still waits for the answer to a subagent in the background, and cancels the request if it stops it.
+            shared.questions.retain(|q| q.subagent);
             handoff::unconfirm(&mut shared.entries, "The turn ended before Claude said whether it was sent.");
             shared.asked.retain_mut(|q| {
                 q.turns -= 1;
@@ -1183,11 +1221,7 @@ fn watchdog(shared: Weak<Mutex<Shared>>, repaint: impl Fn()) {
                 s.last_event = Some(now);
                 repaint();
             }
-        } else if s.status == Some(Status::Working)
-            && !s.interrupted
-            && s.running_tools.is_empty()
-            && s.last_event.is_some_and(|t| now - t > STALL)
-        {
+        } else if s.stalled(now) {
             let req = json!({ "type": "control_request", "request_id": "watchdog-interrupt", "request": { "subtype": "interrupt" } });
             if s.write(&req.to_string()) {
                 s.interrupted = true;
@@ -1249,15 +1283,18 @@ fn grab(display: &str) -> Option<Thumbnail> {
     Some(Thumbnail { width: tw, height: th, rgba })
 }
 
+/// A call in one line. It ends in "…" when that is not all of it.
 pub fn tool_summary(block: &Value) -> String {
     let name = block["name"].as_str().unwrap_or("tool");
     let input = &block["input"];
     let detail = ["command", "file_path", "to", "pattern", "query", "description", "url", "message"]
         .iter()
         .find_map(|k| input[*k].as_str())
-        .unwrap_or("");
-    let detail: String = detail.lines().next().unwrap_or("").chars().take(120).collect();
-    if detail.is_empty() { name.into() } else { format!("{name}: {detail}") }
+        .unwrap_or("")
+        .trim();
+    let line: String = detail.lines().next().unwrap_or("").chars().take(120).collect();
+    let more = if line.len() < detail.len() { "…" } else { "" };
+    if line.is_empty() { name.into() } else { format!("{name}: {line}{more}") }
 }
 
 #[cfg(test)]
@@ -1319,7 +1356,7 @@ mod tests {
                 _ => "other".into(),
             })
             .collect();
-        assert_eq!(shown, ["in:ping from Bob", "tool:Bash: cargo build", "send:Bob", "tool:PushNotification: PR #12 opened", "out:done", "Unconfirmed:Bob"]);
+        assert_eq!(shown, ["in:ping from Bob", "tool:Bash: cargo build…", "send:Bob", "tool:PushNotification: PR #12 opened", "out:done", "Unconfirmed:Bob"]);
         assert_eq!(s.notifications, ["PR #12 opened"]);
 
         let ask = |id: &str, tool: &str| json!({"type":"control_request","request_id":id,
@@ -1329,7 +1366,117 @@ mod tests {
         apply(&mut s, &ask("b1", "Bash"));
         apply(&mut s, &json!({"type":"control_cancel_request","request_id":"q1"}));
         let ids: Vec<&str> = s.questions.iter().map(|q| q.request_id.as_str()).collect();
-        assert_eq!(ids, ["q2"]);
+        assert_eq!(ids, ["q2", "b1"]);
+    }
+
+    /// What the app wrote to a session.
+    #[derive(Clone, Default)]
+    struct Written(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Written {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn request(id: &str, tool: &str, input: Value, subagent: Option<&str>) -> String {
+        let mut event = json!({"type":"control_request","request_id":id,"request":{"subtype":"can_use_tool","tool_name":tool,"input":input}});
+        if let Some(id) = subagent {
+            event["request"]["agent_id"] = id.into();
+        }
+        event.to_string()
+    }
+
+    fn pending(agent: &Agent) -> Vec<String> {
+        agent.questions().into_iter().map(|q| q.request_id).collect()
+    }
+
+    #[test]
+    fn a_permission_request_waits_for_the_user_who_answers_that_one_only() {
+        let agent = Agent::fake(36, "Dev-ab12");
+        let written = Written::default();
+        agent.shared.lock().unwrap().stdin = Some(Box::new(written.clone()));
+        let input = json!({"command":"rm -r build","timeout":5});
+        for id in ["p1", "p2", "p3"] {
+            agent.replay(Some(&request(id, "Bash", input.clone(), None)));
+        }
+        let replies = || -> Vec<Value> { String::from_utf8(written.0.lock().unwrap().clone()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect() };
+        assert!(replies().is_empty(), "nothing is answered for the user");
+        assert_eq!(agent.busy(), Some("It waits for your answer."));
+        assert!(agent.questions().iter().all(|q| q.new && q.tool.as_deref() == Some("Bash")));
+        assert!(agent.questions().iter().all(|q| !q.new), "alerted once");
+        agent.permit("p2", true);
+        agent.permit("p2", false);
+        assert_eq!(pending(&agent), ["p1", "p3"]);
+        agent.permit("p1", false);
+        assert_eq!(pending(&agent), ["p3"]);
+        let answer = |id: &str, response: Value| json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}});
+        assert_eq!(replies(), [answer("p2", json!({"behavior":"allow","updatedInput":input})), answer("p1", json!({"behavior":"deny","message":"The user denied this."}))]);
+        let notes: Vec<Entry> = agent.log(|log| log.iter().cloned().collect());
+        assert_eq!(notes, ["You allowed Bash: rm -r build", "You denied Bash: rm -r build"].map(|t| Entry::Tool(t.into())));
+        assert!(!crate::chat_log::is_call("You allowed Bash: rm -r build"));
+    }
+
+    #[test]
+    fn a_summary_shows_that_there_is_more() {
+        let summary = |command: &str| tool_summary(&json!({"name":"Bash","input":{"command":command}}));
+        assert_eq!(summary("ls"), "Bash: ls");
+        assert_eq!(summary("ls\n"), "Bash: ls");
+        assert_eq!(summary("ls\nrm -r build"), "Bash: ls…");
+        assert_eq!(summary("\n  ls\nrm -r build"), "Bash: ls…");
+        assert_eq!(summary(&"é".repeat(120)), format!("Bash: {}", "é".repeat(120)));
+        assert_eq!(summary(&"é".repeat(121)), format!("Bash: {}…", "é".repeat(120)));
+        assert_eq!(summary(" \n"), "Bash");
+
+        let agent = Agent::fake(39, "Dev-ab12");
+        agent.shared.lock().unwrap().stdin = Some(Box::new(Written::default()));
+        agent.replay(Some(&request("p1", "Bash", json!({"command":"ls\nrm -r build"}), None)));
+        agent.permit("p1", true);
+        assert!(agent.log(|log| matches!(log.iter().last(), Some(Entry::Tool(t)) if t == "You allowed Bash: ls…")));
+    }
+
+    #[test]
+    fn a_note_that_claude_was_interrupted_is_not_a_message() {
+        let agent = Agent::fake(40, "Dev-ab12");
+        for text in ["[Request interrupted by user]", "[Request interrupted by user for tool use]\n", "[Request interrupted by user] is what I saw"] {
+            agent.replay(Some(&json!({"type":"user","message":{"content":[{"type":"text","text":text}]}}).to_string()));
+        }
+        let texts: Vec<String> = agent.log(|log| log.iter().map(|e| if let Entry::Incoming { text, .. } = e { text.clone() } else { "other".into() }).collect());
+        assert_eq!(texts, ["[Request interrupted by user] is what I saw"]);
+    }
+
+    #[test]
+    fn a_request_goes_with_what_asked_it() {
+        let agent = Agent::fake(37, "Dev-ab12");
+        let ask = || {
+            agent.replay(Some(&request("turn", "Bash", json!({}), None)));
+            agent.replay(Some(&request("question", "AskUserQuestion", json!({"questions":[]}), None)));
+            agent.replay(Some(&request("background", "Bash", json!({}), Some("a1"))));
+        };
+        ask();
+        agent.replay(Some(r#"{"type":"control_cancel_request","request_id":"turn"}"#));
+        assert_eq!(pending(&agent), ["question", "background"]);
+        // A subagent in the background still waits once the turn is over.
+        agent.replay(Some(r#"{"type":"result","subtype":"success"}"#));
+        assert_eq!(pending(&agent), ["background"]);
+        agent.replay(Some(r#"{"type":"control_cancel_request","request_id":"background"}"#));
+        assert!(pending(&agent).is_empty());
+        ask();
+        agent.replay(None);
+        assert!(pending(&agent).is_empty());
+    }
+
+    #[test]
+    fn a_turn_that_waits_for_the_user_is_not_stalled() {
+        let start = Instant::now();
+        let late = start + STALL + Duration::from_secs(1);
+        let mut s = Shared { status: Some(Status::Working), last_event: Some(start), ..Default::default() };
+        assert!(s.stalled(late) && !s.stalled(start));
+        apply(&mut s, &serde_json::from_str(&request("p1", "Bash", json!({}), None)).unwrap());
+        assert!(!s.stalled(late));
     }
 
     #[test]

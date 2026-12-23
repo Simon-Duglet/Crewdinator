@@ -97,11 +97,14 @@ it has none). Give the lead the work, or pick any other agent in the list to tal
 - **Skills**, or typing `/`, lists the agent's skills and commands. **Attach** adds files; Ctrl+V pastes files or
   screenshots.
 - Tool calls in a row are folded into one line; click it to see them. A copy of the chat has only the opened ones.
-- **Permissions** sets the permission mode of the whole team: `auto` (the default), `acceptEdits`, `dontAsk` or
-  `bypassPermissions`. Nobody can answer a permission prompt in these sessions, so anything the mode does not allow
-  is denied.
+- **Permissions** sets the permission mode of the whole team: `auto` (the default), `acceptEdits`, `manual`, `dontAsk` or
+  `bypassPermissions`. `manual` is the strictest that asks: an agent needs your permission for nearly everything but
+  reading in its folder, the task list and messages to teammates. `dontAsk` never asks, and denies what is not allowed already.
+- When an agent needs your permission, a card at the top right of the page shows the tool and all of its input, with
+  **Allow** and **Deny**, along with a desktop notification. The answer counts for that call only, and the agent waits
+  until you give it. For a team on another machine, answer on that machine.
 - When an agent asks you a question, a card with its choices and an **Other** field appears at the top right of the page,
-  along with a desktop notification.
+  along with a desktop notification. Not in `dontAsk`: Claude Code then denies the question itself.
 - To be notified of events, say so in the team rules, for example "Notify me when a PR is created."
 - A message from one agent to another shows in the sender's chat as sending, sent, not sent or not confirmed. It
   appears in the other agent's chat once Claude reports it as sent, which does not mean it was read. **Retry** asks the
