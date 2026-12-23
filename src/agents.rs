@@ -38,6 +38,7 @@ impl Row {
             (NodeState::Off, _) => "off",
             (NodeState::Starting, _) => "starting",
             (NodeState::Idle, _) => "idle",
+            (NodeState::Paused, _) => "paused",
             (NodeState::Done, _) => "done",
             (NodeState::Failed, _) => "stopped",
         };
@@ -178,6 +179,8 @@ mod tests {
         assert_eq!(status("Developer", NodeState::Working, None), "Working");
         assert_eq!(status("QA", NodeState::Idle, None), "QA · idle");
         assert_eq!(status("QA", NodeState::Idle, Some("8")), "QA · idle, on #8");
+        assert_eq!(status("", NodeState::Paused, None), "Paused");
+        assert_eq!(status("QA", NodeState::Paused, Some("8")), "QA · paused, on #8");
         assert_eq!(status("QA", NodeState::Failed, None), "QA · stopped");
         assert_eq!(status("QA", NodeState::Off, Some("8")), "QA · off");
     }

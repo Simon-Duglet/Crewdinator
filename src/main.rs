@@ -47,6 +47,11 @@ use theme::{NodeState, state_color};
 /// Agents the app is running, keyed by (team name, member name).
 type Running = HashMap<(String, String), Agent>;
 
+/// Whether an agent of `team` is still paused by the user. The app then starts nothing in the team by itself.
+fn on_hold(running: &Running, team: &str) -> bool {
+    running.iter().any(|((t, _), a)| t == team && a.paused())
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum View {
     Design,
@@ -228,6 +233,8 @@ struct Factory {
     action_edit: Option<ActionEdit>,
     /// The action whose fields are being filled in before it is sent.
     action_run: Option<ActionRun>,
+    /// The message to all agents being written, with the name of their team.
+    message_all: Option<(String, String)>,
     /// The Roles page's recommended models, while they are previewed.
     preset: Option<presets::Preview>,
     /// The setup wizard, while it is open.
@@ -328,6 +335,7 @@ impl Factory {
             secret_form: SecretForm::default(),
             action_edit: None,
             action_run: None,
+            message_all: None,
             preset: None,
             wizard: None,
             links: remote::Links::default(),
@@ -409,6 +417,22 @@ impl Factory {
         self.ledger.stop(team, &mut self.running);
     }
 
+    /// Sends every agent of the running team `text`, as from its chat, and says which ones it did not reach.
+    fn send_to_all(&mut self, team: &str, text: &str) {
+        let Some(t) = self.store.teams.iter().find(|t| t.name == team) else { return };
+        let lead = t.lead_name();
+        let mut missed = Vec::new();
+        for name in std::iter::once(&lead).chain(t.members.iter().map(|m| &m.name)) {
+            let agent = self.running.get_mut(&(team.to_string(), name.clone()));
+            if !agent.is_some_and(|a| a.status() != Status::Exited && a.send(text, &[])) {
+                missed.push(if *name == lead { "Team lead" } else { name });
+            }
+        }
+        if !missed.is_empty() {
+            self.notifications.push((team.into(), format!("Your message did not reach: {}. Not running.", missed.join(", ")), false));
+        }
+    }
+
     /// Displays another team.
     fn show_team(&mut self, index: usize) {
         self.selected = index;
@@ -435,8 +459,8 @@ impl Factory {
         self.notifications.push((team.name, problem, false));
     }
 
-    /// Sends each due routine's prompt to its team's lead. A run that finds the lead stopped is skipped, not queued,
-    /// and runs missed while the app was closed are not caught up.
+    /// Sends each due routine's prompt to its team's lead. A run that finds the lead stopped or the team paused is
+    /// skipped, not queued, and runs missed while the app was closed are not caught up.
     fn run_routines(&mut self) {
         let now = history::now();
         let mut live = HashMap::new();
@@ -453,7 +477,8 @@ impl Factory {
                     continue;
                 }
                 live.insert(key, r.schedule.next_after(now));
-                if let Some(agent) = self.running.get_mut(&lead)
+                if !on_hold(&self.running, &team.name)
+                    && let Some(agent) = self.running.get_mut(&lead)
                     && agent.status() != Status::Exited
                 {
                     agent.send(&format!("[Routine: {}]\n{}", r.name, r.prompt.trim()), &[]);
@@ -762,8 +787,25 @@ fn team_header(ui: &mut egui::Ui, f: &mut Factory) {
     let running = f.running.keys().any(|(t, _)| *t == team.name);
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 46.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().interact_size.y = 36.0;
+        // With their texts the controls take 700 points, and the team's name needs some too.
+        let wide = ui.available_width() > 900.0;
         if running {
             stop = ui.add(theme::danger(ui, theme::icon::STOP, "Stop team")).clicked();
+            let agents = || f.running.iter().filter(|((t, _), _)| *t == team.name).map(|(_, a)| a);
+            let outline = ui.visuals().widgets.inactive.bg_stroke;
+            let look = |b: egui::Button<'static>| b.frame_when_inactive(true).stroke(outline).min_size(egui::vec2(36.0, 36.0));
+            let pause = ui.add_enabled_ui(agents().any(Agent::can_pause), |ui| {
+                theme::tool(ui, theme::icon::PAUSE, "Pause all", "Interrupt every agent that is working and stop its subagents. Each one waits until you send it a message.", wide, look)
+            });
+            if pause.inner.on_disabled_hover_text("Pause all\nNo agent is working.").clicked() {
+                agents().for_each(Agent::pause);
+            }
+            let message = ui.add_enabled_ui(agents().any(|a| a.status() != Status::Exited), |ui| {
+                theme::tool(ui, theme::icon::MESSAGE_ALL, "Message all", "Send every agent of the team the same message.", wide, look)
+            });
+            if message.inner.on_disabled_hover_text("Message all\nNo agent is running.").clicked() {
+                f.message_all = Some((team.name.clone(), String::new()));
+            }
         } else if ui.add_enabled(!team.members.is_empty(), theme::primary(ui, "Start team")).on_disabled_hover_text("Add an agent in Design first.").clicked() {
             start_team(team, &mut f.running, &mut f.tags, &f.planner);
         }
@@ -777,16 +819,28 @@ fn team_header(ui: &mut egui::Ui, f: &mut Factory) {
             });
             combo.response.on_hover_text(hint).on_disabled_hover_text(hint);
         });
-        ui.label("Permissions");
+        // The team's name comes before these.
+        if ui.available_width() > 400.0 {
+            ui.label("Permissions");
+        }
         ui.add_space(8.0);
-        if running {
+        if running && ui.available_width() > 300.0 {
             usage_view::run(ui, f.ledger.book(team));
         }
         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add(egui::Label::new(theme::bold(ui, &team.name).size(20.0)).truncate());
-            let dir = egui::RichText::new(team.working_dir()).monospace().color(ui.visuals().weak_text_color());
-            ui.add(egui::Label::new(dir).truncate());
+            let mut paused: Vec<&str> = f.running.iter().filter(|((t, _), a)| *t == team.name && a.paused()).map(|((_, name), _)| if *name == team.lead_name() { "Team lead" } else { name.as_str() }).collect();
+            paused.sort_unstable();
+            // In the place of the folder, so that it takes no room from the controls.
+            if paused.is_empty() {
+                let dir = egui::RichText::new(team.working_dir()).monospace().color(ui.visuals().weak_text_color());
+                ui.add(egui::Label::new(dir).truncate());
+            } else {
+                let text = if let [_] = paused[..] { "1 agent paused".to_string() } else { format!("{} agents paused", paused.len()) };
+                let why = "Each one waits for a message from you, and does not react to its teammates before that. Until then the app starts nothing in this team by itself. Message all sets all of them going again.";
+                ui.add(egui::Label::new(egui::RichText::new(text).color(state_color(ui, NodeState::Paused))).truncate()).on_hover_text(format!("Paused: {}\n{why}", paused.join(", ")));
+            }
         });
     });
     if stop {
@@ -973,6 +1027,7 @@ fn page(ui: &mut egui::Ui, f: &mut Factory, remotes: Option<&remote::Remotes>) {
         ui.allocate_rect(rect, egui::Sense::hover());
     });
     action_dialogs(ui.ctx(), f);
+    message_all_dialog(ui.ctx(), f);
     presets::dialog(ui.ctx(), &mut f.preset, &mut f.store.teams);
 }
 
@@ -1111,8 +1166,10 @@ fn page_title(ui: &mut egui::Ui, name: &str, about: &str, actions: impl FnOnce(&
     ui.add_space(8.0);
 }
 
-fn state_of_agent(status: Status) -> NodeState {
-    match status {
+fn state_of_agent(agent: &Agent) -> NodeState {
+    match agent.status() {
+        // Also while its turn is still being interrupted.
+        _ if agent.paused() => NodeState::Paused,
         Status::Starting => NodeState::Starting,
         Status::Working => NodeState::Working,
         Status::Idle => NodeState::Idle,
@@ -1138,7 +1195,7 @@ fn agent_rows(team: &Team, running: &Running, sessions: &[&live::Session], tasks
         agents::Row {
             title: title.into(),
             role: role.into(),
-            state: agent.map(|a| state_of_agent(a.status())).or(live).unwrap_or(NodeState::Off),
+            state: agent.map(state_of_agent).or(live).unwrap_or(NodeState::Off),
             task: task.map(|t| (t.id.clone(), t.subject.clone())),
             activity: String::new(),
             thumbnail: agent.and_then(|a| a.thumbnail()),
@@ -1200,7 +1257,7 @@ fn task_panel(ui: &mut egui::Ui, f: &mut Factory, remotes: Option<&remote::Remot
         f.clear_tasks();
     }
     let team = &f.store.teams[f.selected];
-    let runs = f.running.iter().filter(|((t, _), a)| *t == team.name && a.status() != Status::Exited).map(|((_, name), a)| (name.clone(), state_of_agent(a.status()))).collect::<Vec<_>>();
+    let runs = f.running.iter().filter(|((t, _), a)| *t == team.name && a.status() != Status::Exited).map(|((_, name), a)| (name.clone(), state_of_agent(a))).collect::<Vec<_>>();
     let trace = |task: &tasks::Task| {
         let cost = f.ledger.book(team).map_or(0.0, |b| b.cost_of(task));
         let (sent, failed) = f.handoffs.about(&team.name, &task.id);
@@ -1973,6 +2030,38 @@ fn actions_page(ui: &mut egui::Ui, team: &mut Team, edit: &mut Option<ActionEdit
     }
 }
 
+/// Where the user writes a message to every agent of a team.
+fn message_all_dialog(ctx: &egui::Context, f: &mut Factory) {
+    let Some((team, text)) = &mut f.message_all else { return };
+    let running = f.running.iter().any(|((t, _), a)| t == team && a.status() != Status::Exited);
+    let (mut send, mut cancel) = (false, false);
+    // Not closed by a click outside, so a stray click does not lose the text.
+    theme::dialog(ctx, "message_all", 480.0, |ui| {
+        ui.add(egui::Label::new(theme::bold(ui, format!("Message all agents of {team}")).size(16.0)).wrap());
+        let field = egui::ScrollArea::vertical().id_salt("message_all_text").max_height(240.0).show(ui, |ui| {
+            let keys = KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter);
+            ui.add(theme::area(text, 4).hint_text("Message the lead and every other agent").return_key(keys))
+        });
+        let field = field.inner;
+        if ui.memory(|m| m.focused().is_none()) {
+            field.request_focus();
+        }
+        let ready = running && !text.trim().is_empty();
+        send = ready && field.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
+        ui.add(egui::Label::new(theme::small(ui, "One that is busy gets it as from its chat. One that is paused goes on.")).wrap());
+        theme::split(ui, |_| {}, |ui| {
+            let button = ui.add_enabled(ready, theme::primary(ui, "Send to all"));
+            send |= button.on_disabled_hover_text(if running { "Write a message first." } else { "The team is not running." }).clicked();
+            cancel = ui.button("Cancel").clicked();
+        });
+    });
+    if send && let Some((team, text)) = f.message_all.take() {
+        f.send_to_all(&team, text.trim());
+    } else if cancel || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        f.message_all = None;
+    }
+}
+
 /// The Actions page's dialogs: creating or editing an action, and filling in one's fields to send it to the lead.
 fn action_dialogs(ctx: &egui::Context, f: &mut Factory) {
     use team::{ActionField, FieldKind};
@@ -2367,7 +2456,8 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
         response.request_focus();
     }
 
-    let (working, exited, at_rest) = (agent.status() == Status::Working, agent.status() == Status::Exited, agent.at_rest());
+    let paused = agent.paused();
+    let (working, exited, at_rest) = (agent.status() == Status::Working && !paused, agent.status() == Status::Exited, agent.busy().is_none());
     let again = exited.then(|| start_again(team, &key.1, agent, planner.raised(&key)));
     let tag = tags.get(&team.name).map_or("", |t| t.as_str());
     let view = views.entry(key.clone()).or_insert_with(chat_log::View::live);
@@ -2386,6 +2476,9 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
             ui.spacing_mut().item_spacing.y = 8.0;
             if working {
                 ui.weak(format!("{title} is working…"));
+            }
+            if paused {
+                ui.weak(format!("{title} is paused. Send it a message to go on."));
             }
             if let Some(again) = again {
                 ui.colored_label(ui.visuals().error_fg_color, format!("{title} is stopped."));
@@ -3224,7 +3317,9 @@ mod tests {
             f.running.insert(key.clone(), agent);
             f.record_sessions();
             let agent = f.running.get_mut(&key).unwrap();
-            said.into_iter().for_each(|text| agent.send(text, &[]));
+            if let Some(text) = said {
+                agent.send(text, &[]);
+            }
             f.record_sessions();
             f.store.history.iter().map(|h| format!("{}: {}", h.id, h.preview)).collect::<Vec<_>>()
         };
@@ -3989,6 +4084,136 @@ mod tests {
         assert_eq!(f.attachments, [std::path::PathBuf::from("/tmp/b.png")]);
         f.running.clear();
         assert!(chat(&mut f, None).iter().any(|t| t == "Start the team to talk to its agents."));
+    }
+
+    /// Draws the header and the dialogs of app `f`, `width` wide, clicks `click` if given, and returns the texts.
+    fn header(ctx: &egui::Context, f: &mut super::Factory, width: f32, click: Option<&str>) -> Vec<(egui::Rect, String)> {
+        crate::worktree::tests::draw(ctx, width, click, |ui| {
+            super::team_header(ui, f);
+            super::message_all_dialog(ui.ctx(), f);
+        })
+    }
+
+    /// Team "A" of a lead at rest, Dev in a turn, QA that stopped, and Late, who was added since.
+    fn mixed_team(lists: &crate::tasks::tests::Lists) -> super::Factory {
+        let mut f = app(lists);
+        let team = &mut f.store.teams[0];
+        team.members = vec![Member::new("Dev", Role::Developer), Member::new("QA", Role::Qa), Member::new("Late", Role::Developer)];
+        let lead = team.lead_name();
+        for (pid, name) in [(97, lead.as_str()), (98, "Dev"), (99, "QA")] {
+            f.running.insert(("A".into(), name.into()), crate::runner::Agent::fake(pid, name));
+        }
+        f.running[&("A".to_string(), "Dev".to_string())].replay(Some(r#"{"type":"system","subtype":"init"}"#));
+        f.running[&("A".to_string(), "QA".to_string())].replay(None);
+        f
+    }
+
+    #[test]
+    fn the_header_fits_and_has_the_controls_of_all_agents_only_while_the_team_runs() {
+        let lists = crate::tasks::tests::Lists::new("app-header");
+        let (ctx, mut f) = (context(), mixed_team(&lists));
+        f.store.teams[0].permission_mode = "bypassPermissions".into();
+        f.refresh_teams();
+        // The narrowest is that of the smallest window with the widest teams panel.
+        for width in [512.0, 700.0, 890.0, 910.0, 1000.0] {
+            let texts = header(&ctx, &mut f, width, None);
+            assert_fit(&texts, width);
+            let has = |text: &str| texts.iter().any(|(_, t)| t == text);
+            assert!(has("Stop team") && has(super::theme::icon::PAUSE) && has(super::theme::icon::MESSAGE_ALL), "{texts:?}");
+            assert_eq!((has("Pause all"), has("Message all")), (width > 900.0, width > 900.0), "{width}");
+        }
+        f.running.clear();
+        let texts = header(&ctx, &mut f, 1000.0, None);
+        assert!(texts.iter().all(|(_, t)| t != "Pause all" && t != "Message all"), "{texts:?}");
+    }
+
+    #[test]
+    fn pause_all_leaves_agents_at_rest_alone_and_holds_what_the_app_sends_by_itself() {
+        let lists = crate::tasks::tests::Lists::new("app-pause");
+        let (ctx, mut f) = (context(), mixed_team(&lists));
+        let paused = |f: &super::Factory| -> Vec<String> { f.running.iter().filter(|(_, a)| a.paused()).map(|((_, n), _)| n.clone()).collect() };
+        header(&ctx, &mut f, 1000.0, Some("Pause all"));
+        assert_eq!(paused(&f), ["Dev"]);
+        assert!(super::on_hold(&f.running, "A") && !super::on_hold(&f.running, "B"));
+        use super::NodeState;
+        let states = |f: &super::Factory| super::agent_rows(&f.store.teams[0], &f.running, &[], &[]).iter().map(|r| r.state).collect::<Vec<_>>();
+        let at_rest = states(&f)[0];
+        assert_eq!(states(&f), [at_rest, NodeState::Paused, NodeState::Failed, NodeState::Off]);
+        assert_ne!(at_rest, NodeState::Paused);
+        for width in [512.0, 1000.0] {
+            let texts = header(&ctx, &mut f, width, None);
+            assert_fit(&texts, width);
+            assert!(texts.iter().any(|(_, t)| t == "1 agent paused"), "{width}: {texts:?}");
+        }
+        // A message to the lead does not set Dev going, and that shows.
+        let lead = f.store.teams[0].lead_name();
+        f.running.get_mut(&("A".into(), lead)).unwrap().send("Go on", &[]);
+        assert_eq!(states(&f)[..2], [NodeState::Working, NodeState::Paused]);
+        f.chat_with = "Dev".into();
+        assert!(chat(&mut f, None).iter().any(|t| t == "Dev is paused. Send it a message to go on."));
+
+        let lead = ("A".to_string(), f.store.teams[0].lead_name());
+        let routine = crate::team::Routine { prompt: "Look".into(), ..crate::team::Routine::new("R") };
+        f.store.teams[0].routines.push(routine);
+        let told = |f: &super::Factory| f.running[&lead].log(|log| log.iter().filter(|e| matches!(e, super::Entry::User(_))).count());
+        let run = |f: &mut super::Factory| {
+            f.run_routines();
+            f.routine_next.values_mut().for_each(|next| *next = 0);
+            f.run_routines();
+        };
+        run(&mut f);
+        assert_eq!(told(&f), 1, "skipped");
+        f.running.get_mut(&("A".into(), "Dev".into())).unwrap().send("Go on", &[]);
+        assert!(paused(&f).is_empty());
+        assert_eq!(states(&f)[1], NodeState::Working);
+        assert!(header(&ctx, &mut f, 1000.0, None).iter().all(|(_, t)| !t.contains("paused")));
+        run(&mut f);
+        assert_eq!(told(&f), 2);
+    }
+
+    #[test]
+    fn pause_all_takes_the_permission_cards_away_and_leaves_their_agents_paused() {
+        let lists = crate::tasks::tests::Lists::new("app-pause-cards");
+        let (ctx, mut f) = (context(), mixed_team(&lists));
+        f.store.teams[0].worktrees = true;
+        let seat = |name: &str| ("A".to_string(), name.to_string());
+        let lead = f.store.teams[0].lead_name();
+        let ask = |id: &str, subagent: serde_json::Value| {
+            serde_json::json!({"type": "control_request", "request_id": id, "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}, "agent_id": subagent}}).to_string()
+        };
+        // Dev waits in its turn; the lead is at rest, but its subagent in the background waits.
+        f.running[&seat("Dev")].replay(Some(&ask("p1", serde_json::Value::Null)));
+        f.running[&seat(&lead)].replay(Some(r#"{"type":"system","subtype":"task_started","task_id":"a1","task_type":"local_agent"}"#));
+        f.running[&seat(&lead)].replay(Some(&ask("p2", "a1".into())));
+        assert_eq!(super::questions(&f.running).len(), 2);
+        header(&ctx, &mut f, 1000.0, Some("Pause all"));
+        assert!(super::questions(&f.running).is_empty());
+        // The planner goes by the seats: it starts no task in a worktree while one is paused.
+        let seats = crate::sessions::seats(&f.running);
+        for name in [lead.as_str(), "Dev"] {
+            assert!(seats[&seat(name)].paused && !seats[&seat(name)].at_rest, "{name}");
+        }
+        assert!(header(&ctx, &mut f, 1000.0, None).iter().any(|(_, t)| t == "2 agents paused"));
+    }
+
+    #[test]
+    fn a_message_to_all_is_in_every_chat_and_says_whom_it_did_not_reach() {
+        let lists = crate::tasks::tests::Lists::new("app-all");
+        let (ctx, mut f) = (context(), mixed_team(&lists));
+        f.running[&("A".to_string(), "Dev".to_string())].pause();
+        header(&ctx, &mut f, 1000.0, Some("Message all"));
+        assert!(f.message_all.is_some());
+        // Nothing to send yet.
+        header(&ctx, &mut f, 1000.0, Some("Send to all"));
+        f.message_all.as_mut().unwrap().1 = " Wrap up \n".into();
+        header(&ctx, &mut f, 1000.0, Some("Send to all"));
+        assert!(f.message_all.is_none());
+        for (name, got) in [(f.store.teams[0].lead_name(), true), ("Dev".into(), true), ("QA".into(), false)] {
+            let agent = &f.running[&("A".to_string(), name.clone())];
+            assert_eq!(agent.log(|log| log.iter().any(|e| *e == super::Entry::User("Wrap up".into()))), got, "{name}");
+            assert!(!agent.paused());
+        }
+        assert_eq!(f.notifications, [("A".to_string(), "Your message did not reach: QA, Late. Not running.".to_string(), false)]);
     }
 
     #[test]

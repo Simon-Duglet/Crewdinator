@@ -10,6 +10,8 @@ pub enum NodeState {
     Starting,
     Working,
     Idle,
+    /// By the user, until they send it a message.
+    Paused,
     Done,
     Failed,
 }
@@ -22,11 +24,13 @@ impl NodeState {
             (NodeState::Starting, true) => [58, 163, 255],
             (NodeState::Working | NodeState::Done, true) => [134, 203, 60],
             (NodeState::Idle, true) => [255, 158, 43],
+            (NodeState::Paused, true) => [184, 148, 255],
             (NodeState::Failed, true) => [255, 92, 92],
             (NodeState::Off, false) => [138, 145, 160],
             (NodeState::Starting, false) => [38, 110, 222],
             (NodeState::Working | NodeState::Done, false) => [76, 125, 24],
             (NodeState::Idle, false) => [179, 102, 15],
+            (NodeState::Paused, false) => [118, 72, 200],
             (NodeState::Failed, false) => [206, 48, 48],
         }
     }
@@ -286,6 +290,8 @@ pub mod icon {
     pub const CHECK: &str = "✔";
     pub const STOP: &str = "\u{f04d}";
     pub const START: &str = "\u{f04b}";
+    pub const PAUSE: &str = "\u{f04c}";
+    pub const MESSAGE_ALL: &str = "\u{f0a1}";
     pub const CLOSED: &str = "\u{f105}";
     pub const OPEN: &str = "\u{f107}";
     pub const CLOSE: &str = "\u{f00d}";
@@ -365,7 +371,8 @@ pub fn bar(ui: &mut egui::Ui, part: f32, color: Color32) {
     }
 }
 
-/// The dot that says how an agent is: a ring while it does nothing, and it pulses while it works.
+/// The dot that says how an agent is: a ring while it does nothing, two bars while it is paused, and it pulses while it
+/// works.
 pub fn dot(ui: &egui::Ui, center: egui::Pos2, state: NodeState) {
     match state {
         NodeState::Working => {
@@ -375,6 +382,11 @@ pub fn dot(ui: &egui::Ui, center: egui::Pos2, state: NodeState) {
         }
         NodeState::Off | NodeState::Idle => {
             ui.painter().circle_stroke(center, 3.0, Stroke::new(2.0, ui.visuals().weak_text_color()));
+        }
+        NodeState::Paused => {
+            for x in [-2.5, 2.5] {
+                ui.painter().vline(center.x + x, center.y - 4.5..=center.y + 4.5, Stroke::new(3.0, state_color(ui, state)));
+            }
         }
         _ => {
             ui.painter().circle_filled(center, 4.0, state_color(ui, state));

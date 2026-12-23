@@ -371,7 +371,7 @@ impl Handoffs {
                 let Some(name) = self.seat(team, &attempt.to, tags) else { continue };
                 let ready = running.get(&(team.clone(), name.clone())).is_some_and(&registered);
                 if let Some(since) = self.waiting.get(&attempt.id) {
-                    if ready && agent.at_rest() {
+                    if ready && agent.at_rest() && !crate::on_hold(running, team) {
                         asks.push((key.clone(), attempt.clone()));
                     } else if !ready && now.duration_since(*since) >= READY_TIMEOUT {
                         let secs = READY_TIMEOUT.as_secs();
@@ -587,6 +587,24 @@ mod tests {
         assert_eq!(t.attempts(), [attempt("m1", None, Sent)]);
         assert_eq!((t.received(), t.animations), (vec!["task 17".to_string()], 1));
         assert!(t.agent("T-lead").at_rest());
+    }
+
+    #[test]
+    fn the_app_asks_for_no_retry_while_the_user_has_an_agent_of_the_team_paused() {
+        let mut t = Team::new();
+        let ann = Agent::fake(12, "Ann-ab12");
+        ann.replay(Some(TURN_START));
+        ann.pause();
+        t.running.insert(seat("Ann"), ann);
+        t.up = false;
+        t.lead(&[call("m1", "Bob-ab12", "task 17"), result("m1", UNREACHABLE, false), TURN_END.into()]);
+        t.up = true;
+        t.tick(1);
+        t.tick(1);
+        assert_eq!(t.asks(), 0);
+        t.running.get_mut(&seat("Ann")).unwrap().send("Go on", &[]);
+        t.tick(1);
+        assert_eq!(t.asks(), 1);
     }
 
     #[test]

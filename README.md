@@ -71,8 +71,8 @@ Teams are saved as you edit them. **Export…** and **Import team…** move a te
 
 - **Left**: your teams, the pages of the selected one (Chat, Usage, Design, Roles, Actions, Routines, Secrets and Remote
   link), and your Claude usage limits at the bottom. **+** adds a team, and the button next to it imports one.
-- **Top**: the selected team and its folder, what its run used so far, its **Permissions**, and **Start team** or
-  **Stop team**.
+- **Top**: the selected team and its folder, what its run used so far, its **Permissions**, and **Start team**, or while
+  it runs **Message all**, **Pause all** and **Stop team**. In a narrow window the first two are only icons.
 - **Middle**: the page you picked. **Chat** has the team's agents on its left, the lead first: each with what it is doing,
   the task it is on, and a live preview of its desktop if it has one. Click an agent to chat with it. Right-click one to
   copy or remove it, or to paste or add another; right-click the space below them to change the **Theme** too: Dark,
@@ -113,6 +113,16 @@ it has none). Give the lead the work, or pick any other agent in the list to tal
 - Next to an agent's name, the chat shows the tokens and cost of its session; the top of the window shows those of the
   team since **Start team**. Hover for the breakdown.
 - **History** lists an agent's past conversations. Click one to read it, and **Reopen** to continue it.
+- **Message all** sends one message to the lead and every other agent, as if you wrote it in each chat. A notification
+  names those it did not reach.
+- **Pause all** interrupts every agent that is working; the others are left alone. Their subagents are stopped, along
+  with the commands those started; the chat names each one, also one that could not be stopped. The agent is told, so
+  it can start them again. Commands an agent itself runs in the background, such as a dev server or a build, go on.
+  The sessions stay, with all they remember, and a question or a permission request that waited for you is taken
+  back. A paused agent goes on when you send it a message, or with **Message all**. Until then nothing else sets it going: a message from a
+  teammate, or background work that finishes, is kept in its conversation, and it reads that once it goes on. The
+  agent list shows it as paused, and the top of the window counts the paused agents. As long as there is one, the app
+  also starts no tasks, sends no messages of its own in that team, and skips its routines.
 - **Stop team**, or closing the app, ends every session.
 
 No two teams have the same name, and no two agents of a team; stop the team to change one. The app adds a random suffix
@@ -240,7 +250,7 @@ goes. **▶** asks for the values and sends the result to the lead, which must b
 ### Routines
 
 Prompts sent to the lead on a schedule: every so many minutes or hours, or at a set time on chosen days. They run only
-while the app and the lead are running. Missed runs are skipped.
+while the app and the lead are running, and no agent of the team is paused. Missed runs are skipped.
 
 ### Secrets
 

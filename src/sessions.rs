@@ -39,6 +39,8 @@ pub struct Seat {
     pub session: Option<String>,
     pub at_rest: bool,
     pub exited: bool,
+    /// The user paused it.
+    pub paused: bool,
     /// Its session, once there is something in it to resume.
     pub conversation: Option<String>,
     /// It is stopped, as the session it was to go back to is not there.
@@ -65,6 +67,7 @@ pub fn seats(running: &Running) -> Seats {
         session: a.session_id(),
         at_rest: a.at_rest(),
         exited: a.status() == Status::Exited,
+        paused: a.paused(),
         conversation: a.conversation(),
         missing: a.missing(),
         context: a.context(),
@@ -427,6 +430,10 @@ impl Planner {
         let mut restarts = Vec::new();
         for team in &store.teams.clone() {
             let Some(list) = board.valid(team) else { continue };
+            // The user paused the team: nothing starts, nobody is told anything, until they set it going again.
+            if seats.iter().any(|((t, _), s)| *t == team.name && s.paused) {
+                continue;
+            }
             let before = (restarts.len(), self.tells.len());
             for m in &team.members {
                 let Some(r) = self.plan_member(store, team, list, m, seats, places) else { continue };
@@ -1747,6 +1754,22 @@ pub mod tests {
         w.tells();
         w.place(1, Place::Ready(tree(1)));
         assert_eq!(w.step(), ["Fresh: task #1 starts in a new session, in its worktree on branch b1"]);
+    }
+
+    #[test]
+    fn nothing_starts_while_the_user_has_an_agent_of_the_team_paused() {
+        let mut w = World::with("on-hold", Fresh);
+        w.store.teams[0].worktrees = true;
+        w.seats.values_mut().for_each(|s| s.worktrees = true);
+        w.seats.get_mut(&("T".into(), "QA".into())).unwrap().paused = true;
+        w.task(1, "pending", NONE);
+        w.place(1, Place::Ready(tree(1)));
+        for _ in 0..3 {
+            assert_eq!(w.decide(), []);
+            assert_eq!(w.tells(), []);
+        }
+        w.seats.values_mut().for_each(|s| s.paused = false);
+        assert_eq!(w.step().len(), 1);
     }
 
     #[test]

@@ -1236,6 +1236,7 @@ fn master_tick(m: &mut MasterLink, team: &Team, list: &tasks::List, before: &Sea
         }
     }
     if !m.completions.is_empty()
+        && !crate::on_hold(running, &team.name)
         && let Some(lead) = running_lead(team, running)
     {
         for (item, machine) in m.completions.drain(..) {
@@ -1272,6 +1273,7 @@ fn worker_tick(
         }
     }
     if !w.tasks.is_empty()
+        && !crate::on_hold(running, &team.name)
         && let Some(lead) = running_lead(team, running)
     {
         for item in w.tasks.drain(..) {

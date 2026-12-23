@@ -141,7 +141,7 @@ struct Shared {
     /// Claude's id for this conversation, from the first event that carries it.
     session_id: Option<String>,
     /// Tasks (background Bash, subagents) started but not yet notified as finished; the agent is waiting on them.
-    open_tasks: std::collections::HashSet<String>,
+    open_tasks: std::collections::HashMap<String, BackgroundTask>,
     /// When the session last wrote to stdout, or was last sent a message.
     last_event: Option<Instant>,
     /// Tool calls the model made that have no result yet; while one runs, silence is the tool, not the API.
@@ -152,6 +152,10 @@ struct Shared {
     retry_at: Option<Instant>,
     /// The watchdog interrupted a stalled turn; the turn's end is then resumed like a connection error.
     interrupted: bool,
+    /// Claude is in a turn: from its `init` to its `result`.
+    in_turn: bool,
+    /// The user paused it, and has not sent it a message since. Nothing else sets it going again.
+    paused: bool,
     /// For its reports: see `Report`.
     launch: u32,
     /// The session it was started on, if not a new one.
@@ -174,6 +178,23 @@ struct Shared {
     completed: Vec<String>,
     /// There is no session `resume`.
     missing: bool,
+}
+
+/// Background Bash, or a subagent.
+struct BackgroundTask {
+    /// It calls the model, as a shell command does not.
+    subagent: bool,
+    about: String,
+    /// When Claude was asked to stop it, until the user is told that it did not.
+    stopping: Option<Instant>,
+}
+
+impl BackgroundTask {
+    /// The one a `task_started` event tells of.
+    fn of(event: &Value) -> Self {
+        let subagent = matches!(event["task_type"].as_str(), Some("local_agent" | "local_workflow"));
+        Self { subagent, about: event["description"].as_str().unwrap_or("").into(), stopping: None }
+    }
 }
 
 /// What an agent recorded of a task it checked, with `{"qa": "pass"}` or `{"qa": "fail"}` in the task's metadata.
@@ -283,6 +304,11 @@ const RETRY_DELAY: Duration = Duration::from_secs(20);
 /// A turn waiting on the model with no output this long is taken as a dead connection and interrupted.
 /// Claude Code's own watchdog (see the env in `Agent::start`) normally catches it within a minute; this is the backstop.
 const STALL: Duration = Duration::from_secs(10 * 60);
+const INTERRUPT: &str = r#"{"type":"control_request","request_id":"interrupt","request":{"subtype":"interrupt"}}"#;
+/// Claude ends a subagent at once. One it has not ended after this long goes on.
+const STOP_LIMIT: Duration = Duration::from_secs(10);
+/// Starts the id of a request to stop a task; that of the task follows.
+const STOP_ID: &str = "stop-";
 const RESUME_PROMPT: &str = "[Crewdinator] The connection to the API dropped and your last turn was cut off. Continue where you left off.";
 
 /// A tool call that waits until the app answers its `can_use_tool` request: a question of the agent, or a call the
@@ -508,7 +534,8 @@ impl Agent {
         }
     }
 
-    pub fn send(&mut self, text: &str, files: &[std::path::PathBuf]) {
+    /// Sends it a message, which also ends a pause. False when it is not running.
+    pub fn send(&mut self, text: &str, files: &[std::path::PathBuf]) -> bool {
         let (text, content) = crate::attach::message(text, files);
         let line = json!({ "type": "user", "message": { "role": "user", "content": content } }).to_string();
         let mut shared = self.shared.lock().unwrap();
@@ -518,9 +545,39 @@ impl Agent {
             shared.status = Some(Status::Working);
             shared.last_event = Some(Instant::now());
             shared.retry_at = None;
+            shared.paused = false;
         } else {
             shared.entries.push(Entry::Error("The session is not running; message not sent.".into()));
         }
+        sent
+    }
+
+    /// Whether there is something to pause: a turn, background work, a question, or another try after a lost connection.
+    pub fn can_pause(&self) -> bool {
+        self.shared.lock().unwrap().can_pause()
+    }
+
+    /// Interrupts what it does, for the user, and stops its subagents; shell commands in the background go on. The session
+    /// stays, and waits for a message from the user.
+    pub fn pause(&self) {
+        let mut shared = self.shared.lock().unwrap();
+        if !shared.can_pause() {
+            return;
+        }
+        (shared.paused, shared.interrupted, shared.retry_at) = (true, false, None);
+        // Claude takes them back too, but only once it gets to it.
+        shared.questions.clear();
+        // Before its `init`, a turn would be lost with the message that starts it: `apply` interrupts it then.
+        if shared.in_turn {
+            shared.write(INTERRUPT);
+        }
+        shared.entries.push(Entry::Tool("You paused this agent.".into()));
+        shared.stop_subagents();
+    }
+
+    pub fn paused(&self) -> bool {
+        let shared = self.shared.lock().unwrap();
+        shared.paused && shared.status != Some(Status::Exited)
     }
 
     pub fn status(&self) -> Status {
@@ -670,9 +727,9 @@ impl Agent {
     }
 
     /// Done with its turn, not waiting on a background task or on the user, and no message of it under way: safe to
-    /// restart.
+    /// restart. Not one the user paused: that is for the user to set going, or to restart.
     pub fn at_rest(&self) -> bool {
-        self.busy().is_none()
+        self.busy().is_none() && !self.paused()
     }
 
     /// What it must not be interrupted in; None when it is at rest.
@@ -973,6 +1030,39 @@ impl Shared {
         }
     }
 
+    fn can_pause(&self) -> bool {
+        let idle = self.status() == Status::Idle && self.questions.is_empty() && self.retry_at.is_none();
+        !self.paused && !idle && !matches!(self.status(), Status::Starting | Status::Exited)
+    }
+
+    /// Asks Claude to stop the subagents that it was not asked to stop before.
+    fn stop_subagents(&mut self) {
+        let mut ids = Vec::new();
+        for (id, task) in self.open_tasks.iter_mut().filter(|(_, t)| t.subagent && t.stopping.is_none()) {
+            task.stopping = Some(Instant::now());
+            ids.push(id.clone());
+        }
+        for id in ids {
+            let line = json!({ "type": "control_request", "request_id": format!("{STOP_ID}{id}"), "request": { "subtype": "stop_task", "task_id": id } });
+            self.write(&line.to_string());
+        }
+    }
+
+    /// Tells the user of the subagents that go on although Claude was asked to stop them: those `failed` picks, by id and
+    /// by when it was asked.
+    fn not_stopped(&mut self, failed: impl Fn(&str, Instant) -> bool) -> bool {
+        let mut left = Vec::new();
+        for (id, task) in &mut self.open_tasks {
+            if task.stopping.is_some_and(|t| failed(id, t)) {
+                task.stopping = None;
+                left.push(format!("This subagent was not stopped and may still be working: {}. Stop the team to end it.", task.about));
+            }
+        }
+        let any = !left.is_empty();
+        self.entries.extend(left.into_iter().map(Entry::Error));
+        any
+    }
+
     /// Adds an error to the chat, unless it is there already: Claude can both print a reason and answer with it.
     fn error(&mut self, text: String) {
         self.missing |= self.resume.is_some() && text.starts_with("No conversation found with session ID");
@@ -1017,7 +1107,7 @@ fn ended(shared: &mut Shared) {
 }
 
 fn apply(shared: &mut Shared, event: &Value) {
-    // The first event (startup hooks, title) means the process is up; `init` itself only comes with the first turn.
+    // The first event (startup hooks, title) means the process is up; `init` itself only comes with a turn.
     if shared.status == Some(Status::Starting) {
         shared.status = Some(Status::Idle);
     }
@@ -1122,6 +1212,12 @@ fn apply(shared: &mut Shared, event: &Value) {
         }
         (Some("control_cancel_request"), _) => shared.questions.retain(|q| q.request_id != event["request_id"].as_str().unwrap_or("")),
         (Some("control_response"), _) => {
+            // Its success says nothing: Claude gives that for a task it does not know too.
+            if event["response"]["subtype"] == "error"
+                && let Some(stop) = event["response"]["request_id"].as_str().and_then(|r| r.strip_prefix(STOP_ID))
+            {
+                shared.not_stopped(|id, _| id == stop);
+            }
             if let Some(commands) = event["response"]["response"]["commands"].as_array() {
                 shared.commands = commands
                     .iter()
@@ -1132,14 +1228,29 @@ fn apply(shared: &mut Shared, event: &Value) {
                 shared.models = models;
             }
         }
+        // Every turn starts with it, also one that a teammate's message, a queued one or a finished background task starts.
+        (Some("system"), Some("init")) => {
+            (shared.status, shared.in_turn) = (Some(Status::Working), true);
+            // What started it is in the conversation by now, for when the user sends a message.
+            if shared.paused {
+                shared.write(INTERRUPT);
+            }
+        }
         (Some("system"), Some("task_started")) => {
             if let Some(id) = event["task_id"].as_str() {
-                shared.open_tasks.insert(id.into());
+                shared.open_tasks.insert(id.into(), BackgroundTask::of(event));
+                // Its start was under way when the user paused the agent.
+                if shared.paused {
+                    shared.stop_subagents();
+                }
             }
         }
         (Some("system"), Some("task_notification")) => {
-            if let Some(id) = event["task_id"].as_str() {
-                shared.open_tasks.remove(id);
+            if let Some(task) = event["task_id"].as_str().and_then(|id| shared.open_tasks.remove(id))
+                && task.stopping.is_some()
+                && event["status"] == "stopped"
+            {
+                shared.entries.push(Entry::Tool(format!("Subagent stopped: {}", task.about)));
             }
         }
         (Some("result"), _) => {
@@ -1154,7 +1265,7 @@ fn apply(shared: &mut Shared, event: &Value) {
                 subagents,
             });
             shared.unreported = false;
-            shared.status = Some(Status::Idle);
+            (shared.status, shared.in_turn) = (Some(Status::Idle), false);
             shared.running_tools.clear();
             shared.updating.clear();
             // Claude still waits for the answer to a subagent in the background, and cancels the request if it stops it.
@@ -1174,6 +1285,11 @@ fn apply(shared: &mut Shared, event: &Value) {
             // Without a turn, as when there is no such session to resume, the reason is what it printed before it ended.
             let known = said.is_some() || event["num_turns"] != 0;
             let failed = event["is_error"] == true;
+            // The user can have sent a message before the turn they paused ended.
+            let aborted = event["terminal_reason"].as_str().is_some_and(|r| r.starts_with("aborted"));
+            if !interrupted && (aborted || shared.paused && event["subtype"] == "error_during_execution") {
+                return;
+            }
             if !failed && !interrupted {
                 shared.retries = 0;
                 return;
@@ -1181,7 +1297,7 @@ fn apply(shared: &mut Shared, event: &Value) {
             if failed && !interrupted && known {
                 shared.error(said.unwrap_or_else(|| why.into()));
             }
-            if interrupted || connection_error(why) {
+            if !shared.paused && (interrupted || connection_error(why)) {
                 if shared.retries < MAX_RETRIES {
                     shared.retry_at = Some(Instant::now() + RETRY_DELAY);
                 } else {
@@ -1209,30 +1325,39 @@ fn watchdog(shared: Weak<Mutex<Shared>>, repaint: impl Fn()) {
         if s.status == Some(Status::Exited) {
             return;
         }
-        let now = Instant::now();
-        if s.retry_at.is_some_and(|t| now >= t) && s.status == Some(Status::Idle) {
-            s.retry_at = None;
-            s.retries += 1;
-            let line = json!({ "type": "user", "message": { "role": "user", "content": RESUME_PROMPT } }).to_string();
-            if s.write(&line) {
-                let n = s.retries;
-                s.entries.push(Entry::Error(format!("Connection lost, resuming… (attempt {n}/{MAX_RETRIES})")));
-                s.status = Some(Status::Working);
-                s.last_event = Some(now);
-                repaint();
-            }
-        } else if s.stalled(now) {
-            let req = json!({ "type": "control_request", "request_id": "watchdog-interrupt", "request": { "subtype": "interrupt" } });
-            if s.write(&req.to_string()) {
-                s.interrupted = true;
-                s.entries.push(Entry::Error(format!("No response from the API for {} min; interrupting the turn to resume it.", STALL.as_secs() / 60)));
-                repaint();
-            }
+        if recover(&mut s, Instant::now()) {
+            repaint();
         }
         drop(s);
         drop(shared);
         thread::sleep(Duration::from_secs(5));
     }
+}
+
+/// One look of the watchdog; whether it did something.
+fn recover(s: &mut Shared, now: Instant) -> bool {
+    // Also when the user sent the agent a message meanwhile.
+    let told = s.not_stopped(|_, asked| now.saturating_duration_since(asked) > STOP_LIMIT);
+    if s.paused {
+        return told;
+    }
+    if s.retry_at.is_some_and(|t| now >= t) && s.status == Some(Status::Idle) {
+        s.retry_at = None;
+        s.retries += 1;
+        let line = json!({ "type": "user", "message": { "role": "user", "content": RESUME_PROMPT } }).to_string();
+        if s.write(&line) {
+            let n = s.retries;
+            s.entries.push(Entry::Error(format!("Connection lost, resuming… (attempt {n}/{MAX_RETRIES})")));
+            s.status = Some(Status::Working);
+            s.last_event = Some(now);
+            return true;
+        }
+    } else if s.stalled(now) && s.write(INTERRUPT) {
+        s.interrupted = true;
+        s.entries.push(Entry::Error(format!("No response from the API for {} min; interrupting the turn to resume it.", STALL.as_secs() / 60)));
+        return true;
+    }
+    told
 }
 
 /// The next display from :100 up whose X socket and lock file are both absent.
@@ -1690,5 +1815,237 @@ mod tests {
         assert!(s.retry_at.is_some() && !s.interrupted);
         // The chat shows by that who it is from.
         assert!(RESUME_PROMPT.starts_with("[Crewdinator] "));
+    }
+
+    impl Written {
+        /// An agent that writes here.
+        fn agent(&self, pid: u32) -> Agent {
+            let agent = Agent::fake(pid, "Dev-ab12");
+            agent.shared.lock().unwrap().stdin = Some(Box::new(self.clone()));
+            agent
+        }
+
+        /// What was written since the last call: "interrupt", "stop_task" and which one, or the text of a message.
+        fn take(&self) -> Vec<String> {
+            let text = String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap();
+            let lines = text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap());
+            let line = |v: Value| match (v["request"]["subtype"].as_str(), v["request"]["task_id"].as_str()) {
+                (Some(subtype), Some(task)) => format!("{subtype} {task}"),
+                (Some(subtype), None) => subtype.into(),
+                _ => v["message"]["content"].as_str().unwrap().into(),
+            };
+            lines.map(line).collect()
+        }
+    }
+
+    const INIT: &str = r#"{"type":"system","subtype":"init","session_id":"s"}"#;
+    /// As Claude 2.1.355 ends an interrupted turn.
+    const ABORTED: &str = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":3,"errors":["[ede_diagnostic] result_type=user"],"terminal_reason":"aborted_tools"}"#;
+
+    /// Whether the watchdog does something, however late it looks.
+    fn recovers(agent: &Agent) -> bool {
+        recover(&mut agent.shared.lock().unwrap(), Instant::now() + STALL * 2)
+    }
+
+    #[test]
+    fn a_pause_by_the_user_does_not_resume_and_an_interrupt_by_the_watchdog_does() {
+        let sent = Written::default();
+        let mut dev = sent.agent(110);
+        dev.send("Do it", &[]);
+        dev.replay(Some(INIT));
+        assert!(recovers(&dev));
+        dev.replay(Some(ABORTED));
+        assert!(recovers(&dev));
+        assert_eq!(sent.take(), ["Do it", "interrupt", RESUME_PROMPT]);
+
+        dev.replay(Some(INIT));
+        dev.pause();
+        dev.pause();
+        assert!(dev.paused() && !dev.can_pause() && !recovers(&dev), "also while the interrupt is under way");
+        dev.replay(Some(r#"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}"#));
+        dev.replay(Some(ABORTED));
+        assert!(!recovers(&dev) && dev.status() == Status::Idle);
+        // The user can restart it, the app does not.
+        assert!(dev.busy().is_none() && !dev.at_rest());
+        assert_eq!(sent.take(), ["interrupt"]);
+        assert_eq!(dev.log(|log| log.last(1).iter().map(|e| (**e).clone()).collect::<Vec<_>>()), [Entry::Tool("You paused this agent.".into())]);
+
+        assert!(dev.send("Go on", &[]));
+        assert!(!dev.paused() && dev.status() == Status::Working);
+        dev.replay(Some(INIT));
+        assert_eq!(sent.take(), ["Go on"]);
+        // The watchdog's own interrupt under way becomes the user's, and so does a try that was due.
+        assert!(recovers(&dev));
+        dev.pause();
+        dev.replay(Some(ABORTED));
+        assert!(!recovers(&dev));
+        dev.send("Go on", &[]);
+        dev.replay(Some(INIT));
+        dev.replay(Some(r#"{"type":"result","is_error":true,"result":"API Error: Connection error."}"#));
+        assert!(dev.can_pause());
+        dev.pause();
+        assert!(!recovers(&dev) && dev.paused());
+    }
+
+    #[test]
+    fn a_turn_that_starts_during_a_pause_is_interrupted_once_its_message_is_in_the_conversation() {
+        let sent = Written::default();
+        let mut dev = sent.agent(111);
+        dev.pause();
+        assert!(!dev.paused(), "at rest");
+        // Paused before its turn began: an interrupt now would lose the message.
+        dev.send("Do it", &[]);
+        dev.pause();
+        assert_eq!(sent.take(), ["Do it"]);
+        dev.replay(Some(INIT));
+        dev.replay(Some(ABORTED));
+        assert_eq!(sent.take(), ["interrupt"]);
+        // A teammate's message.
+        dev.replay(Some(r#"{"type":"command_lifecycle","state":"started"}"#));
+        assert!(sent.take().is_empty());
+        dev.replay(Some(INIT));
+        assert_eq!(sent.take(), ["interrupt"]);
+        // The user goes on before that turn has ended: its end is no error, and no lost connection.
+        dev.send("Go on", &[]);
+        dev.replay(Some(ABORTED));
+        assert!(!recovers(&dev) && dev.log(|log| log.iter().all(|e| !matches!(e, Entry::Error(_)))));
+        dev.replay(Some(INIT));
+        assert!(dev.status() == Status::Working);
+        assert_eq!(sent.take(), ["Go on"]);
+    }
+
+    /// As Claude 2.1.355 tells of a background task.
+    fn started(id: &str, kind: &str) -> String {
+        json!({ "type": "system", "subtype": "task_started", "task_id": id, "description": format!("Look at {id}"), "is_backgrounded": true, "task_type": kind }).to_string()
+    }
+
+    fn stopped(id: &str) -> String {
+        json!({ "type": "system", "subtype": "task_notification", "task_id": id, "status": "stopped", "summary": "" }).to_string()
+    }
+
+    fn last(agent: &Agent) -> Entry {
+        agent.log(|log| (*log.last(1)[0]).clone())
+    }
+
+    #[test]
+    fn a_pause_stops_subagents_and_leaves_commands_running() {
+        for in_turn in [false, true] {
+            let sent = Written::default();
+            let mut dev = sent.agent(113);
+            dev.replay(Some(INIT));
+            dev.replay(Some(&started("a1", "local_agent")));
+            dev.replay(Some(&started("b1", "local_bash")));
+            if !in_turn {
+                dev.replay(Some(r#"{"type":"result","subtype":"success","result":"done"}"#));
+            }
+            assert!(dev.can_pause() && dev.status() == Status::Working);
+            dev.pause();
+            dev.pause();
+            assert_eq!(sent.take(), if in_turn { vec!["interrupt", "stop_task a1"] } else { vec!["stop_task a1"] });
+            // One whose start was under way.
+            dev.replay(Some(&started("a2", "local_agent")));
+            dev.replay(Some(&started("b2", "local_bash")));
+            assert_eq!(sent.take(), ["stop_task a2"]);
+            if in_turn {
+                dev.replay(Some(ABORTED));
+            }
+            dev.replay(Some(&stopped("a1")));
+            assert_eq!(last(&dev), Entry::Tool("Subagent stopped: Look at a1".into()));
+            dev.replay(Some(&stopped("a2")));
+            // Claude hands them back in a turn of their own.
+            dev.replay(Some(INIT));
+            assert_eq!(sent.take(), ["interrupt"]);
+            dev.replay(Some(ABORTED));
+            assert!(dev.paused() && !recovers(&dev) && dev.log(|log| log.iter().all(|e| !matches!(e, Entry::Error(_)))));
+            assert_eq!(dev.shared.lock().unwrap().open_tasks.len(), 2, "the commands");
+            // Afterwards a subagent is left alone again.
+            dev.send("Go on", &[]);
+            dev.replay(Some(INIT));
+            dev.replay(Some(&started("a3", "local_agent")));
+            assert_eq!(sent.take(), ["Go on"]);
+        }
+    }
+
+    #[test]
+    fn a_subagent_that_is_not_stopped_is_told_of_once() {
+        let left = Entry::Error("This subagent was not stopped and may still be working: Look at a1. Stop the team to end it.".into());
+        let count = |dev: &Agent| dev.log(|log| log.iter().filter(|e| **e == left).count());
+        for (refused, goes_on) in [(true, false), (false, false), (false, true)] {
+            let mut dev = Agent::fake(114, "Dev-ab12");
+            dev.replay(Some(&started("a1", "local_agent")));
+            dev.pause();
+            dev.replay(Some(r#"{"type":"control_response","response":{"subtype":"success","request_id":"stop-a1","response":{}}}"#));
+            assert_eq!(count(&dev), 0);
+            if goes_on {
+                dev.send("Go on", &[]);
+            }
+            if refused {
+                dev.replay(Some(r#"{"type":"control_response","response":{"subtype":"error","request_id":"stop-a1","error":"no"}}"#));
+                assert_eq!(count(&dev), 1);
+            }
+            recovers(&dev);
+            recovers(&dev);
+            assert_eq!(count(&dev), 1);
+        }
+        // Done by itself just then.
+        let dev = Agent::fake(115, "Dev-ab12");
+        dev.replay(Some(&started("a1", "local_agent")));
+        dev.pause();
+        dev.replay(Some(&stopped("a1").replace("\"stopped\"", "\"completed\"")));
+        dev.replay(Some(r#"{"type":"control_response","response":{"subtype":"error","request_id":"stop-a1","error":"no"}}"#));
+        assert!(!recovers(&dev) && count(&dev) == 0 && last(&dev) == Entry::Tool("You paused this agent.".into()));
+    }
+
+    #[test]
+    fn a_pause_takes_a_permission_request_back_unanswered() {
+        // The agent's own call, that of a subagent in its turn, and that of one that went on after the turn.
+        for (subagent, in_turn) in [(false, true), (true, true), (true, false)] {
+            let sent = Written::default();
+            let mut dev = sent.agent(116);
+            dev.replay(Some(INIT));
+            if subagent {
+                dev.replay(Some(&started("a1", "local_agent")));
+            }
+            dev.replay(Some(&request("p1", "Bash", json!({"command":"rm -r build"}), subagent.then_some("a1"))));
+            if !in_turn {
+                dev.replay(Some(r#"{"type":"result","subtype":"success","result":"done"}"#));
+            }
+            assert_eq!(pending(&dev), ["p1"]);
+            assert!(dev.can_pause());
+            dev.pause();
+            assert!(pending(&dev).is_empty() && dev.paused());
+            // A click on the card just then allows nothing.
+            dev.permit("p1", true);
+            let expected: Vec<&str> = [(in_turn, "interrupt"), (subagent, "stop_task a1")].into_iter().filter(|(on, _)| *on).map(|(_, line)| line).collect();
+            assert_eq!(sent.take(), expected);
+            // Claude takes it back as well, and ends the subagent and the turn.
+            dev.replay(Some(r#"{"type":"control_cancel_request","request_id":"p1"}"#));
+            if subagent {
+                dev.replay(Some(&stopped("a1")));
+            }
+            if in_turn {
+                dev.replay(Some(ABORTED));
+            }
+            assert!(dev.paused() && !recovers(&dev) && !dev.at_rest() && dev.status() == Status::Idle);
+            dev.send("Go on", &[]);
+            dev.replay(Some(INIT));
+            dev.replay(Some(&request("p2", "Bash", json!({}), None)));
+            assert_eq!(pending(&dev), ["p2"], "it can ask again");
+            assert_eq!(sent.take(), ["Go on"]);
+        }
+    }
+
+    #[test]
+    fn a_pause_takes_the_question_back_and_shows_other_errors() {
+        let dev = Agent::fake(112, "Dev-ab12");
+        dev.replay(Some(INIT));
+        dev.replay(Some(r#"{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[]}}}"#));
+        assert_eq!(dev.questions().len(), 1);
+        dev.pause();
+        assert!(dev.questions().is_empty());
+        dev.replay(Some(r#"{"type":"result","is_error":true,"result":"Claude AI usage limit reached"}"#));
+        assert!(dev.log(|log| log.iter().any(|e| *e == Entry::Error("Claude AI usage limit reached".into()))));
+        dev.replay(None);
+        assert!(!dev.paused() && !dev.can_pause(), "stopped");
     }
 }
