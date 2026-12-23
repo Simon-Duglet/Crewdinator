@@ -15,6 +15,8 @@ pub fn show(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let mut cache = cache.lock().unwrap();
     // Each message needs its own ID: with a shared one its tables scroll with, or are held back by, those of the others.
     ui.push_id(ui.next_auto_id(), |ui| {
+        // The app's spacing is that of rows of buttons, and would pull the lines of a list or table apart.
+        *ui.spacing_mut() = egui::style::Spacing { extra_text_line_spacing: ui.spacing().extra_text_line_spacing, ..Default::default() };
         for (i, block) in split_tables(text).into_iter().enumerate() {
             ui.push_id(i, |ui| {
                 sideways(ui, |ui| match block {
@@ -39,7 +41,11 @@ fn sideways(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         let out = egui::ScrollArea::horizontal()
             .max_width(ui.available_width())
             .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL)
-            .show(ui, add);
+            .show(ui, |ui| {
+                // A row can come out a fraction wider than what it was wrapped at, which is no reason for a scroll bar.
+                ui.set_max_width(ui.available_width() - 1.0);
+                add(ui);
+            });
         // The bar grows in over the next frames; its room is taken at once, so that a message keeps its height.
         if out.inner_rect.width().ceil() < out.content_size.x {
             ui.expand_to_include_y(out.inner_rect.top() + out.content_size.y + ui.spacing().scroll.allocated_width());
@@ -153,6 +159,7 @@ fn table(ui: &mut egui::Ui, rows: &[Vec<String>]) {
 /// A cell's inline markdown: `code`, **bold** (the header row is all bold); other markers are dropped.
 fn inline(ui: &egui::Ui, text: &str, header: bool) -> LayoutJob {
     let body = egui::TextStyle::Body.resolve(ui.style());
+    let bold_body = egui::FontId::new(body.size, egui::TextStyle::Heading.resolve(ui.style()).family);
     let mono = egui::TextStyle::Monospace.resolve(ui.style());
     let (normal, strong) = (ui.visuals().text_color(), ui.visuals().strong_text_color());
     let mut job = LayoutJob::default();
@@ -165,7 +172,7 @@ fn inline(ui: &egui::Ui, text: &str, header: bool) -> LayoutJob {
         let format = if code {
             egui::TextFormat { background: ui.visuals().code_bg_color, ..egui::TextFormat::simple(mono.clone(), normal) }
         } else {
-            egui::TextFormat::simple(body.clone(), if bold { strong } else { normal })
+            egui::TextFormat::simple(if bold { bold_body.clone() } else { body.clone() }, if bold { strong } else { normal })
         };
         job.append(&std::mem::take(run), 0.0, format);
     };

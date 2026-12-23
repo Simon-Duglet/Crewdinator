@@ -223,6 +223,13 @@ impl Remotes {
         let frame = serde_json::to_string(&ToWorker::Command { command }).map_err(|e| e.to_string())?;
         tx.send(frame).map_err(|_| format!("{team} on {machine} is not connected"))
     }
+
+    /// The hub of a master with this one worker team, where `member` has said `log`.
+    #[cfg(test)]
+    pub fn showing(snapshot: RemoteSnapshot, member: &str, log: Log) -> Self {
+        let transcripts = HashMap::from([((snapshot.machine.clone(), snapshot.team.clone(), member.to_string()), log)]);
+        Self(Arc::new(Mutex::new(Hub { snapshots: vec![snapshot], transcripts, ..Default::default() })))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1357,83 +1364,67 @@ fn run_command(
 // ---------------------------------------------------------------------------------------------------------------
 // Settings UI
 
-/// The token being typed in the Remote link tab.
+/// The token being typed on the Remote link page.
 #[derive(Default)]
 pub struct Form {
     token: String,
     show: bool,
 }
 
-/// The contents of the Remote link tab. Returns a status line after a keychain operation.
+/// What the Remote link page sets. Returns a status line after a keychain operation.
 pub fn settings_ui(ui: &mut bevy_egui::egui::Ui, team: &mut Team, form: &mut Form, links: &mut Links) -> Option<String> {
+    use crate::{form_row, theme};
     use bevy_egui::egui;
     let mut status = None;
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(
-                "Share overflow tasks with this team's Crewloom on another machine. The master keeps the queue; a worker \
-                 connects to it, takes a task whenever its team is idle and streams its progress back.",
-            )
-            .weak(),
-        )
-        .wrap(),
-    );
     let cfg = &mut team.remote;
-    egui::Grid::new("remote").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-        ui.label("Mode");
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut cfg.mode, Mode::Off, "Off");
-            ui.radio_value(&mut cfg.mode, Mode::Master, "Master").on_hover_text("This machine holds the queue");
-            ui.radio_value(&mut cfg.mode, Mode::Worker, "Worker").on_hover_text("This machine takes tasks from a master");
+    crate::form(ui, "remote", |ui| {
+        form_row(ui, "Mode", "", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                ui.radio_value(&mut cfg.mode, Mode::Off, "Off");
+                ui.radio_value(&mut cfg.mode, Mode::Master, "Master").on_hover_text("This machine holds the queue");
+                ui.radio_value(&mut cfg.mode, Mode::Worker, "Worker").on_hover_text("This machine takes tasks from a master");
+            });
         });
-        ui.end_row();
         if cfg.mode == Mode::Off {
             return;
         }
-        ui.label("This machine");
-        ui.add(egui::TextEdit::singleline(&mut cfg.machine).hint_text(hostname()).desired_width(200.0));
-        ui.end_row();
+        form_row(ui, "This machine", "", |ui| _ = ui.add(theme::field(&mut cfg.machine).hint_text(hostname()).desired_width(240.0)));
         match cfg.mode {
-            Mode::Master => {
-                ui.label("Port");
-                ui.add(egui::DragValue::new(&mut cfg.port).range(1..=65535));
-                ui.end_row();
-            }
+            Mode::Master => _ = form_row(ui, "Port", "", |ui| _ = ui.add(egui::DragValue::new(&mut cfg.port).range(1..=65535))),
             Mode::Worker => {
-                ui.label("Master");
-                ui.add(egui::TextEdit::singleline(&mut cfg.master).hint_text(format!("192.168.1.10:{DEFAULT_PORT}")).desired_width(200.0));
-                ui.end_row();
-                ui.label("");
-                ui.checkbox(&mut cfg.allow_remote_control, "Let the master start, stop and message this team");
-                ui.end_row();
+                form_row(ui, "Master", "", |ui| _ = ui.add(theme::field(&mut cfg.master).hint_text(format!("192.168.1.10:{DEFAULT_PORT}")).desired_width(240.0)));
+                form_row(ui, "", "", |ui| _ = theme::checkbox(ui, &mut cfg.allow_remote_control, "Let the master start, stop and message this team"));
             }
             Mode::Off => {}
         }
-        ui.label("Token");
-        // Wraps when the panel is narrow; the vertical scope gives the grid the wrapped row's full height.
-        ui.vertical(|ui| ui.horizontal_wrapped(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut form.token).password(!form.show).hint_text("the same on both machines").desired_width(200.0));
-            ui.checkbox(&mut form.show, "Show");
-            if ui.button("Generate").on_hover_text("Fill in a random token; save it, then enter it on the other machine").clicked() {
-                form.token = new_token();
-                form.show = true;
-            }
-            if ui.add_enabled(!form.token.trim().is_empty(), egui::Button::new("Save token")).clicked() {
-                status = Some(match set_token(&team.id, form.token.trim()) {
-                    Ok(()) => {
-                        form.token.clear();
-                        form.show = false;
-                        links.restart(&team.id);
-                        "Remote link token saved".to_string()
-                    }
-                    Err(e) => format!("Token not saved: {e}"),
-                });
-            }
-        }));
-        ui.end_row();
+        form_row(ui, "Token", "", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(theme::field(&mut form.token).password(!form.show).hint_text("the same on both machines").desired_width(240.0));
+                theme::checkbox(ui, &mut form.show, "Show");
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Generate").on_hover_text("Fill in a random token; save it, then enter it on the other machine").clicked() {
+                    form.token = new_token();
+                    form.show = true;
+                }
+                if ui.add_enabled(!form.token.trim().is_empty(), theme::primary(ui, "Save token")).clicked() {
+                    status = Some(match set_token(&team.id, form.token.trim()) {
+                        Ok(()) => {
+                            form.token.clear();
+                            form.show = false;
+                            links.restart(&team.id);
+                            "Remote link token saved".to_string()
+                        }
+                        Err(e) => format!("Token not saved: {e}"),
+                    });
+                }
+            });
+        });
     });
     if team.remote.mode != Mode::Off {
-        ui.label(egui::RichText::new(links.describe(team)).weak());
+        ui.add_space(8.0);
+        ui.label(theme::small(ui, links.describe(team)));
     }
     status
 }
@@ -1803,7 +1794,7 @@ mod tests {
 
     #[test]
     fn a_replaced_conversation_of_equal_length_shows_whole_on_the_master() {
-        use crate::chat_log::{View, tests::{all, entry, numbers}};
+        use crate::chat_log::{View, tests::{drawn, entry, numbers}};
         use bevy_egui::egui::{Event, Key, Modifiers};
         let shared = Arc::new(Mutex::new(WorkerShared { connected: true, generation: 1, ..Default::default() }));
         let mut link = worker_link(shared.clone());
@@ -1832,18 +1823,18 @@ mod tests {
 
         let mut running = agent(31, 0..300);
         tick(&mut running);
-        assert_eq!(shown(), (299, all(100..300)), "the last part, on connecting");
+        assert_eq!(shown(), (299, drawn(100..300)), "the last part, on connecting");
         for i in 300..306 {
-            running.values().next().unwrap().note(format!("i{i:05}"));
+            running.values().next().unwrap().note(format!("Note i{i:05}"));
             tick(&mut running);
         }
         tick(&mut running);
-        assert_eq!(shown(), (305, all(100..306)), "then each entry once");
+        assert_eq!(shown(), (305, [drawn(100..300), (300..306).collect()].concat()), "then each entry once");
 
         // Another conversation as long as this one, while connected.
         running = agent(32, 1000..1306);
         tick(&mut running);
-        assert_eq!(shown(), (1305, all(1106..1306)));
+        assert_eq!(shown(), (1305, drawn(1106..1306)));
         // And one that came while the link was down.
         shared.lock().unwrap().connected = false;
         running = agent(33, 2000..2306);
@@ -1854,10 +1845,10 @@ mod tests {
             (s.connected, s.generation) = (true, 2);
         }
         tick(&mut running);
-        assert_eq!(shown(), (2305, all(2106..2306)));
-        running.values().next().unwrap().note("i02308".into());
+        assert_eq!(shown(), (2305, drawn(2106..2306)));
+        running.values().next().unwrap().note("Note i02308".into());
         tick(&mut running);
-        assert_eq!(shown(), (2308, [all(2106..2306), vec![2308]].concat()));
+        assert_eq!(shown(), (2308, [drawn(2106..2306), vec![2308]].concat()));
     }
 
     #[test]

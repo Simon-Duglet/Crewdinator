@@ -57,7 +57,7 @@ pub struct Member {
     /// What teammates are told `instructions` make this member do, used when `override_prompt` is on; empty = only its role label.
     #[serde(default)]
     pub summary: String,
-    /// The name of one of the team's roles (Roles tab); empty = the built-in `role`.
+    /// The name of one of the team's roles (Roles page); empty = the built-in `role`.
     #[serde(default)]
     pub team_role: String,
     /// Use `instructions` instead of the role's prompt. Members saved before roles existed load with it on, keeping their text.
@@ -70,7 +70,7 @@ impl Member {
         Self { name: name.into(), role, model: String::new(), effort: String::new(), instructions: String::new(), summary: String::new(), team_role: String::new(), override_prompt: false }
     }
 
-    /// What the member is called in prompts and the graph: its team role, else its built-in role.
+    /// What the member is called in prompts and the agent list: its team role, else its built-in role.
     pub fn role_label(&self) -> &str {
         if self.team_role.trim().is_empty() { self.role.label() } else { self.team_role.trim() }
     }
@@ -175,7 +175,7 @@ pub struct Team {
     /// Names of the team's secrets; their values are only in the OS keychain (see `secrets`).
     #[serde(default)]
     pub secrets: Vec<String>,
-    /// Prompts with fill-in fields the user runs from the Actions tab; the result goes to the lead's chat.
+    /// Prompts with fill-in fields the user runs from the Actions page; the result goes to the lead's chat.
     #[serde(default)]
     pub actions: Vec<Action>,
     /// The link to Crewloom on another machine: master, worker or off.
@@ -452,7 +452,7 @@ impl Team {
 #[derive(Serialize, Deserialize)]
 pub struct Store {
     pub teams: Vec<Team>,
-    /// Live thumbnails of the agents' nested desktops in the team view; off means no screenshots at all.
+    /// Live thumbnails of the agents' nested desktops in the agent list; off means no screenshots at all.
     #[serde(default = "yes")]
     pub desktop_preview: bool,
     /// Sessions the app ran, so the History view can list them by team and agent.
@@ -461,11 +461,11 @@ pub struct Store {
     /// What QA found of the tasks on the teams' lists.
     #[serde(default)]
     pub checked: Vec<Checked>,
-    /// The team view's background.
+    /// The app's colours.
     #[serde(default)]
-    pub theme: crate::scene::Theme,
-    /// The side panels: open or collapsed, and their widths.
-    #[serde(default)]
+    pub theme: crate::theme::Theme,
+    /// The side panels: open or collapsed, and their widths. Up to 0.2 they were others, saved as `layout`.
+    #[serde(default, rename = "panels")]
     pub layout: Layout,
 }
 
@@ -481,7 +481,7 @@ pub struct Layout {
 
 impl Default for Layout {
     fn default() -> Self {
-        Self { teams_open: true, teams_width: 190.0, tasks_open: true, tasks_width: 270.0 }
+        Self { teams_open: true, teams_width: 232.0, tasks_open: true, tasks_width: 304.0 }
     }
 }
 
@@ -706,10 +706,10 @@ mod tests {
     fn layout_defaults_for_an_old_store_and_survives_a_round_trip() {
         let old: Store = serde_json::from_str(r#"{"teams":[]}"#).unwrap();
         assert_eq!(old.layout, Layout::default());
-        let partial: Store = serde_json::from_str(r#"{"teams":[],"layout":{"tasks_open":false}}"#).unwrap();
+        let partial: Store = serde_json::from_str(r#"{"teams":[],"panels":{"tasks_open":false}}"#).unwrap();
         assert!(!partial.layout.tasks_open);
         assert!(partial.layout.teams_open);
-        assert_eq!(partial.layout.tasks_width, 270.0);
+        assert_eq!(partial.layout.tasks_width, 304.0);
         let store = Store { layout: Layout { teams_open: false, teams_width: 222.0, tasks_open: true, tasks_width: 333.0 }, ..Store::default() };
         let back: Store = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
         assert_eq!(back.layout, store.layout);

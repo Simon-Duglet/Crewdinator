@@ -1,8 +1,8 @@
-//! "Recommended models…" in the Roles tab: a starting model and effort for each role, previewed against what the
+//! "Recommended models…" on the Roles page: a starting model and effort for each role, previewed against what the
 //! installed Claude Code offers. Only the lead's settings and the roles' change, and only on Apply.
 use crate::models::{self, Catalogue, Model};
 use crate::team::{Member, Role, Team, TeamRole};
-use crate::{EFFORTS, MODELS, Running, pick, wrap_before_combo};
+use crate::{EFFORTS, MODELS, Running, pick, theme, wrap_before_combo};
 use bevy_egui::egui;
 use std::sync::{Arc, OnceLock};
 
@@ -149,10 +149,8 @@ impl Preview {
         let mut after = team.clone();
         apply(&mut after, &self.rows);
         let (mut accept, mut cancel) = (false, false);
-        let response = egui::Modal::new("presets".into()).show(ctx, |ui| {
-            let screen = ctx.content_rect();
-            ui.set_width((screen.width() - 40.0).min(460.0));
-            ui.heading("Recommended models");
+        let response = theme::dialog(ctx, "presets", 520.0, |ui| {
+            ui.label(theme::bold(ui, "Recommended models").size(16.0));
             ui.label("A starting point for each role; pick something else where it does not suit you. Roles that are not listed keep their settings.");
             match catalogue {
                 None => _ = ui.weak("Checking what the installed Claude Code offers…"),
@@ -162,8 +160,10 @@ impl Preview {
             ui.add_space(4.0);
             let mut blocked = false;
             // What the text above and below takes at most, in a narrow window.
-            let rest = 300.0;
-            egui::ScrollArea::vertical().id_salt("preset_rows").max_height((screen.height() - rest).max(120.0)).show(ui, |ui| {
+            let rest = 340.0;
+            let height = (ctx.content_rect().height() - rest).max(120.0);
+            // At its height at once: by itself it grows to that a bit every frame.
+            egui::ScrollArea::vertical().id_salt("preset_rows").max_height(height).min_scrolled_height(height).show(ui, |ui| {
                 for (i, row) in self.rows.iter_mut().enumerate() {
                     let problem = models.and_then(|m| row.problem(m, &after));
                     blocked |= row.changes() && problem.is_some();
@@ -171,15 +171,17 @@ impl Preview {
                 }
                 agents_ui(ui, team, &after, models);
             });
-            ui.weak("Models and efforts picked for an agent in Design stay, and so do all prompts, summaries and MCP servers.");
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                let ready = catalogue.is_some() && !blocked && self.rows.iter().any(Row::changes);
-                accept = ui.add_enabled(ready, egui::Button::new("Apply")).clicked();
-                cancel = ui.button("Cancel").clicked();
+            ui.label(theme::small(ui, "Models and efforts picked for an agent in Design stay, and so do all prompts, summaries and MCP servers."));
+            ui.add_space(8.0);
+            let start = |ui: &mut egui::Ui| {
                 if blocked {
-                    ui.weak("First pick another setting where marked.");
+                    ui.add(egui::Label::new(theme::small(ui, "First pick another setting where marked.")).wrap());
                 }
+            };
+            theme::split(ui, start, |ui| {
+                let ready = catalogue.is_some() && !blocked && self.rows.iter().any(Row::changes);
+                accept = ui.add_enabled(ready, theme::primary(ui, "Apply")).clicked();
+                cancel = ui.button("Cancel").clicked();
             });
         });
         if accept {
@@ -191,15 +193,13 @@ impl Preview {
 
 fn row_ui(ui: &mut egui::Ui, i: usize, row: &mut Row, models: Option<&[Model]>, after: &Team, problem: Option<String>) {
     let unset = row.unset();
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    theme::card(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(&row.name);
-            let from = shown(&row.from, unset);
-            ui.label(if row.changes() { format!("{from} → {}", shown(&row.to, unset)) } else { format!("{from}, no change") });
-        });
+        ui.label(theme::bold(ui, &row.name));
+        let from = shown(&row.from, unset);
+        ui.label(if row.changes() { format!("{from} → {}", shown(&row.to, unset)) } else { format!("{from}, no change") });
         if row.changes() && matches!(row.target, Target::Builtin(_)) {
-            ui.weak("Adds this built-in role to the Roles tab, with the same prompt and summary.");
+            ui.label(theme::small(ui, "Adds this built-in role to the Roles page, with the same prompt and summary."));
         }
         // The current setting stays on offer, so a role can be left as it is.
         let from = row.from.clone();
@@ -545,7 +545,7 @@ mod tests {
         team.roles[1].name = "Documentation writer for the whole of the product and its website".into();
         let mut models = models();
         models.retain(|m| m.name != "haiku");
-        // The details panel at its default and its minimum width, and a window of its own size.
+        // Two narrow windows, and one of the size that the app opens with.
         for size in [egui::vec2(470.0, 700.0), egui::vec2(340.0, 480.0), WIDE] {
             for catalogue in [None, Some(Ok(models.clone())), Some(Err("claude did not start: No such file or directory (os error 2)".into()))] {
                 let ctx = egui::Context::default();

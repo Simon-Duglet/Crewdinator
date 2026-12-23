@@ -185,9 +185,14 @@ impl Style {
 
         if self.code {
             text = text.code();
+        } else if self.strong || self.heading.is_some() {
+            // claude-factory patch: `strong` is only a colour, so this has the headings' font too.
+            text = text.family(TextStyle::Heading.resolve(ui.style()).family);
         }
 
-        text
+        // claude-factory patch: `extra_text_line_spacing` counts here as for any other text.
+        let height = ui.fonts_mut(|f| text.font_height(f, ui.style()));
+        text.line_height(Some(height + ui.spacing().extra_text_line_spacing))
     }
 }
 

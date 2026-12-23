@@ -5,8 +5,7 @@
 
 use crate::chat_log::Log;
 use crate::runner::{Agent, Entry, Status};
-use crate::scene::NodeState;
-use crate::{Running, history};
+use crate::{Running, history, theme};
 use bevy_egui::egui;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,6 +43,17 @@ pub enum SendState {
     Failed,
     /// Nobody knows whether it arrived.
     Unconfirmed,
+}
+
+impl SendState {
+    /// The colour of what is said about it.
+    pub fn color(self, ui: &egui::Ui) -> egui::Color32 {
+        match self {
+            SendState::Sent => ui.visuals().weak_text_color(),
+            SendState::Failed => ui.visuals().error_fg_color,
+            SendState::Unconfirmed => ui.visuals().warn_fg_color,
+        }
+    }
 }
 
 /// A failed or unconfirmed attempt the app asked an agent to send again, until it does or its turn ends.
@@ -102,9 +112,16 @@ pub struct Sends<'a> {
     retried: HashSet<&'a str>,
     /// The log can still grow; otherwise a pending attempt will never be settled.
     pub live: bool,
+    /// The session name of the team's lead.
+    pub lead: &'a str,
 }
 
 impl<'a> Sends<'a> {
+    /// What the agent of session `name` is called in the app.
+    pub fn title<'b>(&self, name: &'b str) -> &'b str {
+        if name == self.lead { "Team lead" } else { name }
+    }
+
     pub fn of(log: impl IntoIterator<Item = &'a Entry>) -> Self {
         let mut sends = Self { live: true, ..Self::default() };
         for entry in log {
@@ -296,7 +313,7 @@ impl Handoffs {
     }
 
     /// Copies each message Claude reported as sent into the recipient's chat, when the recipient is one of ours,
-    /// and returns them as (team, from, to) for the scene to animate. Runs every frame.
+    /// and returns them as (team, from, to). Runs every frame.
     pub fn route_messages(
         &mut self,
         running: &Running,
@@ -391,8 +408,9 @@ impl Handoffs {
     /// The button under a message that did not go through, in the chat of its sender `name`.
     pub fn retry_button(&mut self, ui: &mut egui::Ui, agent: &mut Agent, name: &str, attempt: &Attempt, sends: &Sends) {
         let Some(state) = sends.open(attempt).map(|o| o.state) else { return };
+        ui.add_space(5.0);
         if agent.asked().contains(&attempt.id) {
-            ui.weak(format!("      Asked {name} to send it again…"));
+            ui.label(theme::small(ui, format!("Asked {name} to send it again…")));
             return;
         }
         let why_not = match self.open.get(&attempt.id) {
@@ -402,16 +420,13 @@ impl Handoffs {
             None => "The recipient is not an agent of this team, so there is no telling whether it is ready.".into(),
         };
         let label = if state == SendState::Failed { "Retry" } else { "Send again anyway" };
-        ui.horizontal(|ui| {
-            ui.add_space(20.0);
-            let button = ui
-                .add_enabled(why_not.is_empty(), egui::Button::new(label).small())
-                .on_hover_text(format!("Ask {name} to send this message again"))
-                .on_disabled_hover_text(why_not);
-            if button.clicked() {
-                self.ask_again(agent, attempt, state);
-            }
-        });
+        let button = ui
+            .add_enabled(why_not.is_empty(), egui::Button::new(label))
+            .on_hover_text(format!("Ask {name} to send this message again"))
+            .on_disabled_hover_text(why_not);
+        if button.clicked() {
+            self.ask_again(agent, attempt, state);
+        }
     }
 }
 
@@ -419,30 +434,46 @@ impl Handoffs {
 pub fn show(ui: &mut egui::Ui, attempt: &Attempt, sends: &Sends, clean: &dyn Fn(&str) -> String) {
     let outcome = sends.outcome(attempt);
     let state = outcome.map(|o| o.state).or((!sends.live).then_some(SendState::Unconfirmed));
-    let (label, hint) = match state {
-        None => ("sending…", "Claude has not reported the result yet"),
-        Some(SendState::Sent) => ("sent", "In the teammate's inbox. Claude does not say when it is read."),
-        Some(SendState::Failed) => ("not sent", "Claude reported that the send failed"),
-        Some(SendState::Unconfirmed) => ("not confirmed", "It is not known whether the teammate got this message"),
-    };
-    let what = if attempt.retry_of.is_some() { "Retry of a message to" } else { "Message to" };
     let to = clean(&attempt.to);
     // Only what still has a tag, of an earlier launch: a member's own name can end like one ("QA-2024").
-    let to = if to == attempt.to { history::untag(&to) } else { &to };
-    let text = format!("  ⚙ {what} {to} ({label}): {}", history::preview(&clean(&attempt.text)));
-    let weak = ui.visuals().weak_text_color();
-    crate::copy_menu(crate::links::label(ui, &text, Some(weak)).on_hover_text(hint), clean(&attempt.text));
-
-    let detail = outcome.map_or("The session ended before Claude said whether it was sent.", |o| o.detail.as_str());
-    let (color, says) = match state {
-        Some(SendState::Failed) => (crate::state_color(ui, NodeState::Failed), "Not sent:"),
-        Some(SendState::Unconfirmed) => (ui.visuals().warn_fg_color, "It may have arrived."),
-        _ => return,
+    let to = sends.title(if to == attempt.to { history::untag(&to) } else { &to });
+    let what = if attempt.retry_of.is_some() { "Retry of a message" } else { "Message" };
+    let (title, hint) = match state {
+        None => (format!("{what} to {to}: sending…"), "Claude has not reported the result yet"),
+        Some(SendState::Sent) if attempt.retry_of.is_some() => (format!("Message sent again to {to}"), IN_INBOX),
+        Some(SendState::Sent) => (format!("Message sent to {to}"), IN_INBOX),
+        Some(SendState::Failed) => (format!("{what} to {to}: not sent"), "Claude reported that the send failed"),
+        Some(SendState::Unconfirmed) => (format!("{what} to {to}: not confirmed"), "It is not known whether the teammate got this message"),
     };
-    let again = if sends.retried.contains(attempt.id.as_str()) { " Tried again below." } else { "" };
-    let line = clean(&format!("      {says} {}{again}", first_line(detail)));
-    crate::copy_menu(crate::links::label(ui, &line, Some(color)), clean(detail));
+    let says = match state {
+        Some(SendState::Failed) => "",
+        Some(SendState::Unconfirmed) => "It may have arrived. ",
+        _ => "",
+    };
+    theme::card(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let inside = egui::Frame::new().inner_margin(egui::Margin { left: 29, ..Default::default() });
+        let title = inside.show(ui, |ui| {
+            let text = theme::bold(ui, title);
+            let title = ui.label(if state == Some(SendState::Failed) { text.color(ui.visuals().error_fg_color) } else { text });
+            let text = clean(&attempt.text);
+            crate::copy_menu(crate::markdown::show(ui, &text), text);
+            if let Some(state) = state.filter(|s| *s != SendState::Sent) {
+                let detail = outcome.map_or("The session ended before Claude said whether it was sent.", |o| o.detail.as_str());
+                let again = if sends.retried.contains(attempt.id.as_str()) { " Tried again below." } else { "" };
+                let line = clean(&format!("{says}{}{again}", first_line(detail)));
+                ui.add_space(4.0);
+                crate::chat_line(ui, line, egui::FontId::proportional(12.0), state.color(ui));
+            }
+            title.on_hover_text(hint)
+        });
+        let title = title.inner.rect;
+        let at = egui::pos2(title.left() - 20.0, title.center().y);
+        ui.painter().text(at, egui::Align2::CENTER_CENTER, theme::icon::CLOSED, egui::FontId::proportional(18.0), ui.visuals().hyperlink_color);
+    });
 }
+
+const IN_INBOX: &str = "In the teammate's inbox. Claude does not say when it is read.";
 
 #[cfg(test)]
 mod tests {
@@ -808,7 +839,7 @@ mod tests {
         t.frame();
         t.tick(1);
         assert_eq!(t.asks(), 0, "it may have arrived");
-        assert_eq!(draw(&mut t, true, Some("Send again anyway"))[2], "Asked Lead to send it again…");
+        assert_eq!(draw(&mut t, true, Some("Send again anyway"))[3], "Asked Lead to send it again…");
         let asked = entries(t.agent("T-lead")).pop();
         assert!(matches!(&asked, Some(Entry::User(text)) if text.contains("`Bob-71d1`")), "{asked:?}");
         t.lead(&[call("m2", "Bob-71d1", "task 17, again"), result("m2", SENT, false)]);
@@ -894,7 +925,7 @@ mod tests {
                 let log = entries(agent);
                 let sends = Sends { live, ..Sends::of(&log) };
                 for entry in &log {
-                    crate::chat_entry(ui, "Lead", entry, &tags["T"], &sends);
+                    crate::chat_entry(ui, entry, &tags["T"], &sends);
                     if let Entry::Send(a) = entry {
                         handoffs.retry_button(ui, agent, "Lead", a, &sends);
                     }
@@ -917,45 +948,45 @@ mod tests {
             frame(vec![button(true)]);
             frame(vec![button(false)]);
         }
-        frame(vec![]).into_iter().map(|(s, _)| s.trim().to_string()).collect()
+        frame(vec![]).into_iter().map(|(s, _)| s).filter(|s| s != theme::icon::CLOSED).collect()
     }
 
     #[test]
     fn the_chat_shows_each_state_and_what_can_be_done() {
         let mut t = Team::new();
         t.lead(&[call("m1", "Bob-ab12", "hello")]);
-        assert_eq!(draw(&mut t, true, None), ["⚙ Message to Bob (sending…): hello"]);
+        assert_eq!(draw(&mut t, true, None), ["Message to Bob: sending…", "hello"]);
         let cut = draw(&mut t, false, None);
-        assert_eq!(cut[..2], ["⚙ Message to Bob (not confirmed): hello", "It may have arrived. The session ended before Claude said whether it was sent."]);
+        assert_eq!(cut[..3], ["Message to Bob: not confirmed", "hello", "It may have arrived. The session ended before Claude said whether it was sent."]);
         t.lead(&[result("m1", SENT, false)]);
-        assert_eq!(draw(&mut t, true, None), ["⚙ Message to Bob (sent): hello"]);
+        assert_eq!(draw(&mut t, true, None), ["Message sent to Bob", "hello"]);
 
         // A member's own name can end like a launch tag; an earlier launch's tag still goes.
         let mut t = Team::new();
         t.lead(&[call("m1", "QA-2024-ab12", "hello"), call("m2", "QA-2025-71d1", "hello")]);
-        assert_eq!(draw(&mut t, true, None), ["⚙ Message to QA-2024 (sending…): hello", "⚙ Message to QA-2025 (sending…): hello"]);
+        assert_eq!(draw(&mut t, true, None), ["Message to QA-2024: sending…", "hello", "Message to QA-2025: sending…", "hello"]);
 
         // The retry waits for Bob.
         let mut t = Team::new();
         t.up = false;
         t.lead(&[call("m1", "Bob-ab12", "hello"), result("m1", UNREACHABLE, false)]);
         t.tick(1);
-        let failed = ["⚙ Message to Bob (not sent): hello", "Not sent: No agent named 'Bob' is reachable.", "Retry"];
+        let failed = ["Message to Bob: not sent", "hello", "No agent named 'Bob' is reachable.", "Retry"];
         assert_eq!(draw(&mut t, true, Some("Retry")), failed);
         t.up = true;
         t.tick(1);
         let asked = draw(&mut t, true, Some("Retry"));
-        assert_eq!((asked[..2].to_vec(), asked[2].as_str(), t.asks()), (failed[..2].iter().map(|s| s.to_string()).collect(), "Asked Lead to send it again…", 1));
+        assert_eq!((asked[..3].to_vec(), asked[3].as_str(), t.asks()), (failed[..3].iter().map(|s| s.to_string()).collect(), "Asked Lead to send it again…", 1));
         t.lead(&[call("m2", "Bob-ab12", "hello"), result("m2", SENT, false)]);
         let retried = draw(&mut t, true, None);
-        assert_eq!(retried[1], "Not sent: No agent named 'Bob' is reachable. Tried again below.");
-        assert_eq!(retried.last().unwrap(), "⚙ Retry of a message to Bob (sent): hello");
+        assert_eq!(retried[2], "No agent named 'Bob' is reachable. Tried again below.");
+        assert_eq!(retried[retried.len() - 2..], ["Message sent again to Bob", "hello"]);
         assert!(!retried.contains(&"Retry".to_string()));
 
         let mut t = Team::new();
         t.lead(&[call("m1", "Bob-ab12", "hello"), TURN_END.into()]);
         t.tick(1);
-        assert_eq!(draw(&mut t, true, Some("Send again anyway"))[2], "Asked Lead to send it again…");
+        assert_eq!(draw(&mut t, true, Some("Send again anyway"))[3], "Asked Lead to send it again…");
         assert_eq!((t.asks(), t.animations), (1, 0));
     }
 
@@ -967,6 +998,6 @@ mod tests {
         let next = Agent::fake(12, "T-lead-ab12");
         next.preload(log[1..].iter().cloned().collect());
         t.running.insert(("T".into(), "T-lead".into()), next);
-        assert_eq!(draw(&mut t, true, None), ["⚙ Message to Bob: sent"]);
+        assert_eq!(draw(&mut t, true, None), ["Message to Bob: sent"]);
     }
 }

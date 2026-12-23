@@ -180,7 +180,8 @@ impl ContextImpl {
     fn has_requested_repaint(&self, viewport_id: &ViewportId) -> bool {
         self.viewports
             .get(viewport_id)
-            .is_some_and(|v| 0 < v.repaint.outstanding || v.repaint.repaint_delay < Duration::MAX)
+            // claude-factory patch: stock also counts a repaint that is wanted later, for which bevy_egui draws at once.
+            .is_some_and(|v| 0 < v.repaint.outstanding || v.repaint.repaint_delay.is_zero())
     }
 }
 

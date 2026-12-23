@@ -3,7 +3,10 @@
 
 use crate::handoff::Sends;
 use crate::runner::Entry;
-use bevy_egui::egui::{self, Event, Id, UiBuilder, emath::GuiRounding, text_selection::LabelSelectionState};
+use crate::team::SessionPolicy;
+use crate::theme::{self, icon};
+use bevy_egui::egui::{self, AtomExt, Event, Id, RichText, UiBuilder, emath::GuiRounding, text_selection::LabelSelectionState};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -86,8 +89,46 @@ pub struct End {
 /// entries whose height is known.
 const AROUND: f32 = 300.0;
 
-/// About what an entry takes besides its wrapped text: the name above it and the space between entries.
-const HEAD: f32 = 30.0;
+/// About what an entry takes besides its wrapped text: the space inside a bubble or card and the one below it.
+const HEAD: f32 = 44.0;
+
+/// The space around the entries, and the one between two of them.
+const PAD: f32 = 24.0;
+const GAP: f32 = 20.0;
+
+/// The widest a message gets, for its lines to stay readable.
+const WIDTH: f32 = 680.0;
+
+/// Whose conversation is shown.
+#[derive(Default)]
+pub struct Who<'a> {
+    /// The agent's name, above what it says.
+    pub name: &'a str,
+    /// The team's launch tag, which session names are shown without.
+    pub tag: &'a str,
+    /// The session name of the team's lead.
+    pub lead: &'a str,
+    /// The log can still grow, so a message without an outcome is on its way.
+    pub live: bool,
+    /// The agent is in a turn: the last calls say what it does.
+    pub working: bool,
+}
+
+/// Tool calls that follow each other, shown as one row until the user opens it.
+struct Fold {
+    /// Its entries: the calls, and outcomes between and after them that draw nothing.
+    range: Range<usize>,
+    /// The newest call.
+    last: usize,
+    calls: usize,
+    open: bool,
+}
+
+/// Whether a tool line is a call, as "Bash: ls". The app's own notes are lines too: sentences, some after the session policy.
+pub fn is_call(line: &str) -> bool {
+    let name = line.split(": ").next().unwrap_or_default();
+    name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') && SessionPolicy::ALL.iter().all(|p| p.label() != name)
+}
 
 /// A conversation on screen. Keep one per chat: it knows how tall each entry is and what the user is reading.
 pub struct View {
@@ -97,6 +138,11 @@ pub struct View {
     history: u64,
     /// The messages between agents in `log` and their outcomes, by index: what `Sends` is made of.
     sends: Vec<usize>,
+    folds: Vec<Fold>,
+    /// The entries with the agent's name above them: what it says first after somebody else.
+    named: Vec<bool>,
+    /// Nobody else has spoken since the agent did.
+    spoke: bool,
     /// How far down each entry moves the next one: as last laid out, a guess before that.
     steps: Vec<f32>,
     /// The width, pixels per point and line height `steps` are for.
@@ -123,6 +169,9 @@ impl View {
             log: Log::default(),
             history: 0,
             sends: Vec::new(),
+            folds: Vec::new(),
+            named: Vec::new(),
+            spoke: false,
             steps: Vec::new(),
             fit: (400.0, 0.0, 0.0),
             tail: 0.0,
@@ -156,19 +205,45 @@ impl View {
             }
             self.log.id = log.id;
         }
-        for entry in log.entries.get(self.log.len()..).unwrap_or_default() {
-            if matches!(**entry, Entry::Send(_) | Entry::Outcome(_)) {
-                self.sends.push(self.steps.len());
+        let from = self.log.len();
+        if log.len() <= from {
+            return;
+        }
+        self.log.entries.extend_from_slice(&log.entries[from..]);
+        let new = self.log.entries.iter().enumerate().skip(from);
+        self.sends.extend(new.clone().filter(|(_, e)| matches!(***e, Entry::Send(_) | Entry::Outcome(_))).map(|(i, _)| i));
+        let sends = Sends::of(self.sends.iter().map(|&i| &*self.log.entries[i]));
+        for (i, entry) in new {
+            let fold = self.folds.last_mut().filter(|f| f.range.end == i);
+            let (mut step, mut named) = (guess(entry, self.fit.0), false);
+            match &**entry {
+                Entry::Tool(line) if is_call(line) => match fold {
+                    Some(f) => {
+                        (f.range.end, f.last, f.calls) = (i + 1, i, f.calls + 1);
+                        if !f.open {
+                            step = 0.0;
+                        }
+                    }
+                    None => self.folds.push(Fold { range: i..i + 1, last: i, calls: 1, open: false }),
+                },
+                Entry::Outcome(o) if sends.draws(o) => {
+                    if let Some(f) = fold {
+                        f.range.end = i + 1;
+                    }
+                }
+                Entry::Assistant(_) => named = !std::mem::replace(&mut self.spoke, true),
+                Entry::User(_) | Entry::Incoming { .. } | Entry::Error(_) => self.spoke = false,
+                _ => {}
             }
-            self.steps.push(guess(entry, self.fit.0));
-            self.log.entries.push(entry.clone());
+            self.steps.push(step);
+            self.named.push(named);
         }
     }
 
     /// Draws the conversation in a scroll area that takes the space left, with `after` below it. `entry` draws one entry.
-    /// `live`: the log can still grow, so a message without an outcome is on its way.
-    pub fn show(&mut self, ui: &mut egui::Ui, live: bool, entry: impl FnMut(&mut egui::Ui, &Entry, &Sends), after: impl FnOnce(&mut egui::Ui)) {
-        let fit = (ui.available_width(), ui.pixels_per_point(), ui.text_style_height(&egui::TextStyle::Body));
+    pub fn show(&mut self, ui: &mut egui::Ui, who: &Who, entry: impl FnMut(&mut egui::Ui, &Entry, &Sends), after: impl FnOnce(&mut egui::Ui)) {
+        let width = (ui.available_width() - 2.0 * PAD).min(WIDTH).floor();
+        let fit = (width, ui.pixels_per_point(), ui.text_style_height(&egui::TextStyle::Body));
         // What was at the top of the view, as an entry and how much of it was above.
         let mut reading = None;
         let mut around = AROUND;
@@ -182,9 +257,9 @@ impl View {
             self.fit = fit;
             // They are guesses now: measure enough to fill the view in this pass, for the next one to be right.
             around += ui.available_height();
-            if let Some(step) = self.steps.get(i).copied() {
+            if let Some(step) = self.steps.get(i).copied().filter(|_| self.offset > PAD) {
                 reading = Some((i, above, step));
-                self.offset = (total(&self.steps[..i]) + (above * step) as f64) as f32;
+                self.offset = PAD + (total(&self.steps[..i]) + (above * step) as f64) as f32;
             }
         }
         if self.at_end {
@@ -199,15 +274,24 @@ impl View {
             .vertical_scroll_offset(self.offset)
             .show_viewport(ui, |ui, viewport| {
                 from = viewport.min.y;
-                crate::brighten_chat_text(ui);
-                crate::keep_label_selection(ui, |ui| moved = self.rows(ui, viewport, around, live, entry));
-                after(ui);
+                // The last entry brings the space below it.
+                let margin = egui::Margin { bottom: (PAD - GAP) as i8, ..(PAD as i8).into() };
+                egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+                    ui.set_width(width);
+                    crate::keep_label_selection(ui, |ui| moved = self.rows(ui, viewport.translate(egui::vec2(0.0, -PAD)), around, who, entry));
+                    let end = ui.cursor().top();
+                    after(ui);
+                    if ui.cursor().top() > end {
+                        ui.add_space(GAP);
+                    }
+                });
             });
         self.tail = out.content_size.y + moved - total(&self.steps) as f32;
         let end = (out.content_size.y - out.inner_rect.height()).max(0.0) + moved;
         let scrolled_to = out.state.offset.y + moved;
         self.offset = scrolled_to;
-        if self.at_end && out.state.offset.y >= from {
+        // Entries that turned out shorter move the end up, and the scroll area with it: the user did not scroll away.
+        if self.at_end && (out.state.offset.y >= from || scrolled_to >= end - 0.5) {
             self.offset = end;
         } else if let Some((i, above, step)) = reading {
             self.offset += above * (self.steps[i] - step);
@@ -221,6 +305,7 @@ impl View {
 
     /// The entry `offset` is in, and what part of it is above that.
     fn at(&self, offset: f64) -> (usize, f32) {
+        let offset = (offset - PAD as f64).max(0.0);
         let mut top = 0.0;
         for (i, step) in self.steps.iter().enumerate() {
             if top + *step as f64 > offset {
@@ -234,7 +319,7 @@ impl View {
     /// Lays out the entries in `viewport` and up to `around` points from it, and those a selection or an open menu needs.
     /// Returns how much taller the entries above the view turned out to be: they are drawn where they were expected, so
     /// that what is in view stays put, and the caller moves the view along with them.
-    fn rows(&mut self, ui: &mut egui::Ui, viewport: egui::Rect, around: f32, live: bool, mut draw: impl FnMut(&mut egui::Ui, &Entry, &Sends)) -> f32 {
+    fn rows(&mut self, ui: &mut egui::Ui, viewport: egui::Rect, around: f32, who: &Who, mut draw: impl FnMut(&mut egui::Ui, &Entry, &Sends)) -> f32 {
         let ctx = ui.ctx().clone();
         let mut selected = LabelSelectionState::ends(&ctx);
         self.ends = self.ends.filter(|_| selected.is_some());
@@ -259,13 +344,20 @@ impl View {
         let menu = self.menu.take();
 
         let mut sends = Sends::of(self.sends.iter().map(|&i| &*self.log.entries[i]));
-        sends.live = live;
-        let spacing = ui.spacing().item_spacing.y;
+        sends.live = who.live;
+        sends.lead = who.lead;
         let origin = ui.cursor().min;
         let (view_top, view_bottom) = (viewport.min.y as f64, viewport.max.y as f64);
         // In f64: a long log is millions of points tall, where an f32 is off by a fraction of one.
         let (mut top, mut moved, mut in_view) = (0.0_f64, 0.0, false);
+        let mut folds = self.folds.iter_mut().peekable();
         for (i, entry) in self.log.entries.iter().enumerate() {
+            while folds.next_if(|f| f.range.end <= i).is_some() {}
+            let mut fold = folds.peek_mut().filter(|f| f.range.start <= i);
+            // Folded calls are not drawn, so a copy of the log is without them.
+            if fold.as_ref().is_some_and(|f| !f.open && f.range.start < i) {
+                continue;
+            }
             let step = self.steps[i] as f64;
             in_view |= top + step > view_top;
             let near = top + step >= view_top - around as f64 && top <= view_bottom + around as f64;
@@ -273,9 +365,33 @@ impl View {
                 let rect = egui::Rect::from_min_size(egui::pos2(origin.x, (origin.y as f64 + top) as f32), egui::vec2(ui.available_width(), viewport.height()));
                 // An id of its own, whatever is drawn before it: that keeps its selection and scrolled tables.
                 let id = Id::new(("chat entry", self.history, i));
-                let height = ui.scope_builder(UiBuilder::new().id(id).max_rect(rect), |ui| draw(ui, entry, &sends)).response.rect.height();
+                let drawn = ui.scope_builder(UiBuilder::new().id(id).max_rect(rect), |ui| {
+                    if let Some(f) = fold.as_mut().filter(|f| f.range.start == i) {
+                        let newest = if let Entry::Tool(call) = &*self.log.entries[f.last] { call } else { "" };
+                        let newest = (who.working && f.range.end == self.steps.len()).then(|| crate::untag(newest, who.tag));
+                        if fold_row(ui, f, newest) {
+                            f.open = !f.open;
+                            self.steps[i + 1..f.range.end].fill(if f.open { CALL } else { 0.0 });
+                            // The row stays where the user clicked it.
+                            self.at_end = false;
+                        }
+                    }
+                    if self.named[i] {
+                        theme::caption(ui, who.name);
+                        ui.add_space(12.0);
+                    }
+                    if fold.as_ref().is_none_or(|f| f.open) {
+                        draw(ui, entry, &sends);
+                    }
+                });
+                let height = drawn.response.rect.height();
+                let gap = match &fold {
+                    Some(f) if !f.open => 8.0,
+                    Some(f) if i < f.last => 4.0,
+                    _ => GAP,
+                };
                 // Whole pixels: a fraction would add up to text that shifts by one while entries above are measured.
-                self.steps[i] = if height > 0.0 { (height + spacing).round_to_pixels(self.fit.1) } else { 0.0 };
+                self.steps[i] = if height > 0.0 { (height + gap).round_to_pixels(self.fit.1) } else { 0.0 };
                 if ui.data_mut(|d| d.remove_temp::<bool>(Id::new(crate::OPEN_MENU))).is_some() {
                     self.menu = Some(i);
                 }
@@ -294,9 +410,26 @@ impl View {
             }
         }
         if top > 0.0 {
+            let spacing = ui.spacing().item_spacing.y;
             ui.advance_cursor_after_rect(egui::Rect::from_min_size(origin, egui::vec2(ui.available_width(), top as f32 - spacing)));
         }
         moved as f32
+    }
+}
+
+/// The row that stands for the calls of `fold`, with the `newest` one while the agent works; whether it was clicked.
+fn fold_row(ui: &mut egui::Ui, fold: &Fold, newest: Option<String>) -> bool {
+    let calls = if fold.calls == 1 { "1 tool call".into() } else { format!("{} tool calls", fold.calls) };
+    let text = newest.as_ref().map_or(calls.clone(), |call| format!("{calls} · {call}"));
+    // As wide open as closed.
+    let chevron = RichText::new(if fold.open { icon::OPEN } else { icon::CLOSED }).size(15.0).atom_size(egui::vec2(10.0, 21.0));
+    let row = ui.scope(|ui| {
+        ui.spacing_mut().button_padding.x = 4.0;
+        ui.add(egui::Button::new((chevron, text.atom_shrink(true))).frame_when_inactive(false).stroke(egui::Stroke::NONE).gap(10.0).truncate())
+    });
+    match newest {
+        Some(call) => row.inner.on_hover_text(call).clicked(),
+        None => row.inner.clicked(),
     }
 }
 
@@ -304,15 +437,19 @@ fn total(steps: &[f32]) -> f64 {
     steps.iter().map(|s| *s as f64).sum()
 }
 
+/// About how far down a call in an open fold moves the next one.
+const CALL: f32 = 20.0;
+
 /// Roughly how far down an entry not laid out yet moves the next one.
 fn guess(entry: &Entry, width: f32) -> f32 {
     let text = match entry {
         Entry::User(t) | Entry::Incoming { text: t, .. } | Entry::Assistant(t) | Entry::Error(t) => t,
-        Entry::Tool(_) | Entry::Send(_) => return 20.0,
+        Entry::Send(a) => &a.text,
+        Entry::Tool(_) => return 40.0,
         Entry::Outcome(_) => return 0.0,
     };
     let lines: f32 = text.lines().map(|l| (l.len() as f32 * 7.0 / width).ceil().max(0.5)).sum();
-    HEAD + lines * 18.0
+    HEAD + lines * 22.0
 }
 
 #[cfg(test)]
@@ -357,9 +494,16 @@ pub mod tests {
     }
 
     /// What `numbers` finds where entries `range` are all there, once each.
-    pub fn all(range: std::ops::Range<usize>) -> Vec<usize> {
+    pub fn all(range: Range<usize>) -> Vec<usize> {
         range.filter(|i| i % 10 != 7).collect()
     }
+
+    /// The same where they are drawn, the calls folded.
+    pub fn drawn(range: Range<usize>) -> Vec<usize> {
+        all(range).into_iter().filter(|i| ![2, 3].contains(&(i % 10))).collect()
+    }
+
+    pub const DEV: Who = Who { name: "Dev", tag: "", lead: "T-lead", live: true, working: false };
 
     /// The numbered entries in view and where each is.
     fn in_view(chat: &Chat) -> Vec<(usize, f32)> {
@@ -427,8 +571,45 @@ pub mod tests {
             log.push(entry(i));
             chat.view.follow(&log);
             chat.frame(vec![]);
-            assert_eq!(in_view(&chat).last().unwrap().0, if i % 10 == 7 { i - 1 } else { i });
+            assert_eq!(Some(in_view(&chat).last().unwrap().0), drawn(i - 5..i + 1).pop());
         }
+    }
+
+    #[test]
+    fn calls_in_a_row_are_one_row_until_it_is_opened() {
+        let tool = |line: &str| Entry::Tool(line.into());
+        // The outcome of a message is drawn with it, so it does not part the calls it came in between.
+        let mut log: Log = [entry(16), tool("Bash: ls"), entry(17), tool("Read: a.rs"), tool("mcp__queue__list"), tool("Restarted, as you asked"), tool("Edit: a.rs")].into_iter().collect();
+        let (ctx, mut view) = (crate::tests::context(), View::live());
+        let mut draw = |log: &Log, working, click| {
+            view.follow(log);
+            let who = Who { working, ..DEV };
+            let texts = crate::worktree::tests::draw(&ctx, 500.0, click, |ui| view.show(ui, &who, |ui, entry, sends| crate::chat_entry(ui, entry, "", sends), |_| {}));
+            let rows = texts.into_iter().map(|(r, t)| (t, r.top())).filter(|(t, _)| ![icon::OPEN, icon::CLOSED].contains(&t.as_str()));
+            rows.skip_while(|(t, _)| !t.contains("tool call")).collect::<Vec<_>>()
+        };
+        let names = |rows: &[(String, f32)]| rows.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>();
+        let closed = draw(&log, false, None);
+        assert_eq!(names(&closed), ["3 tool calls", "Restarted, as you asked", "1 tool call"]);
+        let open = draw(&log, false, Some("3 tool calls"));
+        assert_eq!(names(&open), ["3 tool calls", "Bash: ls", "Read: a.rs", "mcp__queue__list", "Restarted, as you asked", "1 tool call"]);
+        assert_eq!(open[0], closed[0], "the row stays where it was clicked");
+        // Only the last calls say what the agent does now, and only while it works.
+        log.push(tool("Bash: cargo test"));
+        assert_eq!(names(&draw(&log, true, Some("3 tool calls"))), ["3 tool calls", "Restarted, as you asked", "2 tool calls · Bash: cargo test"]);
+        log.push(Entry::Error("No connection".into()));
+        assert_eq!(names(&draw(&log, true, None))[2..], ["2 tool calls", "Error", "No connection"]);
+        log.push(Entry::Incoming { from: "T-lead".into(), text: "Go on".into() });
+        assert_eq!(names(&draw(&log, true, None))[5..], ["From Team lead", "Go on"]);
+    }
+
+    #[test]
+    fn the_apps_own_notes_are_not_calls() {
+        assert!(["Bash: ls -l: x", "TaskList", "mcp__crewloom-queue__list_workers: a"].iter().all(|line| is_call(line)));
+        for policy in SessionPolicy::ALL {
+            assert!(!is_call(&format!("{}: new session for task #2", policy.label())));
+        }
+        assert!(!["New session, as you asked", "Task #1 reopened: back on its session", "Message to Bob: not sent"].iter().any(|line| is_call(line)));
     }
 
     #[test]
@@ -460,7 +641,7 @@ pub mod tests {
             let to = row(&chat, last)[down as usize];
             chat.frame(vec![Event::PointerMoved(to)]);
             chat.frame(vec![Chat::button(to, Primary, false)]);
-            let expected = all(first.min(last)..first.max(last) + 1);
+            let expected = drawn(first.min(last)..first.max(last) + 1);
             assert!(expected.len() > 30, "{expected:?}");
             let copied = chat.copy();
             let got = numbers(&copied);
@@ -495,7 +676,7 @@ pub mod tests {
             assert!(!chat.frame(vec![]).is_empty() && chat.laid_out < 100, "{} laid out", chat.laid_out);
         }
         let copied = chat.copy();
-        assert_eq!(numbers(&copied), all(0..ENTRIES));
+        assert_eq!(numbers(&copied), drawn(0..ENTRIES));
         // Code and table cells are text like any other.
         assert_eq!(copied.matches("fn step_").count(), ENTRIES / 10);
         assert_eq!(copied.matches("let n = input.len();").count(), (4..ENTRIES).step_by(10).map(|i| 3 + i % 12).sum::<usize>());
@@ -531,7 +712,7 @@ pub mod tests {
             let mut frame = |n: usize| {
                 let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 60_000.0)));
                 let input = egui::RawInput { screen_rect, time: Some(n as f64 / 60.0), ..Default::default() };
-                ctx.run_ui(input, |ui| view.show(ui, true, |ui, entry, sends| crate::chat_entry(ui, "Dev", entry, "", sends), |_| {})).drop_without_applying_deltas();
+                ctx.run_ui(input, |ui| view.show(ui, &DEV, |ui, entry, sends| crate::chat_entry(ui, entry, "", sends), |_| {})).drop_without_applying_deltas();
                 view.steps.clone()
             };
             ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
@@ -553,7 +734,7 @@ pub mod tests {
             let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, chat.size));
             let output = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
                 ui.label("A label outside the log");
-                before(ui, &log, |ui, entry, sends| crate::chat_entry(ui, "Dev", entry, "", sends));
+                before(ui, &log, |ui, entry, sends| crate::chat_entry(ui, entry, "", sends));
             });
             copied = output.platform_output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None });
             output.drop_without_applying_deltas();
@@ -654,7 +835,7 @@ pub mod tests {
             chat.size = size;
             chat.frame(vec![]);
             let last = chat.text.last().unwrap().0.bottom();
-            assert!(at(&chat).0 >= ENTRIES - 10 && last <= size.y && last > size.y - 10.0, "{size}: the last row ends at {last}");
+            assert!(at(&chat).0 >= ENTRIES - 10 && last <= size.y && last > size.y - PAD - 10.0, "{size}: the last row ends at {last}");
         }
     }
 
@@ -690,18 +871,23 @@ pub mod tests {
         chat.frame(vec![Event::Copy]);
         assert_eq!(chat.copied, None);
         chat.frame(vec![Chat::key(egui::Key::A, egui::Modifiers::COMMAND)]);
-        assert_eq!(numbers(&chat.copy()), all(5000..6001));
+        assert_eq!(numbers(&chat.copy()), drawn(5000..6001));
     }
 
     /// The chat as it was before the virtual list: a copy of every entry, all laid out in every frame.
     fn before(ui: &mut egui::Ui, log: &Log, mut draw: impl FnMut(&mut egui::Ui, &Entry, &Sends)) {
         egui::ScrollArea::vertical().id_salt("chat").stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
-            crate::brighten_chat_text(ui);
             crate::keep_label_selection(ui, |ui| {
+                let view = View::past(log);
                 let entries: Vec<Entry> = log.iter().cloned().collect();
                 let sends = Sends::of(&entries);
-                for entry in &entries {
+                for (entry, named) in entries.iter().zip(view.named).filter(|(e, _)| !matches!(e, Entry::Tool(_))) {
+                    if named {
+                        theme::caption(ui, DEV.name);
+                        ui.add_space(12.0);
+                    }
                     draw(ui, entry, &sends);
+                    ui.add_space(GAP);
                 }
             });
         });
@@ -714,7 +900,7 @@ pub mod tests {
     fn frame_times(step: usize, mut chat: impl FnMut(&mut egui::Ui, &Log)) -> Vec<Duration> {
         let mut log: Log = (0..ENTRIES).map(entry).collect();
         let ctx = egui::Context::default();
-        ctx.set_fonts(crate::font_definitions());
+        ctx.set_fonts(crate::theme::font_definitions());
         let mut times = Vec::new();
         for frame in (0..60 * 60).step_by(step) {
             let seconds = frame as f64 / 60.0;
@@ -752,7 +938,7 @@ pub mod tests {
         let mut agent = Agent::fake(1, "Dev");
         let mut handoffs = crate::handoff::Handoffs::default();
         let mut draw = |ui: &mut egui::Ui, entry: &Entry, sends: &Sends| {
-            crate::chat_entry(ui, "Dev", entry, "ab12", sends);
+            crate::chat_entry(ui, entry, "ab12", sends);
             if let Entry::Send(attempt) = entry {
                 handoffs.retry_button(ui, &mut agent, "Dev", attempt, sends);
             }
@@ -761,7 +947,7 @@ pub mod tests {
             let mut view = View::live();
             let times = frame_times(1, |ui, log| {
                 view.follow(log);
-                view.show(ui, true, &mut draw, |_| {});
+                view.show(ui, &DEV, &mut draw, |_| {});
             });
             assert!(!view.at_end, "it never scrolled");
             assert!(report("virtual list", run, times) <= Duration::from_millis(33));

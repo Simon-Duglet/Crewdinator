@@ -83,6 +83,22 @@ pub fn pick_file(save: bool, default_name: &str) -> Option<PathBuf> {
     }
 }
 
+/// A native dialog to pick files of any kind, starting in the home folder. Blocks until it closes.
+pub fn pick_files() -> Vec<PathBuf> {
+    let home = dirs::home_dir().unwrap_or_default();
+    #[cfg(unix)]
+    {
+        let start = format!("{}/", home.display());
+        let zenity = Command::new("zenity").args(["--file-selection", "--multiple", "--separator=\n", "--filename", &start]).output();
+        let out = zenity.or_else(|_| Command::new("kdialog").args(["--multiple", "--separate-output", "--getopenfilename", &start]).output());
+        out.map_or(Vec::new(), |o| String::from_utf8_lossy(&o.stdout).lines().map(PathBuf::from).collect())
+    }
+    #[cfg(windows)]
+    {
+        rfd::FileDialog::new().set_directory(&home).pick_files().unwrap_or_default()
+    }
+}
+
 /// A native folder chooser starting at `start`. Blocks until it closes.
 pub fn pick_dir(start: &str) -> Option<String> {
     #[cfg(unix)]

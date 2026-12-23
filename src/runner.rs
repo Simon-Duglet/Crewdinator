@@ -100,11 +100,9 @@ pub struct Thumbnail {
     pub rgba: Vec<u8>,
 }
 
-/// The preview's width on screen, in world units.
-pub const THUMB_WIDTH: u32 = 160;
-/// Captured at this multiple of the shown size so it stays sharp when zoomed in and on HiDPI.
+/// How wide a preview is captured: as large as it is shown on hover, and sharp in the agent list on HiDPI.
 #[cfg(unix)]
-const THUMB_OVERSAMPLE: u32 = 2;
+const THUMB_WIDTH: u32 = 320;
 
 /// The session name of every process the app started, stopped ones included.
 static NAMES: Mutex<BTreeMap<u32, String>> = Mutex::new(BTreeMap::new());
@@ -1245,7 +1243,7 @@ fn grab(display: &str) -> Option<Thumbnail> {
         px[3] = 255;
     }
     let full = image::RgbaImage::from_raw(w, h, data)?;
-    let tw = (THUMB_WIDTH * THUMB_OVERSAMPLE).min(w);
+    let tw = THUMB_WIDTH.min(w);
     let th = (tw * h / w).max(1);
     let rgba = image::imageops::thumbnail(&full, tw, th).into_raw();
     Some(Thumbnail { width: tw, height: th, rgba })

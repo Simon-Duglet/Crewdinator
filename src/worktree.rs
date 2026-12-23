@@ -3,7 +3,7 @@
 //! subjects, names, paths and commits only. Git runs on a thread, one call at a time per team. Nothing here merges,
 //! forces or prunes, and only a click removes something.
 use crate::runner::Status;
-use crate::scene::NodeState;
+use crate::theme::{self, NodeState};
 use crate::sessions::Places;
 use crate::tasks::{Board, List, Task};
 use crate::team::{Member, Team, is_task, write_atomic};
@@ -1195,8 +1195,8 @@ impl Workspaces {
             State::Failed { why, .. } => {
                 ui.colored_label(warn, format!("Paused, its worktree is not set up: {why}"));
                 ui.horizontal_wrapped(|ui| {
-                    retry = ui.small_button("Try again").clicked();
-                    team_folder = ui.small_button("Use the team folder instead").on_hover_text("This task is done in the team folder, next to whatever else happens there. What was made for it stays.").clicked();
+                    retry = ui.button("Try again").clicked();
+                    team_folder = ui.button("Use the team folder instead").on_hover_text("This task is done in the team folder, next to whatever else happens there. What was made for it stays.").clicked();
                 });
             }
         }
@@ -1206,13 +1206,13 @@ impl Workspaces {
                 ui.horizontal_wrapped(|ui| {
                     if let Some(owner) = &task.owner {
                         let agent = running.get_mut(&(team.name.clone(), owner.clone())).filter(|a| a.status() != Status::Exited);
-                        let ask = ui.add_enabled(agent.is_some(), egui::Button::new(format!("Ask {owner} to commit")).small()).on_disabled_hover_text(format!("{owner} is not running"));
+                        let ask = ui.add_enabled(agent.is_some(), egui::Button::new(format!("Ask {owner} to commit"))).on_disabled_hover_text(format!("{owner} is not running"));
                         if let (true, Some(agent)) = (ask.clicked(), agent) {
                             agent.send(&commit_prompt(w, task, &why), &[]);
                         }
                     }
                     if let Some(Ok(Seen { head: Some(head), .. })) = &w.seen {
-                        anyway = ui.small_button("Review the last commit anyway").on_hover_text(format!("The check is of commit {}, without what is not in it", short(head))).clicked();
+                        anyway = ui.button("Review the last commit anyway").on_hover_text(format!("The check is of commit {}, without what is not in it", short(head))).clicked();
                     }
                 });
             } else if let Some(f) = w.finished(&task.id) {
@@ -1254,13 +1254,13 @@ impl Workspaces {
         let repo = book.as_ref().and_then(|b| b.repo.as_ref()).filter(|(of, _)| *of == dir).map(|(_, repo)| repo.clone());
         let repo = if dir.is_empty() { Some(Err(NO_DIRECTORY.into())) } else { repo };
         // One that is on can always be turned off.
-        ui.add_enabled(team.worktrees || matches!(repo, Some(Ok(_))), egui::Checkbox::new(&mut team.worktrees, "Give each task its own Git worktree"));
+        ui.add_enabled_ui(team.worktrees || matches!(repo, Some(Ok(_))), |ui| theme::checkbox(ui, &mut team.worktrees, "Give each task its own Git worktree"));
         match repo {
             Some(Ok(_)) => {}
             Some(Err(why)) => _ = ui.colored_label(ui.visuals().warn_fg_color, format!("Not available: {why}")),
             None => _ = ui.weak("Checking the team's directory…"),
         }
-        ui.weak("Each task gets a branch and a folder of its own, so that developers do not see each other's unfinished edits; QA and reviewers check the finished commit in a separate checkout, and the lead merges. The app starts the agents on their tasks: starting the team puts them to work on every open task of theirs that waits on no other. A worktree has only what is in Git: no .env files, installed packages or files of submodules, and no .mcp.json, CLAUDE.md or .claude/settings.json that is not committed. The folders and branches stay after their tasks, to be removed with the buttons below. The MCP servers and settings of your own, .claude/settings.local.json included, apply there too.");
+        ui.label(theme::small(ui, "Each task gets a branch and a folder of its own, so that developers do not see each other's unfinished edits; QA and reviewers check the finished commit in a separate checkout, and the lead merges. The app starts the agents on their tasks: starting the team puts them to work on every open task of theirs that waits on no other. A worktree has only what is in Git: no .env files, installed packages or files of submodules, and no .mcp.json, CLAUDE.md or .claude/settings.json that is not committed. The folders and branches stay after their tasks, to be removed with the buttons below. The MCP servers and settings of your own, .claude/settings.local.json included, apply there too."));
         let Some(book) = book else { return };
         for problem in book.lost.iter().chain(&book.unsaved) {
             ui.colored_label(ui.visuals().warn_fg_color, problem);
@@ -1269,10 +1269,11 @@ impl Workspaces {
         let there: Vec<PathBuf> = agents.chain(sessions.iter().filter(|s| s.is_live()).map(|s| &s.cwd)).map(|cwd| real(Path::new(cwd))).collect();
         let mut remove = None;
         for (i, w) in book.workspaces.iter().enumerate().filter(|(_, w)| !w.nothing_left()) {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
+            theme::card(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let tasks: Vec<String> = w.tasks.iter().map(|(id, subject)| format!("#{id} {subject}")).collect();
-                ui.horizontal_wrapped(|ui| ui.strong(tasks.join(", ")));
+                ui.label(theme::bold(ui, tasks.join(", ")).size(14.0));
+                theme::compact(ui);
                 match &w.kind {
                     Kind::Work { branch, .. } if branch.is_empty() => {}
                     Kind::Work { branch, .. } => _ = ui.weak(format!("Branch {branch}")),
@@ -1281,7 +1282,10 @@ impl Workspaces {
                 // An agent of the app, or one in a terminal.
                 let folder = real(&w.path);
                 let occupied = there.iter().any(|cwd| cwd.starts_with(&folder));
-                ui.label(w.status(occupied));
+                let status = w.status(occupied);
+                if !status.is_empty() {
+                    ui.label(status);
+                }
                 folder_link(ui, &w.path);
                 if let Some(why) = &w.refused {
                     ui.colored_label(ui.visuals().warn_fg_color, format!("Not removed: {why}"));
@@ -1299,7 +1303,7 @@ impl Workspaces {
                 let why = if occupied { "An agent runs there" } else if !folder && !merged { "The branch is not merged into what the team folder is at" } else { "Git is at it" };
                 let files = if folder { " Git refuses if there are uncommitted changes; files it ignores, such as build output, go with the folder." } else { "" };
                 let hover = format!("{hover}{files}");
-                if ui.add_enabled(possible, egui::Button::new(label).small()).on_hover_text(hover.trim()).on_disabled_hover_text(why).clicked() {
+                if ui.add_enabled(possible, egui::Button::new(label)).on_hover_text(hover.trim()).on_disabled_hover_text(why).clicked() {
                     remove = Some((i, Job::Remove { path: w.path.clone(), branch: merged }));
                 }
             });
@@ -3682,14 +3686,19 @@ pub mod tests {
     #[test]
     fn a_task_card_shows_its_workspace_and_the_ways_out() {
         let ctx = egui::Context::default();
+        theme::set_up(&ctx);
         let mut w = World::new("card");
         let team = w.team.clone();
         let mut running = Running::from([(("T".to_string(), "Dev".to_string()), Agent::fake(71, "Dev"))]);
         let mut card = |w: &mut World, id: u32, click: Option<&str>| {
             let task = w.list.tasks.iter().find(|t| t.id == id.to_string()).unwrap().clone();
-            // The tasks panel at its narrowest, less its margins.
-            let texts = draw(&ctx, 184.0, click, |ui| w.spaces.card(ui, &team, &task, &w.list, &mut running));
-            assert!(texts.iter().all(|(rect, _)| rect.right() <= 184.5), "too wide: {texts:?}");
+            // The card in the tasks panel at its narrowest, less its margins.
+            let texts = draw(&ctx, 158.0, click, |ui| {
+                theme::compact(ui);
+                w.spaces.card(ui, &team, &task, &w.list, &mut running)
+            });
+            // Glyphs are rounded out to whole pixels.
+            assert!(texts.iter().all(|(rect, _)| rect.right() <= 159.5), "too wide: {texts:?}");
             (text(&texts), running.values().next().unwrap().log(|l| l.iter().count()))
         };
         w.put(1, "Fix login", "in_progress", "Dev", json!({}));

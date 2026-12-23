@@ -750,7 +750,9 @@ impl TextEdit<'_> {
                         (
                             visuals.corner_radius,
                             background_color,
-                            ui.visuals().selection.stroke,
+                            // claude-factory patch: stock takes the colour of selected text, which is white here and does
+                            // not show on a light theme.
+                            Stroke::new(ui.visuals().selection.stroke.width, ui.visuals().hyperlink_color),
                         )
                     } else {
                         (visuals.corner_radius, background_color, visuals.bg_stroke)

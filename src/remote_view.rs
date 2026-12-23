@@ -1,21 +1,22 @@
-//! The worker teams a master shows: their graphs under the selected team's in the scene, a read-only view of a
+//! The worker teams a master shows: their agents under the selected team's in the list, a read-only view of a
 //! remote agent's conversation, and the start/stop/message commands a worker may allow.
-use crate::chat_log::View;
+use crate::chat_log::{View, Who};
 use crate::remote::{Command, RemoteSnapshot, Remotes};
-use crate::scene::{GroupHeader, NodeSpec, NodeState};
+use crate::agents::{Group, Row};
+use crate::theme::{self, NodeState};
 use bevy_egui::egui;
 use std::collections::HashMap;
 
-/// Scene keys of remote agents start with this, which no local agent name can.
+/// Keys of remote agents start with this, which no local agent name can.
 const PREFIX: &str = "\u{1}remote\u{1}";
 const SEP: char = '\u{1}';
 
-/// The scene key of `member` in `team` on `machine`.
+/// The key of `member` in `team` on `machine`.
 pub fn key(machine: &str, team: &str, member: &str) -> String {
     format!("{PREFIX}{machine}{SEP}{team}{SEP}{member}")
 }
 
-/// The (machine, team, member) of a remote agent's scene key; None for a local agent.
+/// The (machine, team, member) of a remote agent's key; None for a local agent.
 pub fn parse(key: &str) -> Option<(&str, &str, &str)> {
     let mut parts = key.strip_prefix(PREFIX)?.splitn(3, SEP);
     Some((parts.next()?, parts.next()?, parts.next()?))
@@ -62,64 +63,52 @@ fn link_status(s: &RemoteSnapshot, now_ms: u64) -> String {
     }
 }
 
-/// The scene nodes and headers of the worker teams, as groups 1, 2, ….
-pub fn scene(snapshots: &[RemoteSnapshot]) -> (Vec<NodeSpec>, Vec<GroupHeader>) {
+/// The worker teams' agents, as they are listed under the team's own.
+pub fn groups(snapshots: &[RemoteSnapshot]) -> Vec<Group> {
     let now = now_ms();
-    let mut nodes = Vec::new();
-    let mut headers = Vec::new();
-    for (i, s) in snapshots.iter().enumerate() {
-        headers.push(GroupHeader { title: format!("{} on {}", s.team, s.machine), subtitle: link_status(s, now) });
+    let group = |s: &RemoteSnapshot| {
         let lead = lead_index(s);
-        // Lead first, as the scene lays the first node of a group out as its lead.
-        let order = std::iter::once(lead).chain((0..s.members.len()).filter(|&j| j != lead));
-        for j in order.filter(|&j| j < s.members.len()) {
+        let row = |j: usize| {
             let m = &s.members[j];
             let state = match (s.connected && s.running, m.busy) {
                 (false, _) => NodeState::Off,
+                _ if m.activity == "stopped" => NodeState::Failed,
+                _ if m.activity == "starting" => NodeState::Starting,
                 (true, true) => NodeState::Working,
                 (true, false) => NodeState::Idle,
             };
-            let current = s.tasks.iter().find(|t| t.in_progress() && t.owner.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(&m.name)));
-            let status = match current {
-                Some(t) => format!("#{} {}", t.id, crate::ellipsize(&t.subject, 22)),
-                None if !m.activity.is_empty() && state != NodeState::Off => crate::ellipsize(&m.activity, 26),
-                None => String::new(),
-            };
-            // The lead is titled "Team lead" and labelled with its team, like the local lead.
-            let role = if j == lead { s.team.as_str() } else { m.role.as_str() };
-            // Bevy's built-in font has no middle dot.
-            let subtitle = if status.is_empty() { role.to_string() } else { format!("{role} - {status}") };
-            nodes.push(NodeSpec {
+            let task = s.tasks.iter().find(|t| t.in_progress() && t.owner.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(&m.name)));
+            let (title, role) = if j == lead { ("Team lead", "") } else { (m.name.as_str(), m.role.as_str()) };
+            Row {
                 key: key(&s.machine, &s.team, &m.name),
-                title: if j == lead { "Team lead".into() } else { m.name.clone() },
-                subtitle,
+                title: title.into(),
+                role: role.into(),
                 state,
-                is_lead: j == lead,
+                task: task.map(|t| (t.id.clone(), t.subject.clone())),
+                activity: if m.busy { m.activity.clone() } else { String::new() },
                 thumbnail: None,
-                group: i + 1,
-            });
-        }
-    }
-    (nodes, headers)
+            }
+        };
+        // Lead first, as the list takes the first one for the lead.
+        let order = std::iter::once(lead).chain((0..s.members.len()).filter(|&j| j != lead));
+        let rows = order.filter(|&j| j < s.members.len()).map(row).collect();
+        Group { title: format!("{} on {}", s.team, s.machine), subtitle: link_status(s, now), rows }
+    };
+    snapshots.iter().map(group).collect()
 }
 
-/// The details panel for a remote agent picked in the scene: the remote controls, then its conversation, read-only.
-/// `selected` is its scene key, changed when another agent of that team is picked; `draft` is the message to the
+/// The chat side for a remote agent picked in the list: the remote controls, then its conversation, read-only.
+/// `selected` is its key, changed when another agent of that team is picked; `draft` is the message to the
 /// remote lead being typed. Returns a status line to show, if any.
 pub fn panel(ui: &mut egui::Ui, remotes: Option<&Remotes>, views: &mut HashMap<(String, String), View>, selected: &mut String, draft: &mut String) -> Option<String> {
     let (machine, team, member) = parse(selected).map(|(m, t, a)| (m.to_string(), t.to_string(), a.to_string()))?;
     let (machine, team, member) = (machine.as_str(), team.as_str(), member.as_str());
     let snapshot = remotes.and_then(|r| r.snapshots().into_iter().find(|s| s.machine == machine && s.team == team));
     let Some((remotes, s)) = remotes.zip(snapshot) else {
-        ui.label(format!("{team} on {machine} is no longer linked to this master."));
+        crate::chat_notice(ui, &format!("{team} on {machine} is no longer linked to this master."));
         return None;
     };
     let mut status = None;
-    ui.horizontal(|ui| {
-        ui.heading(format!("{} on {}", s.team, s.machine));
-        ui.weak("remote, read-only");
-    });
-    ui.weak(link_status(&s, now_ms()));
     // Commands go only to a connected worker that allows them; say why they are off otherwise.
     let why_not = if !s.connected {
         Some("The worker is disconnected.")
@@ -134,68 +123,58 @@ pub fn panel(ui: &mut egui::Ui, remotes: Option<&Remotes>, views: &mut HashMap<(
             Err(e) => format!("Could not reach {} on {}: {e}", s.team, s.machine),
         });
     };
-    ui.horizontal(|ui| {
+    let lead = s.members.get(lead_index(&s)).map(|m| m.name.as_str()).unwrap_or_default();
+    let title = if member == lead { "Team lead" } else { member };
+    let link = format!("{} on {} · remote, read-only · {}", s.team, s.machine, link_status(&s, now_ms()));
+    let about = |ui: &mut egui::Ui| {
+        ui.label(theme::small(ui, link.as_str())).on_hover_text(&link);
+    };
+    crate::chat_header(ui, title, about, |ui, _| {
         ui.add_enabled_ui(why_not.is_none(), |ui| {
             if s.running {
-                if ui.button("Stop team").clicked() {
+                if ui.add(theme::danger(ui, theme::icon::STOP, "Stop team")).clicked() {
                     send(Command::StopTeam);
                 }
-            } else if ui.button("Start team").clicked() {
+            } else if ui.add(theme::primary(ui, "Start team")).clicked() {
                 send(Command::StartTeam);
             }
         })
         .response
         .on_disabled_hover_text(why_not.unwrap_or_default());
     });
-    if let Some(why) = why_not {
-        ui.add(egui::Label::new(egui::RichText::new(why).weak()).wrap());
-    }
-    ui.separator();
-
-    let lead = s.members.get(lead_index(&s)).map(|m| m.name.clone()).unwrap_or_default();
-    ui.horizontal(|ui| {
-        for (j, m) in s.members.iter().enumerate() {
-            let label = if j == lead_index(&s) { "Lead" } else { m.name.as_str() };
-            if ui.selectable_label(m.name == member, label).clicked() {
-                *selected = key(&s.machine, &s.team, &m.name);
+    egui::Panel::top("remote_members").frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for m in &s.members {
+                let label = if m.name == lead { "Lead" } else { m.name.as_str() };
+                if ui.add(egui::Button::selectable(m.name == member, label).truncate()).clicked() {
+                    *selected = key(&s.machine, &s.team, &m.name);
+                }
             }
+        });
+        if let Some(why) = why_not {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 0)).show(ui, |ui| ui.add(egui::Label::new(theme::small(ui, why)).wrap()));
         }
     });
     if member == lead {
-        egui::Panel::bottom("remote_input_panel").frame(egui::Frame::NONE).show(ui, |ui| {
-            ui.separator();
-            ui.add_enabled_ui(why_not.is_none() && s.running, |ui| {
-                ui.horizontal(|ui| {
-                    let edit_id = ui.make_persistent_id("remote_input");
-                    let edit = egui::TextEdit::multiline(draft)
-                        .id(edit_id)
-                        .hint_text(format!("Message the lead of {} on {} (Enter to send)", s.team, s.machine))
-                        .desired_rows(2)
-                        .desired_width(ui.available_width() - 70.0)
-                        .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter));
-                    let response = ui.add(edit);
-                    let enter = response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-                    if (ui.button("Send").clicked() || enter) && !draft.trim().is_empty() {
-                        send(Command::MessageLead { text: draft.trim().to_string() });
-                        draft.clear();
-                        response.request_focus();
-                    }
-                });
-            })
-            .response
-            .on_disabled_hover_text(why_not.unwrap_or("The worker's team is stopped."));
-        });
+        let off = why_not.or((!s.running).then_some("The worker's team is stopped."));
+        let (response, _, enter) = crate::chat_input(ui, egui::Id::new("remote_input"), "Team lead", off, draft, |_, _| {}, |_, _, _| {});
+        if enter && !draft.trim().is_empty() {
+            send(Command::MessageLead { text: draft.trim().to_string() });
+            draft.clear();
+            response.request_focus();
+        }
     }
     let view = views.entry((String::new(), key(machine, team, member))).or_insert_with(View::live);
     remotes.transcript(machine, team, member, |log| view.follow(log));
-    let empty = view.log().len() == 0;
     let working = s.connected && s.members.iter().any(|m| m.name == member && m.busy);
-    view.show(ui, s.connected && s.running, |ui, entry, sends| crate::chat_entry(ui, member, entry, "", sends), |ui| {
-        if empty {
-            ui.weak("Nothing yet.");
-        }
+    if view.log().len() == 0 && !working {
+        crate::chat_notice(ui, "Nothing yet.");
+        return status;
+    }
+    let who = Who { name: title, tag: "", lead, live: s.connected && s.running, working };
+    view.show(ui, &who, |ui, entry, sends| crate::chat_entry(ui, entry, "", sends), |ui| {
         if working {
-            ui.weak(format!("{member} is working…"));
+            ui.weak(format!("{title} is working…"));
         }
     });
     status
@@ -233,16 +212,46 @@ mod tests {
     }
 
     #[test]
-    fn scene_puts_each_worker_team_in_its_own_group_lead_first() {
-        let (nodes, headers) = scene(&[snapshot(true), snapshot(false)]);
-        assert_eq!(headers.len(), 2);
-        assert_eq!(headers[0].title, "Win team on WIN-PC");
-        assert!(headers[1].subtitle.starts_with("disconnected, last seen"));
-        assert_eq!(nodes.len(), 4);
-        assert!(nodes[0].is_lead && nodes[0].group == 1 && nodes[0].title == "Team lead");
-        assert_eq!(parse(&nodes[0].key), Some(("WIN-PC", "Win team", "Win team-lead")));
-        assert_eq!((nodes[1].state, nodes[1].group), (NodeState::Working, 1));
-        assert!(nodes[2..].iter().all(|n| n.group == 2 && n.state == NodeState::Off));
+    fn each_worker_team_is_its_own_group_lead_first() {
+        let groups = groups(&[snapshot(true), snapshot(false)]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].title, "Win team on WIN-PC");
+        assert!(groups[1].subtitle.starts_with("disconnected, last seen"));
+        let rows = &groups[0].rows;
+        assert!(rows.len() == 2 && rows[0].title == "Team lead" && rows[0].role.is_empty());
+        assert_eq!(parse(&rows[0].key), Some(("WIN-PC", "Win team", "Win team-lead")));
+        assert_eq!((rows[1].title.as_str(), rows[1].state), ("Dev", NodeState::Working));
+        assert!(groups[1].rows.iter().all(|r| r.state == NodeState::Off));
+        // An agent that is stopped is not one that waits for work, and one that starts is not at work yet.
+        for (activity, busy, state) in [("stopped", false, NodeState::Failed), ("starting", true, NodeState::Starting), ("idle", false, NodeState::Idle)] {
+            let mut s = snapshot(true);
+            s.members.iter_mut().for_each(|m| (m.activity, m.busy) = (activity.into(), busy));
+            assert!(super::groups(&[s])[0].rows.iter().all(|r| r.state == state), "{activity}");
+        }
+    }
+
+    #[test]
+    fn the_panel_fits_and_says_why_it_is_off() {
+        let ctx = crate::tests::context();
+        let remotes = Remotes::showing(snapshot(true), "Win team-lead", [crate::runner::Entry::Assistant("Hello".into())].into_iter().collect());
+        for width in [300.0, 640.0] {
+            let (mut selected, mut draft) = (key("WIN-PC", "Win team", "Win team-lead"), String::new());
+            let mut panel = |click: Option<&str>| {
+                let mut views = HashMap::new();
+                let texts = crate::worktree::tests::draw(&ctx, width, click, |ui| {
+                    panel(ui, Some(&remotes), &mut views, &mut selected, &mut draft);
+                });
+                crate::tests::assert_fit(&texts, width);
+                texts.into_iter().map(|(_, t)| t).collect::<Vec<_>>()
+            };
+            let lead = panel(None);
+            for text in ["Stop team", "Hello", "Message Team lead", "Send", "The worker does not allow remote control (Remote link settings on that machine)."] {
+                assert!(lead.iter().any(|t| t == text), "no {text:?} in {lead:?}");
+            }
+            // Only the lead takes messages.
+            let dev = panel(Some("Dev"));
+            assert!(dev.iter().any(|t| t == "Dev is working…") && !dev.iter().any(|t| t == "Send"), "{dev:?}");
+        }
     }
 
     #[test]

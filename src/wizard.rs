@@ -2,7 +2,8 @@
 //! start (no `~/.crewloom/setup.json`), from the top bar's "Setup…" button and with `crewloom setup`.
 //! Each step shows whether it is already done and is only run if ticked.
 
-use crate::{setup, team};
+use crate::theme::{self, NodeState};
+use crate::{setup, state_color, team};
 use bevy_egui::egui;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -393,40 +394,35 @@ impl Wizard {
             }
         }
         // Not closed by a click outside: the run would carry on unseen.
-        egui::Modal::new("setup_wizard".into()).show(ctx, |ui| {
-            ui.set_width(620.0);
-            ui.heading("Set up Crewloom");
+        theme::dialog(ctx, "setup_wizard", 620.0, |ui| {
+            ui.label(theme::bold(ui, "Set up Crewloom").size(16.0));
             ui.label("Tick what to set up. Each step shows what is already in place; you can run this again later from the Setup… button.");
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical().id_salt("setup_steps").max_height(ctx.content_rect().height() * 0.5).show(ui, |ui| {
+            // Less with the log under it: the title and the buttons are to stay in the window.
+            let window = ctx.content_rect().height();
+            let height = if self.progress.is_some() { (window - 440.0).min(0.5 * window).max(100.0) } else { 0.5 * window };
+            egui::ScrollArea::vertical().id_salt("setup_steps").max_height(height).min_scrolled_height(height).show(ui, |ui| {
                 for step in &mut self.steps {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                    theme::card(ui).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.add_enabled(!running && !finished, egui::Checkbox::new(&mut step.selected, egui::RichText::new(step.title).strong()));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let (state, mark) = if step.done {
-                                    (crate::scene::NodeState::Working, "✔ done")
-                                } else {
-                                    (crate::scene::NodeState::Idle, "✘ missing")
-                                };
-                                ui.colored_label(crate::state_color(ui, state), mark);
-                            });
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let title = |ui: &mut egui::Ui| _ = ui.add_enabled_ui(!running && !finished, |ui| theme::checkbox(ui, &mut step.selected, step.title));
+                        theme::split(ui, title, |ui| {
+                            let (state, mark) = if step.done { (NodeState::Done, "✔ done") } else { (NodeState::Idle, "✘ missing") };
+                            ui.colored_label(state_color(ui, state), mark);
                         });
-                        ui.weak(&step.status);
+                        ui.label(theme::small(ui, &step.status));
                         ui.label(&step.explain);
                         #[cfg(windows)]
                         if step.kind == Kind::Desktop {
-                            ui.add_enabled(!running && !finished, egui::Checkbox::new(&mut self.desktop_shortcut, "Also put a shortcut on the desktop"));
+                            ui.add_enabled_ui(!running && !finished, |ui| theme::checkbox(ui, &mut self.desktop_shortcut, "Also put a shortcut on the desktop"));
                         }
                     });
                 }
             });
             if let Some(progress) = &self.progress {
-                ui.add_space(6.0);
-                ui.strong(if running { "Setting up…" } else { "Done" });
+                ui.label(theme::bold(ui, if running { "Setting up…" } else { "Done" }));
                 let p = progress.lock().unwrap();
-                egui::Frame::new().fill(ui.visuals().extreme_bg_color).inner_margin(6.0).show(ui, |ui| {
+                theme::card(ui).fill(ui.visuals().extreme_bg_color).show(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("setup_log").max_height(180.0).stick_to_bottom(true).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         for line in &p.log {
@@ -438,15 +434,15 @@ impl Wizard {
                     ui.label(format!("Next time, start Crewloom from the menu or {}. You can delete this copy.", install_target().display()));
                 }
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            theme::split(ui, |_| {}, |ui| {
                 if finished {
-                    if ui.button("Close").clicked() {
+                    if ui.add(theme::primary(ui, "Close")).clicked() {
                         open = false;
                     }
                 } else {
                     let any = self.steps.iter().any(|s| s.selected);
-                    if ui.add_enabled(!running && any, egui::Button::new("Install selected")).clicked() {
+                    if ui.add_enabled(!running && any, theme::primary(ui, "Install selected")).clicked() {
                         self.start(ctx);
                     }
                     if ui.add_enabled(!running, egui::Button::new("Skip")).on_hover_text("Close without changing anything. Setup… in the top bar opens this again.").clicked() {

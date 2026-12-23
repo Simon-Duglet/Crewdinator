@@ -16,7 +16,9 @@ pub fn soft_break(ui: &mut Ui) {
 
 #[inline]
 pub fn newline(ui: &mut Ui) {
-    ui.label("\n");
+    // claude-factory patch: a row that stays empty, as between paragraphs, is about half as high as one with text.
+    let height = height_body(ui) * 0.6;
+    ui.label(RichText::new("\n").line_height(Some(height)));
 }
 
 pub fn bullet_point(ui: &mut Ui) {

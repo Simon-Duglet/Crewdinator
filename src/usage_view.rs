@@ -1,7 +1,7 @@
-//! The Usage tab, and the line above the chat: what the ledger has on a team.
+//! The Usage page, and the lines at the top of the window and of the chat: what the ledger has on a team.
 use crate::ledger::{Book, End, Gap, Run, Spent, TaskKey};
 use crate::runner::Usage;
-use crate::scene::NodeState;
+use crate::theme::{self, NodeState};
 use crate::tasks::List;
 use crate::{dollars, history, state_color};
 use bevy_egui::egui;
@@ -42,26 +42,28 @@ fn missing(run: &Run) -> BTreeSet<String> {
     words.chain(crash).collect()
 }
 
-/// The selected agent's session and the team's run, side by side; the run also has the sessions that ended.
-pub fn line(ui: &mut egui::Ui, book: Option<&Book>, who: &str, session: Option<&str>) {
-    let weak = |text: String| egui::RichText::new(text).weak();
-    ui.horizontal_wrapped(|ui| {
-        let used = book.zip(session).map_or(Usage::default(), |(b, s)| b.session(s));
-        ui.label(weak(format!("{who}, this session: {}", text(used)))).on_hover_text(format!("{}\n\nCounted from the session's start, also when it was resumed.", detail(used)));
-        let Some(run) = book.and_then(Book::current) else { return };
-        ui.separator();
-        let missing = missing(run);
-        let partial = if missing.is_empty() { "" } else { " (partial)" };
-        let agents = run.by(|s| s.agent.clone()).into_iter().map(|(agent, u)| format!("{agent}: {}", text(u)));
-        let words = [detail(run.total()), "Every session since Start team, ended ones included. Updated after every turn.".into()];
-        let hover: Vec<String> = agents.chain(words).chain(missing).collect();
-        ui.label(weak(format!("Team, this run: {}{partial}", text(run.total())))).on_hover_text(hover.join("\n"));
-    });
+/// What an agent's session used.
+pub fn session(ui: &mut egui::Ui, book: Option<&Book>, session: Option<&str>) {
+    let used = book.zip(session).map_or(Usage::default(), |(b, s)| b.session(s));
+    ui.label(theme::small(ui, format!("This session {}", text(used))))
+        .on_hover_text(format!("{}\n\nCounted from the session's start, also when it was resumed.", detail(used)));
 }
 
-pub fn tab(ui: &mut egui::Ui, book: Option<&Book>, list: Option<&List>) {
+/// What the team's run used, the sessions that ended included.
+pub fn run(ui: &mut egui::Ui, book: Option<&Book>) {
+    let Some(run) = book.and_then(Book::current) else { return };
+    let missing = missing(run);
+    let partial = if missing.is_empty() { "" } else { " (partial)" };
+    let agents = run.by(|s| s.agent.clone()).into_iter().map(|(agent, u)| format!("{agent}: {}", text(u)));
+    let words = [detail(run.total()), "Every session since Start team, ended ones included. Updated after every turn.".into()];
+    let hover: Vec<String> = agents.chain(words).chain(missing).collect();
+    let line = [theme::small(ui, "Team, this run "), egui::RichText::new(format!("{}{partial}", text(run.total()))).small()];
+    ui.label(crate::joined(ui, line)).on_hover_text(hover.join("\n"));
+}
+
+pub fn page(ui: &mut egui::Ui, book: Option<&Book>, list: Option<&List>) {
     let Some(book) = book else {
-        ui.label("Loading…");
+        ui.weak("Loading…");
         return;
     };
     let failed = state_color(ui, NodeState::Failed);
@@ -73,32 +75,34 @@ pub fn tab(ui: &mut egui::Ui, book: Option<&Book>, list: Option<&List>) {
     }
     let mut runs = book.runs.iter().enumerate().rev();
     let Some((_, latest)) = runs.next() else {
-        ui.label("Nothing recorded yet. A run goes from Start team to Stop team, or until the app exits.");
+        ui.weak("Nothing recorded yet.");
         return;
     };
-    ui.heading(if latest.end == End::UnderWay { "This run" } else { "Last run" });
-    run_view(ui, book, latest, list);
+    ui.label(theme::bold(ui, if latest.end == End::UnderWay { "This run" } else { "Last run" }));
+    ui.scope(|ui| run_view(ui, book, latest, list));
     if book.runs.len() > 1 {
-        ui.add_space(12.0);
-        ui.heading("Earlier runs");
+        ui.add_space(16.0);
+        ui.label(theme::bold(ui, "Earlier runs"));
     }
     for (i, run) in runs {
         let partial = if missing(run).is_empty() { "" } else { ", partial" };
         let title = format!("{}  {}, tasks done: {}{partial}", history::format_time(run.started), dollars(run.total().cost_usd), run.completed.len());
-        egui::CollapsingHeader::new(title).id_salt(("usage_run", i)).show(ui, |ui| run_view(ui, book, run, list));
+        theme::fold(title).id_salt(("usage_run", i)).show(ui, |ui| run_view(ui, book, run, list));
     }
 }
 
 fn run_view(ui: &mut egui::Ui, book: &Book, run: &Run, list: Option<&List>) {
+    ui.spacing_mut().interact_size.y = 20.0;
     let started = history::format_time(run.started);
-    ui.weak(match run.end {
+    let when = match run.end {
         End::UnderWay => format!("Since {started}"),
         _ => format!("{started} to {}", history::format_time(run.updated)),
-    });
+    };
+    ui.label(theme::small(ui, when));
     let missing = missing(run);
     if !missing.is_empty() {
         ui.colored_label(state_color(ui, NodeState::Idle), "Partial data: more may have been used than shown here.");
-        missing.iter().for_each(|why| _ = ui.weak(why));
+        missing.iter().for_each(|why| _ = ui.label(theme::small(ui, why)));
     }
     let total = run.total();
     let or_unavailable = |value: Option<String>| value.unwrap_or_else(|| "Unavailable".into());
@@ -116,7 +120,7 @@ fn run_view(ui: &mut egui::Ui, book: &Book, run: &Run, list: Option<&List>) {
     }
     if !run.escalations.is_empty() {
         ui.add_space(8.0);
-        ui.strong("Moved to a stronger model");
+        theme::caption(ui, "Moved to a stronger model");
     }
     for e in &run.escalations {
         let from = if e.from.is_empty() { "the default model" } else { &e.from };
@@ -141,7 +145,7 @@ fn task_name(book: &Book, list: Option<&List>, key: &TaskKey) -> String {
 /// What each `key` used, with the models it ran on in the hover.
 fn part<K: Ord>(ui: &mut egui::Ui, run: &Run, title: &str, key: impl Fn(&Spent) -> K, name: impl Fn(&K) -> String) {
     ui.add_space(8.0);
-    ui.strong(title);
+    theme::caption(ui, title);
     for (k, used) in run.by(&key) {
         let models: BTreeSet<&str> = run.spent.iter().filter(|s| key(s) == k).map(|s| s.model.as_str()).collect();
         let models = models.into_iter().collect::<Vec<_>>().join(", ");
@@ -218,7 +222,7 @@ mod tests {
         let task: Task = serde_json::from_value(json!({ "id": "3", "subject": subject, "status": "completed" })).unwrap();
         let (book, list) = (book(), List { tasks: vec![task], version: 1, ..List::default() });
         for width in [470.0, 340.0].map(|w| w - 16.0) {
-            let (text, right) = drawn(width, |ui| tab(ui, Some(&book), Some(&list)));
+            let (text, right) = drawn(width, |ui| page(ui, Some(&book), Some(&list)));
             assert!(right <= width + 0.5, "at {width}: text ends at {right}\n{text}");
             for shown in ["This run", "2.0M tok · $4.00", "$2.00 (2 completed)", "75%", "12 min", "0 s", "#3 Fix the login", "#3 (no longer", "Dev went from sonnet to opus after 2 QA failures in a row. On opus since: 4.0k tok · $1.50", "Shared", "Team lead", "Partial data", "Earlier runs", "$0.00, tasks done: 0, partial"] {
                 assert!(text.contains(shown), "no {shown:?} at {width} in\n{text}");
@@ -230,19 +234,20 @@ mod tests {
     fn what_cannot_be_told_is_unavailable() {
         let mut book = book();
         book.runs.pop();
-        let (text, _) = drawn(450.0, |ui| tab(ui, Some(&book), None));
+        let (text, _) = drawn(450.0, |ui| page(ui, Some(&book), None));
         assert_eq!(text.matches("Unavailable").count(), 2, "{text}");
         assert!(text.contains("Last run") && text.contains("did not exit normally") && !text.contains("Earlier runs"), "{text}");
-        assert_eq!(drawn(450.0, |ui| tab(ui, None, None)).0, "Loading…");
-        assert!(drawn(450.0, |ui| tab(ui, Some(&Book::default()), None)).0.starts_with("Nothing recorded yet"));
+        assert_eq!(drawn(450.0, |ui| page(ui, None, None)).0, "Loading…");
+        assert!(drawn(450.0, |ui| page(ui, Some(&Book::default()), None)).0.starts_with("Nothing recorded yet"));
     }
 
     #[test]
-    fn the_line_tells_the_session_from_the_run() {
+    fn a_session_is_told_from_the_run() {
         let book = book();
-        let (text, _) = drawn(450.0, |ui| line(ui, Some(&book), "Dev", Some("d1")));
-        assert_eq!(text, "Dev, this session: 4.0k tok · $1.50\nTeam, this run: 2.0M tok · $4.00 (partial)");
-        // A session that has not reported yet, in a team whose run has just begun.
-        assert_eq!(drawn(450.0, |ui| line(ui, None, "Lead", None)).0, "Lead, this session: 0 tok · $0.00");
+        assert_eq!(drawn(450.0, |ui| session(ui, Some(&book), Some("d1"))).0, "This session 4.0k tok · $1.50");
+        assert_eq!(drawn(450.0, |ui| run(ui, Some(&book))).0, "Team, this run 2.0M tok · $4.00 (partial)");
+        // A session that has not reported yet, in a team whose run has not begun.
+        assert_eq!(drawn(450.0, |ui| session(ui, None, None)).0, "This session 0 tok · $0.00");
+        assert_eq!(drawn(450.0, |ui| run(ui, None)).0, "");
     }
 }

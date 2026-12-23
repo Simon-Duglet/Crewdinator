@@ -9,14 +9,12 @@ repository = "https://github.com/Simon-Duglet/Crewloom"
 
 [dependencies]
 dirs = "7.0.0"
-# The "2d" profile minus bevy_gilrs: gamepad support needs libudev-dev and the app has no use for it.
+# Only what egui needs: a window and a camera to draw on.
 # The window system features ("x11", "wayland") are added for Linux below.
 bevy = { version = "0.19", default-features = false, features = [
-    "default_app", "2d_bevy_render", "scene", "picking",
-    "std", "bevy_winit", "bevy_clipboard", "default_font", "multi_threaded",
-    "custom_cursor", "sysinfo_plugin",
+    "default_app", "bevy_render", "bevy_core_pipeline", "std", "bevy_winit", "multi_threaded", "custom_cursor",
 ] }
-bevy_egui = "0.42"
+bevy_egui = { version = "0.42", default-features = false, features = ["manage_clipboard", "open_url", "default_fonts", "render"] }
 # Already in bevy's tree; used directly for the window icon.
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Already in bevy_egui's tree; reads pasted images and copied files, which egui only sees as text.
@@ -39,7 +37,7 @@ bevy = { version = "0.19", default-features = false, features = ["x11", "wayland
 arboard = { version = "3.7", features = ["wayland-data-control"] }
 
 [target.'cfg(unix)'.dependencies]
-# Grabs agents' nested Xephyr desktops for the team view thumbnails.
+# Grabs agents' nested Xephyr desktops for the agent list's thumbnails.
 x11rb = "0.14"
 
 [target.'cfg(windows)'.dependencies]
@@ -57,7 +55,7 @@ notify-rust = "4.19"
 winresource = "0.1"
 
 # egui with a patch for text selection that spans more than the visible part of the chat log: see vendor/egui/PATCH.md.
-# egui_commonmark_backend with one for the numbers of long lists: see vendor/egui_commonmark_backend/PATCH.md.
+# egui_commonmark_backend with some for lists, spacing and bold text: see vendor/egui_commonmark_backend/PATCH.md.
 [patch.crates-io]
 egui = { path = "vendor/egui" }
 egui_commonmark_backend = { path = "vendor/egui_commonmark_backend" }
