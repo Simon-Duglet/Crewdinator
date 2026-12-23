@@ -1,4 +1,4 @@
-//! The link between Crewlooms on two machines. A master holds a queue of overflow tasks and serves it on one port:
+//! The link between Crewdinators on two machines. A master holds a queue of overflow tasks and serves it on one port:
 //! plain HTTP for the leads' queue tools, and a websocket at /link for workers. A worker keeps that websocket open,
 //! takes the next task when its team is idle, and streams its team's state, conversations and notifications back.
 //! Everything runs on std threads; the UI side is `tick`, called once a second.
@@ -1230,7 +1230,7 @@ fn master_tick(m: &mut MasterLink, team: &Team, list: &tasks::List, before: &Sea
             MasterEvent::Completed { item, machine } => m.completions.push((item, machine)),
             MasterEvent::Notification { machine, team: from, text } => {
                 let text = format!("[{machine}] {text}");
-                crate::os::notify(&format!("Crewloom: {from}"), &text, false);
+                crate::os::notify(&format!("Crewdinator: {from}"), &text, false);
                 notifications.push((from, text, false));
             }
         }
@@ -1547,7 +1547,7 @@ mod tests {
 
     #[test]
     fn the_queue_survives_a_restart_and_old_claims_expire() {
-        let dir = std::env::temp_dir().join(format!("crewloom-remote-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("crewdinator-remote-test-{}", std::process::id()));
         let path = dir.join("queue.json");
         let t0 = Instant::now();
         let mut m = Master::new("Main", "main", "s", Some(path.clone()), t0);
@@ -1667,7 +1667,7 @@ mod tests {
         team.members.push(crate::team::Member::new("Dev", crate::team::Role::Developer));
         team.remote.allow_remote_control = true;
         // Nothing starts in a folder that is not there.
-        team.directory = std::env::temp_dir().join(format!("crewloom-missing-{}", std::process::id())).display().to_string();
+        team.directory = std::env::temp_dir().join(format!("crewdinator-missing-{}", std::process::id())).display().to_string();
         let records = crate::ledger::tests::Records::new("remote-start");
         let (mut running, mut ledger) = (crate::Running::new(), records.ledger());
         for _ in 0..2 {
@@ -1800,7 +1800,7 @@ mod tests {
         let mut link = worker_link(shared.clone());
         let (team, master, hub) = (Team::new("T"), Mutex::new(master()), Remotes::default());
         let mut tick = |running: &mut crate::Running| {
-            worker_tick(&mut link, &team, &tasks::List::default(), &seats(running), running, &mut HashMap::new(), &mut crate::ledger::Ledger::new(std::env::temp_dir().join("crewloom-unused")), &Planner::default());
+            worker_tick(&mut link, &team, &tasks::List::default(), &seats(running), running, &mut HashMap::new(), &mut crate::ledger::Ledger::new(std::env::temp_dir().join("crewdinator-unused")), &Planner::default());
             for frame in std::mem::take(&mut shared.lock().unwrap().outbox) {
                 on_frame(serde_json::from_str(&frame).unwrap(), "win", "T", "Main", &master, &hub);
             }
@@ -1859,7 +1859,7 @@ mod tests {
         let (team, master, hub) = (Team::new("T"), Mutex::new(master()), Remotes::default());
         let key = ("T".to_string(), "Dev".to_string());
         let mut tick = |running: &mut crate::Running| {
-            worker_tick(&mut link, &team, &tasks::List::default(), &seats(running), running, &mut HashMap::new(), &mut crate::ledger::Ledger::new(std::env::temp_dir().join("crewloom-unused")), &Planner::default());
+            worker_tick(&mut link, &team, &tasks::List::default(), &seats(running), running, &mut HashMap::new(), &mut crate::ledger::Ledger::new(std::env::temp_dir().join("crewdinator-unused")), &Planner::default());
             let mut resets = Vec::new();
             for frame in std::mem::take(&mut shared.lock().unwrap().outbox) {
                 let frame = serde_json::from_str(&frame).unwrap();

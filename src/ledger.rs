@@ -1,5 +1,5 @@
 //! What each team's agents used, across all their sessions: the only place that turns the cumulative counters Claude
-//! reports into increases. Kept in `~/.crewloom/usage/<team id>.json`, which holds ids, names and numbers only: never
+//! reports into increases. Kept in `~/.crewdinator/usage/<team id>.json`, which holds ids, names and numbers only: never
 //! what an agent said, nor a task's subject.
 use crate::handoff::READY_TIMEOUT;
 use crate::runner::{Agent, Report, Status, Usage};
@@ -511,7 +511,7 @@ fn blocked(agent: &str, list: &List) -> bool {
 }
 
 impl Ledger {
-    /// `dir` is `~/.crewloom/usage`.
+    /// `dir` is `~/.crewdinator/usage`.
     pub fn new(dir: PathBuf) -> Self {
         Self { dir, books: HashMap::new(), seats: HashMap::new(), refreshed: None }
     }
@@ -699,7 +699,7 @@ pub mod tests {
 
     impl Records {
         pub fn new(test: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("crewloom-usage-{test}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("crewdinator-usage-{test}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             Self(dir)
         }

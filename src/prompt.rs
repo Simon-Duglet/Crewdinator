@@ -64,7 +64,7 @@ pub fn render_member(team: &Team, me: &Member, tag: &str, spot: Option<&Spot>) -
     if !me.prompt(&team.roles).trim().is_empty() {
         let _ = write!(out, " {}", me.prompt(&team.roles).trim());
     }
-    out.push_str(" The user talks to you directly from the Crewloom app.\n");
+    out.push_str(" The user talks to you directly from the Crewdinator app.\n");
     out.push_str(
         "\n## Shared task list\n\
          The team shares one task list, which the user watches. When you start a task, TaskUpdate it to \
@@ -106,7 +106,7 @@ pub fn render_lead(team: &Team, tag: &str) -> String {
     out += &secrets_section(team);
     out.push_str(
         "## You\n\
-         You are the team lead. The user talks to you from the Crewloom app. Break their requests into work \
+         You are the team lead. The user talks to you from the Crewdinator app. Break their requests into work \
          for your teammates, hand it over, follow up, enforce the team rules, and report the outcome to the user. \
          Do not do a teammate's work yourself and do not spawn subagents or teammates for it.\n\n\
          ## Shared task list\n\
@@ -214,7 +214,7 @@ fn verdict_section(team: &Team, worktrees: bool) -> &'static str {
      build machine, a tool error), record nothing and report that instead.\n"
 }
 
-/// How the lead uses the remote queue (the crewloom-queue MCP tools); empty when the team's remote link is off.
+/// How the lead uses the remote queue (the crewdinator-queue MCP tools); empty when the team's remote link is off.
 fn remote_section(team: &Team) -> String {
     use crate::remote::Mode;
     let mut out = String::new();
@@ -223,8 +223,8 @@ fn remote_section(team: &Team) -> String {
     }
     out.push_str(
         "\n## Remote queue\n\
-         This team is linked to Crewloom teams on other machines through a shared work queue. The `queue_task`, \
-         `complete_task` and `queue_status` tools (MCP server `crewloom-queue`) reach it.\n",
+         This team is linked to Crewdinator teams on other machines through a shared work queue. The `queue_task`, \
+         `complete_task` and `queue_status` tools (MCP server `crewdinator-queue`) reach it.\n",
     );
     if team.remote.mode == Mode::Master {
         out.push_str(

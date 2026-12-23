@@ -35,24 +35,26 @@ if [ -n "$missing_names" ]; then
 fi
 
 cargo install --path .
-# Not `command -v crewloom`: the setup wizard's older copy in ~/.local/bin may come first on the PATH.
-bin="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/crewloom"
+# Not `command -v crewdinator`: the setup wizard's older copy in ~/.local/bin may come first on the PATH.
+bin="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/crewdinator"
 apps="$HOME/.local/share/applications"
 icons="$HOME/.local/share/icons/hicolor/256x256/apps"
 mkdir -p "$apps" "$icons"
 # Absolute Exec path: ~/.cargo/bin is often missing from the desktop session's PATH.
-# Absolute Icon path: GNOME (RHEL) often fails to find a themed Icon=crewloom in ~/.local/share/icons.
-sed -e "s|^Exec=.*|Exec=$bin|" -e "s|^Icon=.*|Icon=$icons/crewloom.png|" crewloom.desktop > "$apps/crewloom.desktop"
-cp res/logo-256.png "$icons/crewloom.png"
-# The app was called Claude Factory: drop its menu entry and icon.
-rm -f "$apps/claude-factory.desktop" "$icons/claude-factory.png"
+# Absolute Icon path: GNOME (RHEL) often fails to find a themed Icon=crewdinator in ~/.local/share/icons.
+sed -e "s|^Exec=.*|Exec=$bin|" -e "s|^Icon=.*|Icon=$icons/crewdinator.png|" crewdinator.desktop > "$apps/crewdinator.desktop"
+cp res/logo-256.png "$icons/crewdinator.png"
+# The app was called Claude Factory, then Crewloom: drop their menu entries and icons.
+for old in claude-factory crewloom; do rm -f "$apps/$old.desktop" "$icons/$old.png"; done
 gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 update-desktop-database -q "$apps" 2>/dev/null || true
 # KDE: a running Plasma keeps its old icon lookups (blank taskbar icon) until told the cache changed.
 kbuildsycoca6 >/dev/null 2>&1 || true
 dbus-send --session --type=signal /KIconLoader org.kde.KIconLoader.iconChanged int32:0 2>/dev/null || true
 command -v claude >/dev/null || echo "Warning: \`claude\` is not on PATH. Install Claude Code, or the team sessions cannot start." >&2
-echo "Installed $bin, $apps/crewloom.desktop and $icons/crewloom.png"
-if [ -e "$HOME/.cargo/bin/claude-factory" ]; then
-    echo "The app's old binary is still installed; once Claude Factory is closed, remove it with: cargo uninstall claude-factory"
-fi
+echo "Installed $bin, $apps/crewdinator.desktop and $icons/crewdinator.png"
+for old in claude-factory crewloom; do
+    if [ -e "$HOME/.cargo/bin/$old" ]; then
+        echo "The app's old binary is still installed; once it is closed and $bin was started, remove it with: cargo uninstall $old"
+    fi
+done

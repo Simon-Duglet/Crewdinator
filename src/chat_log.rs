@@ -605,7 +605,7 @@ pub mod tests {
 
     #[test]
     fn the_apps_own_notes_are_not_calls() {
-        assert!(["Bash: ls -l: x", "TaskList", "mcp__crewloom-queue__list_workers: a"].iter().all(|line| is_call(line)));
+        assert!(["Bash: ls -l: x", "TaskList", "mcp__crewdinator-queue__list_workers: a"].iter().all(|line| is_call(line)));
         for policy in SessionPolicy::ALL {
             assert!(!is_call(&format!("{}: new session for task #2", policy.label())));
         }

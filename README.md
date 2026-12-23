@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="res/logo-256.png" alt="Crewloom logo" width="256">
+  <img src="res/logo-256.png" alt="Crewdinator logo" width="256">
 </p>
 
-# Crewloom
+# Crewdinator
 
-> **Note:** Crewloom is an unofficial project, not affiliated with or endorsed by Anthropic. "Claude" is a trademark of Anthropic, PBC.
+> **Note:** Crewdinator is an unofficial project, not affiliated with or endorsed by Anthropic. "Claude" is a trademark of Anthropic, PBC.
 
 A desktop app for Linux and Windows that runs teams of [Claude Code](https://code.claude.com/docs) agents. You
 describe a team (its rules, and each agent's name, role, model and instructions) and press **Start team**. You then
@@ -22,30 +22,30 @@ Written in Rust with [Bevy](https://bevyengine.org) and [bevy_egui](https://gith
 
 ## Install
 
-Get the latest [release](https://github.com/Simon-Duglet/Crewloom/releases): `crewloom` for Linux (x86_64, needs
-glibc 2.39 or newer, as in Ubuntu 24.04) or `crewloom.exe` for Windows (x86_64). On Linux, run `chmod +x crewloom`
+Get the latest [release](https://github.com/Simon-Duglet/Crewdinator/releases): `crewdinator` for Linux (x86_64, needs
+glibc 2.39 or newer, as in Ubuntu 24.04) or `crewdinator.exe` for Windows (x86_64). On Linux, run `chmod +x crewdinator`
 before starting it.
 
 The first start opens the **setup wizard**. It shows which steps are already done and runs only the ones you tick:
 
 - **Claude Code**: runs the official installer (`curl -fsSL https://claude.ai/install.sh | bash`, or
   `irm https://claude.ai/install.ps1 | iex` on Windows) if `claude` is not on PATH.
-- **Install the app**: copies the binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\crewloom`, which
+- **Install the app**: copies the binary to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\crewdinator`, which
   is also added to your PATH), so the download can be deleted.
 - **Application menu entry**: a desktop entry and icon (Windows: a Start Menu shortcut, and optionally one on the
   desktop).
-- **Agent teams and the Crewloom mod**: the [change to Claude's settings](#what-setup-changes-in-claude-code)
+- **Agent teams and the Crewdinator mod**: the [change to Claude's settings](#what-setup-changes-in-claude-code)
   described below.
 - **Other programs**: git, curl, notify-send, xdg-open and zenity on Linux, installed through your package manager
   with `pkexec`; git and curl on Windows, through `winget`.
 
 **Skip** closes it without installing anything. The wizard does not open by itself again; use **Setup…** in the top
-bar, or run `crewloom setup`.
+bar, or run `crewdinator setup`.
 
 On Windows, `claude` must be the native install (`claude.exe`): the app cannot start the npm package's `claude.cmd`.
 
 Bevy needs a GPU through Vulkan. In a display without one (a nested Xephyr desktop, for instance), run it on
-Mesa's software driver: `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json crewloom`.
+Mesa's software driver: `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json crewdinator`.
 
 ## First team
 
@@ -132,7 +132,7 @@ and QA checks exactly what was finished. The team's directory must be in a Git r
 
 - **Lead**: creates the tasks, stays in the team's directory, and merges the branches there. The app never merges, and
   never changes a branch that exists.
-- **Developers**: each task gets a branch, `crewloom/task-<number>-<subject>`, and a folder of its own, made when the
+- **Developers**: each task gets a branch, `crewdinator/task-<number>-<subject>`, and a folder of its own, made when the
   task starts, at the commit the team's directory is at. A reopened task goes on in its own branch and folder, and so does
   one that the lead linked to an earlier task.
 - **QA and reviewers**: their task gets a checkout of the commit that the task they check was completed at. After a
@@ -149,7 +149,7 @@ an owner starts nobody, and the lead is told so once nobody is at work.
 The app starts the agents on their tasks, each in the task's folder and with the session the policy asks for. So
 **Start team** puts them to work on every open task of theirs that waits on no other. The app starts agents on tasks only
 while the lead runs. The folders are in
-`~/.crewloom/worktrees/<team id>/`, and a task's card shows its branch, commit, folder and verdicts, and when a check
+`~/.crewdinator/worktrees/<team id>/`, and a task's card shows its branch, commit, folder and verdicts, and when a check
 was completed without one.
 
 **When a task is paused**, its card says why, and the agent takes its next task meanwhile. The lead is told once if
@@ -234,8 +234,8 @@ Values are stored in the OS keychain (Secret Service on Linux, Credential Manage
 again in the app; `teams.json` holds only their names. Agents are told the names and fetch a value when they need it:
 
 ```bash
-crewloom secret get NAME     # prints the value
-crewloom secret list         # prints the names
+crewdinator secret get NAME     # prints the value
+crewdinator secret list         # prints the names
 ```
 
 Each agent gets its own team's secrets. They are told never to write a value into the chat, files, commits or logs,
@@ -249,7 +249,7 @@ After three failures in a row it stops and leaves the agent to you.
 
 ## Remote link
 
-A team can share work with Crewloom teams on other machines. One team is the **master** and holds the queue; the
+A team can share work with Crewdinator teams on other machines. One team is the **master** and holds the queue; the
 others are **workers**.
 
 1. On the master, open **Remote link**, choose **Master**, then **Generate** and **Save token**.
@@ -271,12 +271,12 @@ you trust or through a VPN, and don't open the port to the internet.
 
 ## What setup changes in Claude Code
 
-The app contains a small Claude Code mod and writes it to `~/.crewloom/mod` at every start. The wizard's mod step, or
+The app contains a small Claude Code mod and writes it to `~/.crewdinator/mod` at every start. The wizard's mod step, or
 **Set up Claude** in the top bar, adds two variables to `env` in `~/.claude/settings.json`, after saving a backup as
-`settings.json.bak-crewloom` next to it:
+`settings.json.bak-crewdinator` next to it:
 
 - `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` turns [agent teams](https://code.claude.com/docs/en/agent-teams) on.
-- `CLAUDE_CODE_PLUGIN_DIRS` gets `~/.crewloom/mod` added, which loads the mod in every session.
+- `CLAUDE_CODE_PLUGIN_DIRS` gets `~/.crewdinator/mod` added, which loads the mod in every session.
 
 Start a new Claude session afterwards.
 
@@ -289,14 +289,14 @@ closest directory wins; a team without a directory applies everywhere. Untick **
 
 | Piece | Role |
 |---|---|
-| `~/.crewloom/teams.json` | The teams, theme, layout, session history and QA results. |
-| `~/.crewloom/usage/<team id>.json` | What each team's sessions used: ids, names and numbers, no message or task text. |
-| `~/.crewloom/worktrees/<team id>/` | The Git worktrees of the team's tasks; `<team id>.json` next to it says what each is for. |
-| `~/.crewloom/remote/` | The remote queue, on a master. |
-| `~/.claude/tasks/crewloom-<team>/` | The team's shared task list, in Claude Code's own format. |
+| `~/.crewdinator/teams.json` | The teams, theme, layout, session history and QA results. |
+| `~/.crewdinator/usage/<team id>.json` | What each team's sessions used: ids, names and numbers, no message or task text. |
+| `~/.crewdinator/worktrees/<team id>/` | The Git worktrees of the team's tasks; `<team id>.json` next to it says what each is for. |
+| `~/.crewdinator/remote/` | The remote queue, on a master. |
+| `~/.claude/tasks/crewdinator-<team>/` | The team's shared task list, in Claude Code's own format. |
 | `~/.claude/projects/` | Claude Code's transcripts, which History reads. |
-| `mod/hooks/hooks.json` | A SessionStart hook that runs `crewloom session-start`, which prints the team prompt for the session's folder. |
-| `mod/hooks/register.js` | Writes a terminal session's agents to `~/.crewloom/live/<session>.json` every 2 s, for the agent list. |
+| `mod/hooks/hooks.json` | A SessionStart hook that runs `crewdinator session-start`, which prints the team prompt for the session's folder. |
+| `mod/hooks/register.js` | Writes a terminal session's agents to `~/.crewdinator/live/<session>.json` every 2 s, for the agent list. |
 
 Each agent is a `claude -p` process that the app talks to over stream-json. Its system prompt holds the team rules, its
 role, and the name, role and summary of each teammate.
@@ -317,7 +317,7 @@ sudo apt-get install build-essential pkg-config libdbus-1-dev
 ./install.sh
 ```
 
-`./install.sh` installs `crewloom` in `~/.cargo/bin`, plus the desktop entry and icon. If the C compiler is missing it
+`./install.sh` installs `crewdinator` in `~/.cargo/bin`, plus the desktop entry and icon. If the C compiler is missing it
 installs one through `sudo`, but not the other two packages.
 
 ### Windows
@@ -326,8 +326,8 @@ Use Rust's MSVC toolchain (rustup's default, which needs the Visual Studio C++ B
 Windows, whose Git Bash runs the mod's hook. Then:
 
 ```powershell
-cargo install --path . --locked     # installs crewloom.exe in %USERPROFILE%\.cargo\bin
-crewloom
+cargo install --path . --locked     # installs crewdinator.exe in %USERPROFILE%\.cargo\bin
+crewdinator
 ```
 
 The setup wizard adds the Start Menu shortcut. To check the Windows build from Linux, run
@@ -335,7 +335,7 @@ The setup wizard adds the Start Menu shortcut. To check the Windows build from L
 
 ### After a change
 
-The menu entry, the `crewloom` command and the mod's hook all run the installed binary, not `target/`. Install again
+The menu entry, the `crewdinator` command and the mod's hook all run the installed binary, not `target/`. Install again
 and restart the app, or you are still running the old code.
 
 ### Publish a release
@@ -343,16 +343,19 @@ and restart the app, or you are still running the old code.
 Bump `version` in `Cargo.toml` and `Cargo.lock`, push to `master`, then start **Actions → Build → Run workflow**. It
 builds both binaries and publishes them as release `v<version>`. It stops right away if that release already exists.
 
-## Coming from Claude Factory
+## Coming from Crewloom or Claude Factory
 
-Crewloom used to be called Claude Factory. On its first start, if `~/.claude-factory` exists and `~/.crewloom` does
-not, it moves your teams, history, task lists and secrets over and updates Claude's settings. `./install.sh` and the
-wizard's menu entry step remove the old menu entry and icon.
+Crewdinator used to be called Crewloom, and Claude Factory before that. Close the old app before you start this one. On its
+first start it moves the teams, history and task lists of the old app over and updates Claude's settings; if something is in
+the way, it says so and goes on the next time. Secrets are still found where the old app kept them, but in your own prompts
+and scripts `crewloom secret get` is now `crewdinator secret get`. Git worktrees stay in `~/.crewloom/worktrees/`, and their
+branches keep their names. `./install.sh` and the wizard's menu entry step remove the old menu entry and icon; the old
+program itself is yours to delete. Claude sessions that were open meanwhile load the mod again once restarted.
 
 ## Recommended
 
 - [nested-desktop-mcp](https://github.com/Simon-Duglet/nested-desktop-mcp) (Linux): an MCP server that gives each
-  agent its own nested Xephyr desktop to drive without touching your mouse or keyboard. Crewloom gives every agent its
+  agent its own nested Xephyr desktop to drive without touching your mouse or keyboard. Crewdinator gives every agent its
   own display and shows a live thumbnail of it under the agent's name. Untick **Desktop previews** in the top bar to
   turn the thumbnails off.
 

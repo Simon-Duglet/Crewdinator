@@ -2037,7 +2037,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "crewloom"
+name = "crewdinator"
 version = "1.0.0"
 dependencies = [
  "arboard",

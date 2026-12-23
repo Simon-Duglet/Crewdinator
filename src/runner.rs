@@ -16,12 +16,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Set on every agent the app starts, so the SessionStart hook does not add the lead prompt on top of the agent's own.
-pub const AGENT_ENV: &str = "CREWLOOM_AGENT";
+pub const AGENT_ENV: &str = "CREWDINATOR_AGENT";
 /// Answered right away with the session's slash commands and models; the `init` event waits for the first turn.
 pub const INITIALIZE: &str = r#"{"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}"#;
-/// What agents of Claude Factory, the app's earlier name, carry instead; their Xephyrs are still stopped.
+/// What agents started under the app's earlier names carry instead; their Xephyrs are still stopped.
 #[cfg(unix)]
-const LEGACY_AGENT_ENV: &str = "CLAUDE_FACTORY_AGENT=1";
+const LEGACY_AGENT_ENVS: [&[u8]; 2] = [b"CREWLOOM_AGENT=1", b"CLAUDE_FACTORY_AGENT=1"];
 
 /// Serialized for the remote link, which streams a worker's conversations to the master.
 /// `remote = "Self"` makes the derived code plain functions, which the impls below use for all but messages.
@@ -283,7 +283,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(20);
 /// A turn waiting on the model with no output this long is taken as a dead connection and interrupted.
 /// Claude Code's own watchdog (see the env in `Agent::start`) normally catches it within a minute; this is the backstop.
 const STALL: Duration = Duration::from_secs(10 * 60);
-const RESUME_PROMPT: &str = "[Crewloom] The connection to the API dropped and your last turn was cut off. Continue where you left off.";
+const RESUME_PROMPT: &str = "[Crewdinator] The connection to the API dropped and your last turn was cut off. Continue where you left off.";
 
 /// An AskUserQuestion call the session is blocked on until the app answers its `can_use_tool` request.
 #[derive(Clone)]
@@ -309,7 +309,7 @@ pub struct Launch<'a> {
     pub resume: Option<&'a str>,
     /// Flags that limit the MCP servers (`mcp::launch_args`); empty = all of them.
     pub mcp_args: Vec<String>,
-    /// The team's id, for `crewloom secret get` (`secrets::TEAM_ENV`).
+    /// The team's id, for `crewdinator secret get` (`secrets::TEAM_ENV`).
     pub team_id: &'a str,
 }
 
@@ -827,7 +827,7 @@ impl Drop for Job {
     }
 }
 
-/// One agent the app started, in ~/.crewloom/running.json: its process group and the leader's start time.
+/// One agent the app started, in ~/.crewdinator/running.json: its process group and the leader's start time.
 #[cfg(unix)]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Record {
@@ -937,7 +937,7 @@ fn stop_xephyr(display: &str) {
             continue;
         }
         let ours = std::fs::read(p.path().join("environ"))
-            .is_ok_and(|e| e.split(|b| *b == 0).any(|v| v == format!("{AGENT_ENV}=1").as_bytes() || v == LEGACY_AGENT_ENV.as_bytes()));
+            .is_ok_and(|e| e.split(|b| *b == 0).any(|v| v == format!("{AGENT_ENV}=1").as_bytes() || LEGACY_AGENT_ENVS.contains(&v)));
         if ours {
             // SAFETY: plain syscall on a process we identified above.
             unsafe { libc::kill(pid, libc::SIGTERM) };
@@ -1455,7 +1455,7 @@ mod tests {
 
     #[test]
     fn a_session_is_registered_once_listed_under_its_name_with_its_socket() {
-        let dir = std::env::temp_dir().join(format!("crewloom-registry-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("crewdinator-registry-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("7.sock");
         let list = |name: &str| std::fs::write(dir.join("7.json"), json!({"pid":7,"name":name,"messagingSocketPath":socket}).to_string()).unwrap();
@@ -1542,6 +1542,6 @@ mod tests {
         apply(&mut s, &json!({"type":"result","subtype":"error_during_execution","is_error":true}));
         assert!(s.retry_at.is_some() && !s.interrupted);
         // The chat shows by that who it is from.
-        assert!(RESUME_PROMPT.starts_with("[Crewloom] "));
+        assert!(RESUME_PROMPT.starts_with("[Crewdinator] "));
     }
 }

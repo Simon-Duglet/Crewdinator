@@ -489,7 +489,7 @@ impl Planner {
             let told = (team.name.clone(), t.id.clone(), reason(&why), false);
             if seat.is_some() && !busy && !self.told.contains(&told) {
                 self.told.push(told);
-                self.tells.push((lead.clone(), None, format!("[Crewloom] Task #{} of {owner} is completed, but not ready to be checked or merged: {why}.\nHave {owner} put that right before you merge its branch.", t.id)));
+                self.tells.push((lead.clone(), None, format!("[Crewdinator] Task #{} of {owner} is completed, but not ready to be checked or merged: {why}.\nHave {owner} put that right before you merge its branch.", t.id)));
             }
         }
         let pause = |a: Asked| match a.place {
@@ -520,7 +520,7 @@ impl Planner {
                     Help::Task(id) => format!("{still} Have task #{id} completed."),
                     Help::Turn => format!("{still} Have the other task completed, or have it wait for this one: TaskUpdate it with `addBlockedBy`."),
                 };
-                self.tells.push((lead.clone(), None, format!("[Crewloom] {text}\n{help} The app then starts the task by itself: do not hand it to someone in another way.")));
+                self.tells.push((lead.clone(), None, format!("[Crewdinator] {text}\n{help} The app then starts the task by itself: do not hand it to someone in another way.")));
             }
             self.alerts.extend(user.map(|text| (team.name.clone(), text)));
         }
@@ -1229,17 +1229,17 @@ const WORK_FROM_IT: &str = "The lead may also message you about it; do not wait 
 
 /// The first message of a new session that gets a task.
 pub fn next_prompt(task: &str) -> String {
-    format!("[Crewloom] Your next task is #{task}. This is a new session, so you do not remember earlier work. TaskGet #{task}: its description says what to do. {WORK_FROM_IT}")
+    format!("[Crewdinator] Your next task is #{task}. This is a new session, so you do not remember earlier work. TaskGet #{task}: its description says what to do. {WORK_FROM_IT}")
 }
 
 /// The first message of a session resumed for a task that builds on `done`.
 fn follow_up_prompt(task: &str, done: &str) -> String {
-    format!("[Crewloom] Your next task is #{task}. It follows task #{done}, which you completed in this session, so you are back on it. TaskGet #{task}: its description says what to do. {WORK_FROM_IT}")
+    format!("[Crewdinator] Your next task is #{task}. It follows task #{done}, which you completed in this session, so you are back on it. TaskGet #{task}: its description says what to do. {WORK_FROM_IT}")
 }
 
 /// The first message after a restart on the same session, for a task that goes on in it.
 fn go_on_prompt(task: &str) -> String {
-    format!("[Crewloom] You were restarted on another model, in the same session. Go on with task #{task}. TaskGet #{task}: its description says what to do. {WORK_FROM_IT}")
+    format!("[Crewdinator] You were restarted on another model, in the same session. Go on with task #{task}. TaskGet #{task}: its description says what to do. {WORK_FROM_IT}")
 }
 
 /// The first message after a restart in another folder, `to`, on the same session. `from`: where it began the task.
@@ -1251,13 +1251,13 @@ fn moved_prompt(task: &str, to: &str, from: Option<&String>) -> String {
              bring that over and undo it there, but nothing that belongs to other work. Then go on."
         ),
     };
-    format!("[Crewloom] {what} TaskGet #{task}: its description says what to do. {WORK_FROM_IT}")
+    format!("[Crewdinator] {what} TaskGet #{task}: its description says what to do. {WORK_FROM_IT}")
 }
 
 /// The message that starts an agent on a task where it is. `again`: it completed the task in this session before.
 fn told_prompt(task: &str, again: bool, spot: &Spot) -> String {
     let what = if again { format!("Task #{task}, which you completed in this session, was reopened for a follow-up.") } else { format!("Your next task is #{task}, in this session.") };
-    format!("[Crewloom] {what} TaskGet #{task}: its description says what to do. {WORK_FROM_IT} {}", spot.note)
+    format!("[Crewdinator] {what} TaskGet #{task}: its description says what to do. {WORK_FROM_IT} {}", spot.note)
 }
 
 /// The restart the user asks for with an offer.
@@ -1277,7 +1277,7 @@ pub fn take_offer(team: &Team, agent: &str, offer: &Offer) -> Restart {
 fn reopened_prompt(task: &str, here: &[&String], others: &[&String]) -> String {
     let list = |ids: &[&String]| ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
     let mut prompt = format!(
-        "[Crewloom] Task #{task}, which you completed in this session, was reopened for a follow-up, so you are \
+        "[Crewdinator] Task #{task}, which you completed in this session, was reopened for a follow-up, so you are \
          back on this session. TaskGet #{task}: its description says what to change. The lead may also message you \
          about it; do not wait for that message, work from the task and report back as usual."
     );
@@ -1666,7 +1666,7 @@ pub mod tests {
             assert_eq!(w.decide(), []);
             let (_, task, text) = &w.planner.tells[0];
             assert_eq!(task.as_deref(), Some("1"));
-            assert!(text.starts_with("[Crewloom] Task #1, which you completed in this session, was reopened for a follow-up. TaskGet #1") && text.ends_with(" Work on #1 in /w/1."), "{text}");
+            assert!(text.starts_with("[Crewdinator] Task #1, which you completed in this session, was reopened for a follow-up. TaskGet #1") && text.ends_with(" Work on #1 in /w/1."), "{text}");
             assert_eq!(w.tells(), dev("1"));
             assert_eq!((w.step(), w.tells()), (vec![], vec![]), "once");
         }
@@ -1719,7 +1719,7 @@ pub mod tests {
         w.place(2, Place::Ready(tree(2)));
         assert_eq!(w.step(), ["Fresh: task #2 starts in this session, in its worktree on branch b2"]);
         let text = w.planner.tells[0].2.clone();
-        assert!(text.starts_with("[Crewloom] Not started: task #1 of Dev. Task #7: uncommitted files: 3.\n"), "{text}");
+        assert!(text.starts_with("[Crewdinator] Not started: task #1 of Dev. Task #7: uncommitted files: 3.\n"), "{text}");
         assert_eq!(w.tells(), [("T-lead".into(), None)]);
         assert_eq!(w.planner.alerts, []);
         w.done(2);
@@ -2114,7 +2114,7 @@ pub mod tests {
         w.rest("QA", true);
         wait(&mut w);
         let text = w.planner.tells[0].2.clone();
-        assert!(text.starts_with("[Crewloom] Not started: task #1 of Dev. Task #4 is not completed yet.\nNobody in the team is at work") && text.contains("Have task #4 completed.") && !text.contains("`addBlockedBy`"), "{text}");
+        assert!(text.starts_with("[Crewdinator] Not started: task #1 of Dev. Task #4 is not completed yet.\nNobody in the team is at work") && text.contains("Have task #4 completed.") && !text.contains("`addBlockedBy`"), "{text}");
         assert_eq!(w.tells().len(), 1);
         wait(&mut w);
         assert_eq!(w.tells(), [], "once");
@@ -2172,7 +2172,7 @@ pub mod tests {
         assert_eq!(w.tells(), [], "a moment later");
         wait(&mut w);
         let texts: Vec<String> = w.planner.tells.iter().map(|(.., text)| text.lines().next().unwrap().into()).collect();
-        assert_eq!(texts, ["[Crewloom] Not started: task #1. It has no owner: set one with TaskUpdate.", "[Crewloom] Not started: task #2. Its owner Gone is not in the team: set another one with TaskUpdate."]);
+        assert_eq!(texts, ["[Crewdinator] Not started: task #1. It has no owner: set one with TaskUpdate.", "[Crewdinator] Not started: task #2. Its owner Gone is not in the team: set another one with TaskUpdate."]);
         w.tells();
         wait(&mut w);
         assert_eq!(w.tells(), [], "once");
@@ -2308,7 +2308,7 @@ pub mod tests {
         assert_eq!(news(&mut w), []);
         w.rest("Dev", true);
         let told = news(&mut w);
-        assert!(matches!(&told[..], [(to, text)] if to == "T-lead" && text.starts_with("[Crewloom] Task #1 of Dev is completed, but not ready to be checked or merged: uncommitted files: 2.\n")), "{told:?}");
+        assert!(matches!(&told[..], [(to, text)] if to == "T-lead" && text.starts_with("[Crewdinator] Task #1 of Dev is completed, but not ready to be checked or merged: uncommitted files: 2.\n")), "{told:?}");
         // Another number of files, or a turn of Dev in between, is not news.
         w.places.unready.insert("1".into(), "uncommitted files: 1".into());
         w.rest("Dev", false);
@@ -3693,7 +3693,7 @@ pub mod tests {
                 let seat = seats[&("T".to_string(), agent.clone())].clone();
                 let Some(id) = task else {
                     assert_eq!(agent, "T-lead");
-                    let Some((tasks, why)) = text.strip_prefix("[Crewloom] Not started: ").map(|t| t.split_once(". ").unwrap()) else { continue };
+                    let Some((tasks, why)) = text.strip_prefix("[Crewdinator] Not started: ").map(|t| t.split_once(". ").unwrap()) else { continue };
                     for id in tasks.split('#').skip(1).map(|t| t.split([' ', ',']).next().unwrap().parse::<u32>().unwrap()) {
                         let uid = real[&id].uid;
                         let reopened = self.reopened.get(&uid).copied().unwrap_or_default();

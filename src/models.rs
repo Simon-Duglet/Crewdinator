@@ -216,7 +216,7 @@ pub mod tests {
 
     #[test]
     fn a_missing_claude_is_unknown() {
-        assert!(ask(Command::new("crewloom-no-such-program"), WAIT).unwrap_err().contains("did not start"));
+        assert!(ask(Command::new("crewdinator-no-such-program"), WAIT).unwrap_err().contains("did not start"));
     }
 
     #[cfg(unix)]

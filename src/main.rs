@@ -1,4 +1,4 @@
-// No console window behind the app on Windows. `crewloom session-start` still prints to the hook's pipe.
+// No console window behind the app on Windows. `crewdinator session-start` still prints to the hook's pipe.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod agents;
@@ -74,19 +74,27 @@ fn main() {
         std::process::exit(secrets::cli(&std::env::args().skip(2).collect::<Vec<_>>()));
     }
     wizard::extend_path();
-    #[cfg(unix)]
-    wizard::fix_desktop_icon();
-    let migrated = setup::migrate_from_legacy();
-    let open_setup = std::env::args().nth(1).as_deref() == Some("setup") || wizard::first_run();
+    let migrated = match setup::migrate_from_legacy() {
+        Ok(migrated) => migrated,
+        Err(e) => {
+            // Without its teams the app would only look as if they were lost.
+            eprintln!("{e}");
+            os::notify("Crewdinator did not start", &e, true);
+            std::thread::sleep(Duration::from_secs(3));
+            std::process::exit(1);
+        }
+    };
+    // Under a new name, the program and its menu entry are to be installed again: the mod's hook runs it by its name.
+    let open_setup = std::env::args().nth(1).as_deref() == Some("setup") || wizard::first_run() || migrated.is_some() && !wizard::is_installed();
     let factory = Factory::new(open_setup, migrated);
     usage::start();
     let tick = UpdateMode::reactive_low_power(std::time::Duration::from_millis(100));
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "Crewloom".into(),
-                // Wayland app_id / X11 WM_CLASS; matches StartupWMClass in crewloom.desktop.
-                name: Some("crewloom".into()),
+                title: "Crewdinator".into(),
+                // Wayland app_id / X11 WM_CLASS; matches StartupWMClass in crewdinator.desktop.
+                name: Some("crewdinator".into()),
                 resolution: WindowResolution::new(1440, 900),
                 // Below this the chat has no room between the side panels.
                 resize_constraints: bevy::window::WindowResizeConstraints { min_width: 960.0, min_height: 600.0, ..default() },
@@ -125,7 +133,7 @@ fn save_on_exit(mut exit: MessageReader<AppExit>, mut factory: ResMut<Factory>) 
 }
 
 /// Sets res/logo-256.png as the window icon once winit has created the window. Wayland ignores it and
-/// takes the icon from crewloom.desktop instead.
+/// takes the icon from crewdinator.desktop instead.
 fn set_window_icon(window: Query<Entity, With<PrimaryWindow>>, mut done: Local<bool>, _main_thread: bevy::ecs::system::NonSendMarker) {
     let Ok(entity) = window.single() else { return };
     if *done {
@@ -208,7 +216,7 @@ struct Factory {
     preset: Option<presets::Preview>,
     /// The setup wizard, while it is open.
     wizard: Option<wizard::Wizard>,
-    /// Each team's link to Crewloom on another machine.
+    /// Each team's link to Crewdinator on another machine.
     links: remote::Links,
     remote_form: remote::Form,
 }
@@ -500,7 +508,7 @@ fn ui_system(mut contexts: EguiContexts, mut factory: ResMut<Factory>, mut clear
         news.extend(agent.take_notifications().into_iter().map(|text| (team.clone(), text, false)));
     }
     for (team, text, pause) in news {
-        os::notify(&format!("Crewloom: {team}"), &text, false);
+        os::notify(&format!("Crewdinator: {team}"), &text, false);
         f.links.forward_notification(&f.store.teams, &team, &text);
         f.notifications.push((team, text, pause));
     }
@@ -575,7 +583,7 @@ fn side_panel(
 
 fn top_bar(ui: &mut egui::Ui, f: &mut Factory) {
     ui.horizontal(|ui| {
-        ui.label(theme::bold(ui, "Crewloom").size(16.0));
+        ui.label(theme::bold(ui, "Crewdinator").size(16.0));
         ui.add_space(8.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("Setup…").on_hover_text("Install Claude Code, the app, its menu entry and the programs it uses").clicked() {
@@ -952,7 +960,7 @@ fn settings_page(ui: &mut egui::Ui, f: &mut Factory) {
                 }
             }
             View::Remote => {
-                let about = "Share overflow tasks with this team's Crewloom on another machine. The master keeps the queue; a worker connects to it, takes a task whenever its team is idle and streams its progress back.";
+                let about = "Share overflow tasks with this team's Crewdinator on another machine. The master keeps the queue; a worker connects to it, takes a task whenever its team is idle and streams its progress back.";
                 page_title(ui, "Remote link", about, none);
                 if let Some(status) = remote::settings_ui(ui, team, &mut f.remote_form, &mut f.links) {
                     f.status = status;
@@ -2752,7 +2760,8 @@ fn chat_entry(ui: &mut egui::Ui, entry: &Entry, tag: &str, sends: &Sends) {
         Entry::User(text) => {
             let text = clean(text);
             // What the app itself tells an agent is on record as the user's.
-            let (app, text) = match text.strip_prefix("[Crewloom] ") {
+            // Also under its earlier name, in older conversations.
+            let (app, text) = match text.strip_prefix("[Crewdinator] ").or_else(|| text.strip_prefix("[Crewloom] ")) {
                 Some(text) => (true, text),
                 None => (text.starts_with("[Remote task "), text.as_str()),
             };
@@ -2764,7 +2773,7 @@ fn chat_entry(ui: &mut egui::Ui, entry: &Entry, tag: &str, sends: &Sends) {
                 bubble.show(ui, |ui| {
                     ui.set_width(width);
                     if app {
-                        ui.label(theme::small(ui, "Crewloom"));
+                        ui.label(theme::small(ui, "Crewdinator"));
                     }
                     message(ui, text.into());
                 });
@@ -3271,11 +3280,11 @@ mod tests {
         assert!(chat(&mut f, None).iter().any(|t| t == "Task #1 was reopened. Another session of this agent completed it."));
 
         let dev = f.running.get_mut(&("A".to_string(), "Dev".to_string())).unwrap();
-        dev.send("[Crewloom] Go on with task #1.", &[]);
+        dev.send("[Crewdinator] Go on with task #1.", &[]);
         dev.send("Hello", &[]);
         dev.send("[Remote task q-3 from main] Fix login", &[]);
         let texts = chat(&mut f, None);
-        assert_eq!(texts.iter().filter(|t| *t == "Crewloom").count(), 2, "not on what the user said: {texts:?}");
+        assert_eq!(texts.iter().filter(|t| *t == "Crewdinator").count(), 2, "not on what the user said: {texts:?}");
         assert!(texts.iter().any(|t| t == "Go on with task #1."), "{texts:?}");
     }
 
@@ -3809,7 +3818,7 @@ mod tests {
         dev.preload(
             [
                 super::Entry::User(format!("Look at {}", "a-word-that-does-not-fit".repeat(9))),
-                super::Entry::User("[Crewloom] Go on.".into()),
+                super::Entry::User("[Crewdinator] Go on.".into()),
                 super::Entry::Tool("Fresh: new session for the task after this one, as the team wants it".into()),
                 super::Entry::Assistant("It is at https://example.org/a/path/that/is/longer/than/the/chat/is/wide/at/its/narrowest".into()),
                 super::Entry::Error("No connection.".into()),

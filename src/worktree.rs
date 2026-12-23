@@ -1,5 +1,5 @@
 //! Git worktrees: a branch and folder of its own for each task, and a checkout of the finished commit for whoever
-//! checks it. The folders are in `~/.crewloom/worktrees/<team id>/`, their records next to it in `<team id>.json`: ids,
+//! checks it. The folders are in `~/.crewdinator/worktrees/<team id>/`, their records next to it in `<team id>.json`: ids,
 //! subjects, names, paths and commits only. Git runs on a thread, one call at a time per team. Nothing here merges,
 //! forces or prunes, and only a click removes something.
 use crate::runner::Status;
@@ -205,7 +205,7 @@ enum State {
 }
 
 fn failed_before() -> String {
-    "It could not be set up before Crewloom was restarted.".into()
+    "It could not be set up before Crewdinator was restarted.".into()
 }
 
 /// What Git says of a workspace.
@@ -1107,7 +1107,7 @@ fn not_completed(id: &str) -> Place {
 }
 
 impl Workspaces {
-    /// `dir` is `~/.crewloom/worktrees`.
+    /// `dir` is `~/.crewdinator/worktrees`.
     pub fn new(dir: PathBuf) -> Self {
         Self { dir, books: HashMap::new() }
     }
@@ -1375,7 +1375,7 @@ fn folder_link(ui: &mut egui::Ui, path: &Path) {
 fn commit_prompt(w: &Workspace, task: &Task, why: &str) -> String {
     let Kind::Work { branch, .. } = &w.kind else { return String::new() };
     format!(
-        "[Crewloom] Task #{} is marked completed, but what is on its branch may not be all of the work: {why}. In {}, commit everything that belongs to the task on branch {branch}, and remove or ignore what does not. Do not touch any other folder.",
+        "[Crewdinator] Task #{} is marked completed, but what is on its branch may not be all of the work: {why}. In {}, commit everything that belongs to the task on branch {branch}, and remove or ignore what does not. Do not touch any other folder.",
         task.id,
         w.path.display()
     )
@@ -1420,13 +1420,13 @@ pub fn lead_section(team: &Team) -> String {
 pub fn switched(team: &Team) -> String {
     if team.worktrees {
         return format!(
-            "[Crewloom] The user turned on Git worktrees for this team. The new folders have only what is in Git. If anything is \
+            "[Crewdinator] The user turned on Git worktrees for this team. The new folders have only what is in Git. If anything is \
              not committed in the team folder, do not commit it: it can be the user's own unfinished work. Tell the user which \
              files these are and let them decide. From now on:\n{}",
             lead_section(team).trim_start()
         );
     }
-    "[Crewloom] The user turned off Git worktrees for this team. From now on teammates do new tasks in the team folder, and \
+    "[Crewdinator] The user turned off Git worktrees for this team. From now on teammates do new tasks in the team folder, and \
      the app does not start them on those: message the teammate with the task id when you hand one over. Tasks that have a \
      branch and folder of their own already keep them until they are done, and you still merge those. What is under way \
      goes on by itself: do not hand it over again."
@@ -1563,7 +1563,7 @@ fn run_job(job: &Job, all: &[Workspace], dir: &Path) -> Result<Done, String> {
 
 /// The top folder of the checkout `dir` is in, the place of `dir` in it, and the commit it is at.
 fn repository(dir: &Path) -> Result<(PathBuf, String, String), String> {
-    // Else Git would take the folder that Crewloom was started in.
+    // Else Git would take the folder that Crewdinator was started in.
     if dir.as_os_str().is_empty() {
         return Err(NO_DIRECTORY.into());
     }
@@ -1578,9 +1578,9 @@ fn repo(dir: &Path) -> Repo {
     repository(dir).map(|(top, _, commit)| (top, commit))
 }
 
-/// The commits of the app's branches in `repo`, by branch.
+/// The commits of the app's branches in `repo`, by branch; also those made under its earlier name.
 fn branches(repo: &Path) -> Result<HashMap<String, String>, String> {
-    let text = run(git(repo).args(["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/crewloom/"]), READ)?;
+    let text = run(git(repo).args(["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/crewdinator/", "refs/heads/crewloom/"]), READ)?;
     Ok(text.lines().filter_map(|l| l.split_once(" refs/heads/")).map(|(commit, name)| (name.into(), commit.into())).collect())
 }
 
@@ -1638,7 +1638,7 @@ fn plan(w: &Workspace, dir: &Path) -> Result<Done, String> {
     if branch.is_empty() {
         let (id, subject) = &w.tasks[0];
         let words = Some(slug(subject)).filter(|s| !s.is_empty()).unwrap_or("work".into());
-        return planned(free(&format!("crewloom/task-{}-{words}", slug(id)), |n| existing.contains_key(n)), head, false);
+        return planned(free(&format!("crewdinator/task-{}-{words}", slug(id)), |n| existing.contains_key(n)), head, false);
     }
     // Its branch was gone. If the user brought it back, it goes on there.
     if existing.contains_key(branch) {
@@ -1743,7 +1743,7 @@ fn make(w: &Workspace) -> Result<bool, String> {
             Kind::Work { branch, .. } => match branches(&w.repo)?.get(branch) {
                 None if w.made => return Ok(false),
                 None => add.args(["-b", branch, "--"]).arg(&w.path).arg(&w.commit),
-                Some(at) if !w.made && *at != w.commit => return Err(format!("There is a branch {branch} that Crewloom did not make.")),
+                Some(at) if !w.made && *at != w.commit => return Err(format!("There is a branch {branch} that Crewdinator did not make.")),
                 Some(_) => add.arg("--").arg(&w.path).arg(branch),
             },
         };
@@ -1760,7 +1760,7 @@ fn make(w: &Workspace) -> Result<bool, String> {
 
 /// Removes the folder, and the branch if `branch`. Git refuses when that would lose something.
 fn remove(w: &Workspace, branch: bool) -> Result<(), String> {
-    let foreign = |what: &str| Err(format!("{what} is not the one Crewloom made."));
+    let foreign = |what: &str| Err(format!("{what} is not the one Crewdinator made."));
     let known = registered(&w.repo, &w.path)?;
     if w.path.try_exists().map_err(|e| e.to_string())? {
         // Also what is left when Git could not delete all of it.
@@ -1841,7 +1841,7 @@ pub mod tests {
 
     impl World {
         fn new(test: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("crewloom-worktree-{test}-{}", std::process::id()));
+            let root = std::env::temp_dir().join(format!("crewdinator-worktree-{test}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&root);
             let repo = root.join("repo");
             fs::create_dir_all(&repo).unwrap();
@@ -1975,7 +1975,7 @@ pub mod tests {
         fs::write(dev.join("f"), "Dev's").unwrap();
         commit(&ann, "f", "Ann's");
         assert_eq!([&dev, &ann, &w.repo()].map(|d| fs::read_to_string(d.join("f")).unwrap()), ["Dev's", "Ann's", "one"]);
-        assert_eq!((w.branch(1), w.branch(2)), ("crewloom/task-1-fix-login-it-s-broken".into(), "crewloom/task-2-work".into()));
+        assert_eq!((w.branch(1), w.branch(2)), ("crewdinator/task-1-fix-login-it-s-broken".into(), "crewdinator/task-2-work".into()));
         assert_eq!(sh(&dev, &["branch", "--show-current"]), w.branch(1));
         assert_eq!((w.space(1).commit, w.space(1).path), (base.clone(), w.root.join("trees").join(&w.team.id).join("task-1")));
         let Place::Ready(Spot { note, .. }) = w.place("Dev", 1) else { panic!() };
@@ -2120,7 +2120,7 @@ pub mod tests {
         sh(&dev, &["checkout", "-b", "mine"]);
         w.set(1, "completed");
         w.settle();
-        assert!(w.space(1).hold().unwrap().0.contains("is on mine, not on crewloom/task-1-fix-login"));
+        assert!(w.space(1).hold().unwrap().0.contains("is on mine, not on crewdinator/task-1-fix-login"));
     }
 
     #[test]
@@ -2170,7 +2170,7 @@ pub mod tests {
             w.restart();
             let dir = w.folder("Dev", 1);
             assert_eq!(dir.file_name().unwrap(), "task-1", "{steps} {taken}");
-            assert_eq!((w.trees(), w.branch(1), w.book().workspaces.len()), (1, "crewloom/task-1-fix-login".into(), 1), "{steps} {taken}");
+            assert_eq!((w.trees(), w.branch(1), w.book().workspaces.len()), (1, "crewdinator/task-1-fix-login".into(), 1), "{steps} {taken}");
             assert_eq!(sh(&w.repo(), &["for-each-ref", "refs/heads"]).lines().count(), 2);
             // And it is recovered later, with the work in it.
             commit(&dir, "f", "work");
@@ -2205,17 +2205,17 @@ pub mod tests {
         assert_eq!(w.folder("Dev", 1), path);
         // The name that was planned is by now someone else's branch.
         let other = commit(&w.repo(), "f", "other");
-        sh(&w.repo(), &["branch", "crewloom/task-2-two", &other]);
-        assert!(w.why("Dev", 2).contains("that Crewloom did not make"));
-        assert!(w.clean_up(2, true).unwrap().contains("not the one Crewloom made"));
+        sh(&w.repo(), &["branch", "crewdinator/task-2-two", &other]);
+        assert!(w.why("Dev", 2).contains("that Crewdinator did not make"));
+        assert!(w.clean_up(2, true).unwrap().contains("not the one Crewdinator made"));
         assert_eq!(w.trees(), 1);
         assert_eq!(w.space(2).earlier(), None, "nor is what is on it");
         // Trying again takes another name, also when that branch is where this one was planned.
         let path = w.space(2).path;
         w.book().retry(&path);
         w.folder("Dev", 2);
-        assert_eq!((w.branch(2), w.trees()), ("crewloom/task-2-two-2".into(), 2));
-        assert_eq!(sh(&w.repo(), &["rev-parse", "crewloom/task-2-two"]), other);
+        assert_eq!((w.branch(2), w.trees()), ("crewdinator/task-2-two-2".into(), 2));
+        assert_eq!(sh(&w.repo(), &["rev-parse", "crewdinator/task-2-two"]), other);
     }
 
     #[test]
@@ -2238,19 +2238,19 @@ pub mod tests {
         assert_eq!(w.clean_up(1, false), None);
         w.team = team;
         w.book().retry(&path);
-        assert_eq!((w.folder("Dev", 1), w.branch(1)), (path, "crewloom/task-1-fix-login-2".into()));
+        assert_eq!((w.folder("Dev", 1), w.branch(1)), (path, "crewdinator/task-1-fix-login-2".into()));
         assert!(!theirs.exists());
     }
 
     #[test]
     fn what_the_app_did_not_make_is_left_alone() {
         let mut w = World::new("foreign");
-        sh(&w.repo(), &["branch", "crewloom/task-1-fix-login"]);
+        sh(&w.repo(), &["branch", "crewdinator/task-1-fix-login"]);
         let trees = w.root.join("trees").join(&w.team.id);
         fs::create_dir_all(trees.join("task-1")).unwrap();
         w.put(1, "Fix login", "pending", "Dev", json!({}));
         assert_eq!(w.folder("Dev", 1), trees.join("task-1-2"));
-        assert_eq!(w.branch(1), "crewloom/task-1-fix-login-2");
+        assert_eq!(w.branch(1), "crewdinator/task-1-fix-login-2");
 
         // In the way of one that is already on record: before it was made, and in place of one that was removed.
         w.put(2, "Two", "pending", "Ann", json!({}));
@@ -2264,8 +2264,8 @@ pub mod tests {
         sh(&w.repo(), &["worktree", "add", "-b", "other", &trees.join("task-2").display().to_string()]);
         let path = w.space(2).path;
         w.book().retry(&path);
-        assert!(w.why("Ann", 2).contains("is on other, not on crewloom/task-2-two"));
-        assert!(w.clean_up(2, true).unwrap().contains("not the one Crewloom made"));
+        assert!(w.why("Ann", 2).contains("is on other, not on crewdinator/task-2-two"));
+        assert!(w.clean_up(2, true).unwrap().contains("not the one Crewdinator made"));
         assert_eq!(sh(&trees.join("task-2"), &["branch", "--show-current"]), "other");
         // Out of the way: trying again works.
         sh(&w.repo(), &["worktree", "remove", &trees.join("task-2").display().to_string()]);
@@ -2284,21 +2284,21 @@ pub mod tests {
 
         fs::remove_dir_all(&dir).unwrap();
         sh(&w.repo(), &["worktree", "prune"]);
-        sh(&w.repo(), &["branch", "-D", "crewloom/task-1-fix-login"]);
+        sh(&w.repo(), &["branch", "-D", "crewdinator/task-1-fix-login"]);
         w.settle();
         let why = w.why("Dev", 1);
-        assert!(why.contains("crewloom/task-1-fix-login is gone") && why.contains(short(&done)), "{why}");
+        assert!(why.contains("crewdinator/task-1-fix-login is gone") && why.contains(short(&done)), "{why}");
         assert!(!dir.exists());
         w.restart();
         assert!(w.why("Dev", 1).ends_with(&failed_before()), "still paused after a restart");
         // Brought back by the user: it goes on there.
         let path = w.space(1).path;
-        sh(&w.repo(), &["branch", "crewloom/task-1-fix-login", &done]);
+        sh(&w.repo(), &["branch", "crewdinator/task-1-fix-login", &done]);
         w.book().retry(&path);
         assert_eq!((w.folder("Dev", 1), sh(&dir, &["rev-parse", "HEAD"])), (dir.clone(), done));
         // Or else a new one, once the user asks for it.
         fs::remove_dir_all(&dir).unwrap();
-        sh(&w.repo(), &["update-ref", "-d", "refs/heads/crewloom/task-1-fix-login"]);
+        sh(&w.repo(), &["update-ref", "-d", "refs/heads/crewdinator/task-1-fix-login"]);
         w.why("Dev", 1);
         let head = commit(&w.repo(), "f", "merged since");
         w.book().retry(&path);
@@ -2722,7 +2722,7 @@ pub mod tests {
         w.spaces.cleared(&team, &["2".into()]);
         w.restart();
         assert!(w.folder("Dev", 1).ends_with("task-1-2"));
-        assert_eq!(w.branch(1), "crewloom/task-1-one", "the old one is still listed");
+        assert_eq!(w.branch(1), "crewdinator/task-1-one", "the old one is still listed");
     }
 
     #[test]
@@ -2840,7 +2840,7 @@ pub mod tests {
             w.settle();
             w.book().repo.clone().unwrap().1.map(|_| ())
         };
-        let root = std::env::temp_dir().join(format!("crewloom-worktree-offered-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("crewdinator-worktree-offered-{}", std::process::id()));
         assert_eq!(check(root.join("repo")), Ok(()));
         fs::create_dir(root.join("plain")).unwrap();
         assert!(check(root.join("plain")).unwrap_err().contains("not a git repository"));
@@ -2874,7 +2874,7 @@ pub mod tests {
         // A program that a hook leaves running keeps the output open.
         assert_eq!(run(Command::new("sh").args(["-c", "echo done; sleep 3 &"]), READ).unwrap(), "done\n");
         assert!(run(Command::new("sleep").arg("60"), Duration::ZERO).unwrap_err().contains("took longer"));
-        assert!(run(&mut Command::new("crewloom-no-such-program"), READ).unwrap_err().contains("did not start"));
+        assert!(run(&mut Command::new("crewdinator-no-such-program"), READ).unwrap_err().contains("did not start"));
     }
 
     #[test]
@@ -3119,13 +3119,13 @@ pub mod tests {
         // On another branch, or on one that is gone.
         sh(&dir, &["checkout", "-b", "mine"]);
         w.settle();
-        assert!(w.why("Dev", 1).contains("is on mine, not on crewloom/task-1-fix-login"));
-        sh(&dir, &["checkout", "crewloom/task-1-fix-login"]);
+        assert!(w.why("Dev", 1).contains("is on mine, not on crewdinator/task-1-fix-login"));
+        sh(&dir, &["checkout", "crewdinator/task-1-fix-login"]);
         again(&mut w);
-        sh(&w.repo(), &["update-ref", "-d", "refs/heads/crewloom/task-1-fix-login"]);
+        sh(&w.repo(), &["update-ref", "-d", "refs/heads/crewdinator/task-1-fix-login"]);
         w.settle();
         assert!(w.why("Dev", 1).contains("is on is gone"));
-        sh(&w.repo(), &["update-ref", "refs/heads/crewloom/task-1-fix-login", &done]);
+        sh(&w.repo(), &["update-ref", "refs/heads/crewdinator/task-1-fix-login", &done]);
         again(&mut w);
         // The repository was moved.
         fs::rename(w.repo(), &aside).unwrap();
@@ -3202,7 +3202,7 @@ pub mod tests {
         w.settle();
         let dir = w.folder("Dev", 1);
         assert_ne!(dir, check);
-        assert_eq!(sh(&dir, &["branch", "--show-current"]), "crewloom/task-1-one");
+        assert_eq!(sh(&dir, &["branch", "--show-current"]), "crewdinator/task-1-one");
         // The other way too, but not away from work that is there.
         w.put(1, "One", "pending", "QA", json!({}));
         fs::write(dir.join("f"), "edited").unwrap();
@@ -4353,11 +4353,11 @@ pub mod tests {
         }
     }
 
-    /// More runs: `CREWLOOM_RUNS=300 cargo test whole_teams`, and one again: `CREWLOOM_RUN=17`.
+    /// More runs: `CREWDINATOR_RUNS=300 cargo test whole_teams`, and one again: `CREWDINATOR_RUN=17`.
     #[test]
     fn whole_teams_get_everything_done_and_lose_nothing() {
         let number = |name| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
-        let runs = number("CREWLOOM_RUN").map_or(0..number("CREWLOOM_RUNS").unwrap_or(9), |n| n..n + 1);
+        let runs = number("CREWDINATOR_RUN").map_or(0..number("CREWDINATOR_RUNS").unwrap_or(9), |n| n..n + 1);
         let (next, end) = (std::sync::atomic::AtomicU64::new(runs.start), runs.end);
         thread::scope(|scope| {
             for _ in 0..thread::available_parallelism().map_or(2, |n| n.get().min(9)) {

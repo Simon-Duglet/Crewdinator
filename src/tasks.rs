@@ -197,7 +197,7 @@ pub mod tests {
 
     impl Lists {
         pub fn new(test: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("crewloom-tasks-{test}-{}", std::process::id()));
+            let root = std::env::temp_dir().join(format!("crewdinator-tasks-{test}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&root);
             Self(root)
         }

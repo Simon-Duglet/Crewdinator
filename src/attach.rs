@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Pasted screenshots are saved as `<temp>/<PREFIX><nanos>.png`.
-const PREFIX: &str = "crewloom-paste-";
+const PREFIX: &str = "crewdinator-paste-";
 /// The API's limit is 5 MB of base64 per image; bigger images go by path.
 const MAX_INLINE: u64 = 5 * 1024 * 1024 / 4 * 3;
 
@@ -134,7 +134,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("crewloom-test-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("crewdinator-test-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

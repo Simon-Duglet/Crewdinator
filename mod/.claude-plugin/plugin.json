@@ -1,6 +1,6 @@
 {
-  "name": "crewloom",
+  "name": "crewdinator",
   "version": "0.1.0",
-  "description": "Injects the Crewloom team prompt at session start and reports spawned agents back to the Crewloom app",
+  "description": "Injects the Crewdinator team prompt at session start and reports spawned agents back to the Crewdinator app",
   "author": { "name": "Simon Duguay-Létourneau" }
 }

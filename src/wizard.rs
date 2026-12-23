@@ -1,5 +1,5 @@
 //! The setup wizard: what `install.sh` does, for people who downloaded the prebuilt binary. It opens on the first
-//! start (no `~/.crewloom/setup.json`), from the top bar's "Setup…" button and with `crewloom setup`.
+//! start (no `~/.crewdinator/setup.json`), from the top bar's "Setup…" button and with `crewdinator setup`.
 //! Each step shows whether it is already done and is only run if ticked.
 
 use crate::theme::{self, NodeState};
@@ -109,7 +109,7 @@ fn local_bin() -> PathBuf {
 
 /// Adds `~/.local/bin` (Claude Code's native install, and the app's on Linux) and the app's own folder to PATH when
 /// missing: a desktop session's PATH often lacks them, and the agents (and their SessionStart hook, which runs
-/// `crewloom`) inherit it. Call before any thread starts.
+/// `crewdinator`) inherit it. Call before any thread starts.
 pub fn extend_path() {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     let mut extra = vec![local_bin()];
@@ -133,9 +133,9 @@ pub fn extend_path() {
 /// Where "Install the app" copies the binary.
 fn install_target() -> PathBuf {
     if cfg!(windows) {
-        dirs::data_local_dir().unwrap_or_default().join("Programs").join("crewloom").join("crewloom.exe")
+        dirs::data_local_dir().unwrap_or_default().join("Programs").join("crewdinator").join("crewdinator.exe")
     } else {
-        local_bin().join("crewloom")
+        local_bin().join("crewdinator")
     }
 }
 
@@ -153,6 +153,12 @@ fn same_size(a: &Path, b: &Path) -> bool {
     len(a).is_some() && len(a) == len(b)
 }
 
+/// Whether this program is where it is installed to, or a copy of it is, and no menu entry starts an earlier one.
+pub fn is_installed() -> bool {
+    let (current, target) = (std::env::current_exe().unwrap_or_default(), install_target());
+    (cargo_bin().is_some() || current == target || same_size(&current, &target)) && !legacy_shortcuts().iter().any(|p| p.exists())
+}
+
 /// The binary that shortcuts should start: this one if it is installed, else the installed copy if there is one.
 fn launcher() -> PathBuf {
     let current = std::env::current_exe().unwrap_or_default();
@@ -162,41 +168,43 @@ fn launcher() -> PathBuf {
 
 #[cfg(unix)]
 fn desktop_file() -> PathBuf {
-    dirs::data_dir().unwrap_or_default().join("applications").join("crewloom.desktop")
+    dirs::data_dir().unwrap_or_default().join("applications").join("crewdinator.desktop")
 }
 
 #[cfg(unix)]
 fn icon_file() -> PathBuf {
-    dirs::data_dir().unwrap_or_default().join("icons/hicolor/256x256/apps/crewloom.png")
+    dirs::data_dir().unwrap_or_default().join("icons/hicolor/256x256/apps/crewdinator.png")
 }
 
 #[cfg(windows)]
 fn start_menu_link() -> PathBuf {
-    dirs::data_dir().unwrap_or_default().join(r"Microsoft\Windows\Start Menu\Programs\Crewloom.lnk")
+    dirs::data_dir().unwrap_or_default().join(r"Microsoft\Windows\Start Menu\Programs\Crewdinator.lnk")
 }
 
 #[cfg(windows)]
 fn desktop_link() -> PathBuf {
-    dirs::desktop_dir().unwrap_or_default().join("Crewloom.lnk")
+    dirs::desktop_dir().unwrap_or_default().join("Crewdinator.lnk")
 }
 
-/// What the app installed under its earlier name, Claude Factory: removed with the new entry or shortcut.
+/// What the app installed under its earlier names: removed with the new entry or shortcut.
 fn legacy_shortcuts() -> Vec<PathBuf> {
-    let legacy = setup::LEGACY_NAME;
     let data = dirs::data_dir().unwrap_or_default();
-    if cfg!(windows) {
-        let desktop = dirs::desktop_dir().unwrap_or_default();
-        vec![data.join(r"Microsoft\Windows\Start Menu\Programs\Claude Factory.lnk"), desktop.join("Claude Factory.lnk")]
-    } else {
-        vec![data.join(format!("applications/{legacy}.desktop")), data.join(format!("icons/hicolor/256x256/apps/{legacy}.png"))]
-    }
+    let desktop = dirs::desktop_dir().unwrap_or_default();
+    let of = |(name, shown): &(&str, &str)| {
+        if cfg!(windows) {
+            [data.join(format!(r"Microsoft\Windows\Start Menu\Programs\{shown}.lnk")), desktop.join(format!("{shown}.lnk"))]
+        } else {
+            [data.join(format!("applications/{name}.desktop")), data.join(format!("icons/hicolor/256x256/apps/{name}.png"))]
+        }
+    };
+    setup::LEGACY_NAMES.iter().flat_map(of).collect()
 }
 
 /// The desktop entry with an absolute Exec and Icon, as install.sh writes it: ~/.local/bin is often missing from the
-/// desktop session's PATH, and GNOME (RHEL) often fails to find a themed `Icon=crewloom` in ~/.local/share/icons.
+/// desktop session's PATH, and GNOME (RHEL) often fails to find a themed `Icon=crewdinator` in ~/.local/share/icons.
 #[cfg(unix)]
 fn desktop_entry(bin: &Path, icon: &Path) -> String {
-    include_str!("../crewloom.desktop")
+    include_str!("../crewdinator.desktop")
         .lines()
         .map(|l| {
             if l.starts_with("Exec=") {
@@ -210,20 +218,6 @@ fn desktop_entry(bin: &Path, icon: &Path) -> String {
         .collect::<Vec<_>>()
         .join("\n")
         + "\n"
-}
-
-/// Points an existing menu entry written with the themed `Icon=crewloom` at the installed png, so users who set up
-/// an earlier version get the logo back without re-running setup.
-#[cfg(unix)]
-pub fn fix_desktop_icon() {
-    let (desktop, icon) = (desktop_file(), icon_file());
-    let Ok(text) = std::fs::read_to_string(&desktop) else { return };
-    if !icon.exists() || !text.lines().any(|l| l == "Icon=crewloom") {
-        return;
-    }
-    let fixed: String =
-        text.lines().map(|l| if l == "Icon=crewloom" { format!("Icon={}\n", icon.display()) } else { format!("{l}\n") }).collect();
-    let _ = std::fs::write(&desktop, fixed);
 }
 
 fn missing_programs() -> Vec<&'static Program> {
@@ -272,7 +266,7 @@ impl Wizard {
         };
         let legacy = legacy_shortcuts().into_iter().find(|p| p.exists());
         let (desktop_done, desktop_status) = match legacy {
-            Some(p) => (false, format!("{desktop_status}; the old Claude Factory one is still there ({})", p.display())),
+            Some(p) => (false, format!("{desktop_status}; the one of an earlier version is still there ({})", p.display())),
             None => (desktop_done, desktop_status),
         };
         let mod_done = setup::is_installed();
@@ -309,9 +303,9 @@ impl Wizard {
                 kind: Kind::Desktop,
                 title: if cfg!(windows) { "Start Menu shortcut" } else { "Application menu entry" },
                 explain: if cfg!(windows) {
-                    "A Crewloom shortcut in the Start Menu.".to_string()
+                    "A Crewdinator shortcut in the Start Menu.".to_string()
                 } else {
-                    "A desktop entry and icon in ~/.local/share, so Crewloom is in your application menu.".to_string()
+                    "A desktop entry and icon in ~/.local/share, so Crewdinator is in your application menu.".to_string()
                 },
                 done: desktop_done,
                 status: desktop_status,
@@ -319,7 +313,7 @@ impl Wizard {
             },
             Step {
                 kind: Kind::Mod,
-                title: "Agent teams and the Crewloom mod",
+                title: "Agent teams and the Crewdinator mod",
                 explain: format!(
                     "Adds to ~/.claude/settings.json (after a backup next to it):\n• {}=1 turns agent teams on\n• {} += {} loads the mod in every Claude session; it gives agents their team prompt and shows them in the app.\nWithout it, teams cannot run.",
                     setup::TEAMS_VAR,
@@ -395,7 +389,7 @@ impl Wizard {
         }
         // Not closed by a click outside: the run would carry on unseen.
         theme::dialog(ctx, "setup_wizard", 620.0, |ui| {
-            ui.label(theme::bold(ui, "Set up Crewloom").size(16.0));
+            ui.label(theme::bold(ui, "Set up Crewdinator").size(16.0));
             ui.label("Tick what to set up. Each step shows what is already in place; you can run this again later from the Setup… button.");
             // Less with the log under it: the title and the buttons are to stay in the window.
             let window = ctx.content_rect().height();
@@ -431,7 +425,7 @@ impl Wizard {
                     });
                 });
                 if p.finished && p.results.iter().any(|(k, r)| *k == Kind::App && r.is_ok()) && cargo_bin().is_none() && std::env::current_exe().ok() != Some(install_target()) {
-                    ui.label(format!("Next time, start Crewloom from the menu or {}. You can delete this copy.", install_target().display()));
+                    ui.label(format!("Next time, start Crewdinator from the menu or {}. You can delete this copy.", install_target().display()));
                 }
             }
             ui.add_space(8.0);
@@ -498,7 +492,7 @@ fn run_step(kind: Kind, desktop_shortcut: bool, log: &dyn Fn(String)) -> Result<
             add_to_user_path(target.parent().unwrap(), log)?;
             #[cfg(unix)]
             if !std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d == local_bin())) {
-                log(format!("{} is not on your PATH, so `crewloom` will not run from a terminal; the menu entry works anyway.", local_bin().display()));
+                log(format!("{} is not on your PATH, so `crewdinator` will not run from a terminal; the menu entry works anyway.", local_bin().display()));
             }
             Ok(format!("Installed {}", target.display()))
         }
@@ -531,7 +525,7 @@ fn run_step(kind: Kind, desktop_shortcut: bool, log: &dyn Fn(String)) -> Result<
             #[cfg(windows)]
             {
                 // Shortcuts take their icon from an .ico; the exe has none embedded.
-                let ico = bin.with_file_name("crewloom.ico");
+                let ico = bin.with_file_name("crewdinator.ico");
                 std::fs::write(&ico, include_bytes!("../res/logo.ico")).map_err(|e| e.to_string())?;
                 let mut links = vec![start_menu_link()];
                 if desktop_shortcut {
@@ -603,7 +597,7 @@ fn install_programs(missing: &[&Program], log: &dyn Fn(String)) -> Result<(), St
         )?;
     }
     // winget updates the user's PATH in the registry, not this process's; programs it put there are found after a restart.
-    log("Restart Crewloom if a program is still reported missing.".into());
+    log("Restart Crewdinator if a program is still reported missing.".into());
     Ok(())
 }
 
@@ -653,7 +647,7 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Adds `dir` to the user's PATH in the registry, so terminals and Claude sessions find `crewloom`.
+/// Adds `dir` to the user's PATH in the registry, so terminals and Claude sessions find `crewdinator`.
 #[cfg(windows)]
 fn add_to_user_path(dir: &Path, log: &dyn Fn(String)) -> Result<(), String> {
     let script = "$p = [Environment]::GetEnvironmentVariable('Path', 'User'); \
@@ -674,9 +668,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn desktop_entry_has_absolute_exec() {
-        let entry = desktop_entry(Path::new("/opt/cf/crewloom"), Path::new("/home/u/icons/crewloom.png"));
-        assert!(entry.lines().any(|l| l == "Exec=/opt/cf/crewloom"));
-        assert!(entry.lines().any(|l| l == "Icon=/home/u/icons/crewloom.png"));
-        assert!(entry.contains("StartupWMClass=crewloom"));
+        let entry = desktop_entry(Path::new("/opt/cf/crewdinator"), Path::new("/home/u/icons/crewdinator.png"));
+        assert!(entry.lines().any(|l| l == "Exec=/opt/cf/crewdinator"));
+        assert!(entry.lines().any(|l| l == "Icon=/home/u/icons/crewdinator.png"));
+        assert!(entry.contains("StartupWMClass=crewdinator"));
     }
 }

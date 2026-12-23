@@ -178,7 +178,7 @@ pub struct Team {
     /// Prompts with fill-in fields the user runs from the Actions page; the result goes to the lead's chat.
     #[serde(default)]
     pub actions: Vec<Action>,
-    /// The link to Crewloom on another machine: master, worker or off.
+    /// The link to Crewdinator on another machine: master, worker or off.
     #[serde(default)]
     pub remote: crate::remote::Config,
     #[serde(default)]
@@ -557,10 +557,10 @@ fn yes() -> bool {
 }
 
 /// Starts every team's task list id.
-pub const TASK_LIST_PREFIX: &str = "crewloom";
+pub const TASK_LIST_PREFIX: &str = "crewdinator";
 
 pub fn data_dir() -> PathBuf {
-    dirs::home_dir().expect("no home directory").join(".crewloom")
+    dirs::home_dir().expect("no home directory").join(".crewdinator")
 }
 
 /// Holds the Git worktrees of each team, in a folder with the team's id.
@@ -672,7 +672,9 @@ impl Store {
     /// The enabled team whose directory holds `cwd` most closely; a team with no directory applies everywhere. A worktree
     /// is its team's, wherever that has its directory.
     pub fn team_for_dir(&self, cwd: &str) -> Option<&Team> {
-        if let Some(id) = Path::new(cwd).strip_prefix(worktrees_dir()).ok().and_then(|rest| rest.components().next()) {
+        // Those made under an earlier name of the app are where they were.
+        let mut roots = crate::setup::legacy_data_dirs().map(|d| d.join("worktrees")).chain([worktrees_dir()]);
+        if let Some(id) = roots.find_map(|root| Path::new(cwd).strip_prefix(root).ok()?.components().next()) {
             return self.teams.iter().find(|t| t.enabled && id.as_os_str() == t.id.as_str());
         }
         self.teams
@@ -836,6 +838,7 @@ mod tests {
         store.fill_ids();
         let tree = |id: &str| worktrees_dir().join(id).join("task-1/Linux").display().to_string();
         assert_eq!(store.team_for_dir(&tree(&store.teams[1].id)).unwrap().name, "myapp");
+        assert_eq!(store.team_for_dir(&tree(&store.teams[1].id).replace(".crewdinator", ".crewloom")).unwrap().name, "myapp");
         assert!([tree(&store.teams[3].id), tree("gone")].iter().all(|cwd| store.team_for_dir(cwd).is_none()));
         assert_eq!(store.team_for_dir(&worktrees_dir().display().to_string()).unwrap().name, "global");
     }

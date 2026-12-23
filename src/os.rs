@@ -21,7 +21,7 @@ pub fn notify(title: &str, body: &str, urgent: bool) {
     #[cfg(unix)]
     {
         let mut cmd = Command::new("notify-send");
-        cmd.arg("--app-name=Crewloom");
+        cmd.arg("--app-name=Crewdinator");
         if urgent {
             cmd.arg("--urgency=critical");
         }
@@ -35,7 +35,7 @@ pub fn notify(title: &str, body: &str, urgent: bool) {
         let _ = urgent;
         let (title, body) = (title.to_string(), body.to_string());
         // Showing a toast goes through WinRT and can take a moment; keep it off the UI thread.
-        std::thread::spawn(move || drop(notify_rust::Notification::new().appname("Crewloom").summary(&title).body(&body).show()));
+        std::thread::spawn(move || drop(notify_rust::Notification::new().appname("Crewdinator").summary(&title).body(&body).show()));
     }
 }
 

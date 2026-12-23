@@ -50,7 +50,7 @@ pub enum Theme {
     Dark,
     /// Dark, with snow falling behind the panels.
     Snowfall,
-    /// Crewloom's own colours: the logo's gold and red-orange on warm charcoal.
+    /// Crewdinator's own colours: the logo's gold and red-orange on warm charcoal.
     Ember,
     Daylight,
 }

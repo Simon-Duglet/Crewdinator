@@ -1,5 +1,5 @@
 {
-  "description": "Crewloom team prompt and agent tracking",
+  "description": "Crewdinator team prompt and agent tracking",
   "modules": ["./register.js"],
   "hooks": {
     "SessionStart": [
@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"$(command -v crewloom || command -v \"$HOME/.local/bin/crewloom\" || echo \"$HOME/.cargo/bin/crewloom\")\" session-start",
+            "command": "\"$(command -v crewdinator || command -v \"$HOME/.local/bin/crewdinator\" || echo \"$HOME/.cargo/bin/crewdinator\")\" session-start",
             "timeout": 10
           }
         ]

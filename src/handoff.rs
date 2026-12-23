@@ -401,7 +401,7 @@ impl Handoffs {
             SendState::Unconfirmed => format!("It is not known whether your earlier message to {name} arrived, and the user wants it sent again."),
             _ => format!("Your earlier message to {name} was not sent, and {name} is ready now."),
         };
-        let text = format!("[Crewloom] {why} Unless it is out of date, send it again with SendMessage, `to` exactly `{to}`:\n\n{}", attempt.text);
+        let text = format!("[Crewdinator] {why} Unless it is out of date, send it again with SendMessage, `to` exactly `{to}`:\n\n{}", attempt.text);
         agent.ask_again(&attempt.id, to, &text);
     }
 
@@ -569,7 +569,7 @@ mod tests {
 
         /// How often the app wrote to the lead.
         fn asks(&self) -> usize {
-            entries(self.agent("T-lead")).iter().filter(|e| matches!(e, Entry::User(t) if t.starts_with("[Crewloom]"))).count()
+            entries(self.agent("T-lead")).iter().filter(|e| matches!(e, Entry::User(t) if t.starts_with("[Crewdinator]"))).count()
         }
     }
 

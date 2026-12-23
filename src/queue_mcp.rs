@@ -1,6 +1,6 @@
-//! `crewloom queue-mcp`: a stdio MCP server that gives a team lead the remote work queue on the master's Crewloom.
-//! Configured by CREWLOOM_QUEUE_URL (`http://host:port`), CREWLOOM_QUEUE_TOKEN and CREWLOOM_MACHINE. With
-//! CREWLOOM_QUEUE_ROLE=master (the master team's lead) it also lists, starts and messages the worker teams.
+//! `crewdinator queue-mcp`: a stdio MCP server that gives a team lead the remote work queue on the master's Crewdinator.
+//! Configured by CREWDINATOR_QUEUE_URL (`http://host:port`), CREWDINATOR_QUEUE_TOKEN and CREWDINATOR_MACHINE. With
+//! CREWDINATOR_QUEUE_ROLE=master (the master team's lead) it also lists, starts and messages the worker teams.
 //! Hand-written JSON-RPC (one message per line) and a plain HTTP/1.1 client: no async runtime, works on Windows.
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
@@ -33,9 +33,9 @@ impl Queue for Http {
 /// Runs the server on stdin/stdout until stdin closes.
 pub fn run() -> i32 {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
-    let queue = Http { url: env("CREWLOOM_QUEUE_URL"), token: env("CREWLOOM_QUEUE_TOKEN") };
-    let machine = env("CREWLOOM_MACHINE");
-    let master = env("CREWLOOM_QUEUE_ROLE") == "master";
+    let queue = Http { url: env("CREWDINATOR_QUEUE_URL"), token: env("CREWDINATOR_QUEUE_TOKEN") };
+    let machine = env("CREWDINATOR_MACHINE");
+    let master = env("CREWDINATOR_QUEUE_ROLE") == "master";
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -65,7 +65,7 @@ pub fn handle(request: &Value, queue: &dyn Queue, machine: &str, master: bool) -
             // Answer with the client's version: the server uses nothing version-specific.
             "protocolVersion": request["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": "crewloom-queue", "version": env!("CARGO_PKG_VERSION") },
+            "serverInfo": { "name": "crewdinator-queue", "version": env!("CARGO_PKG_VERSION") },
         }),
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools(master) }),
@@ -220,7 +220,7 @@ fn call_tool(name: &str, args: &Value, queue: &dyn Queue, machine: &str, master:
 
 /// One HTTP/1.1 request to `base` (`http://host:port`). Returns the status and body.
 fn http(base: &str, token: &str, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, String), String> {
-    let rest = base.trim().strip_prefix("http://").ok_or_else(|| format!("CREWLOOM_QUEUE_URL must start with http:// (got `{base}`)"))?;
+    let rest = base.trim().strip_prefix("http://").ok_or_else(|| format!("CREWDINATOR_QUEUE_URL must start with http:// (got `{base}`)"))?;
     let host = rest.trim_end_matches('/');
     let addr = if host.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok()) { host.to_string() } else { format!("{host}:80") };
     let fail = |e: std::io::Error| format!("could not reach the queue at {base}: {e}");
@@ -275,12 +275,12 @@ fn parse_response(raw: &[u8]) -> Result<(u16, String), String> {
 /// The `claude` flags that add this server to a lead's session, next to its other servers.
 /// `master`: the master team's lead, which also gets the worker-team tools.
 pub fn launch_args(url: &str, token: &str, machine: &str, master: bool) -> Vec<String> {
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "crewloom".into());
-    let config = json!({ "mcpServers": { "crewloom-queue": {
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "crewdinator".into());
+    let config = json!({ "mcpServers": { "crewdinator-queue": {
         "command": exe,
         "args": ["queue-mcp"],
-        "env": { "CREWLOOM_QUEUE_URL": url, "CREWLOOM_QUEUE_TOKEN": token, "CREWLOOM_MACHINE": machine,
-            "CREWLOOM_QUEUE_ROLE": if master { "master" } else { "worker" } },
+        "env": { "CREWDINATOR_QUEUE_URL": url, "CREWDINATOR_QUEUE_TOKEN": token, "CREWDINATOR_MACHINE": machine,
+            "CREWDINATOR_QUEUE_ROLE": if master { "master" } else { "worker" } },
     } } });
     vec!["--mcp-config".into(), config.to_string()]
 }
@@ -417,7 +417,7 @@ mod tests {
         let env = |master| {
             let args = launch_args("http://h:1", "t", "m", master);
             let config: Value = serde_json::from_str(&args[1]).unwrap();
-            config["mcpServers"]["crewloom-queue"]["env"]["CREWLOOM_QUEUE_ROLE"].as_str().unwrap().to_string()
+            config["mcpServers"]["crewdinator-queue"]["env"]["CREWDINATOR_QUEUE_ROLE"].as_str().unwrap().to_string()
         };
         assert_eq!((env(true).as_str(), env(false).as_str()), ("master", "worker"));
     }
