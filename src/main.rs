@@ -625,7 +625,9 @@ fn sidebar(ui: &mut egui::Ui, f: &mut Factory) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if theme::icon_button(ui, theme::icon::ADD, "New team").clicked() {
-                    f.store.teams.push(Team::new(&format!("Team {}", f.store.teams.len() + 1)));
+                    let teams = &mut f.store.teams;
+                    let name = (teams.len() + 1..).map(|n| format!("Team {n}")).find(|n| teams.iter().all(|t| t.name != *n)).unwrap();
+                    teams.push(Team::new(&name));
                     selected = f.store.teams.len() - 1;
                 }
                 if theme::icon_button(ui, theme::icon::IMPORT, "Import team…").clicked()
@@ -908,7 +910,9 @@ fn chat_page(ui: &mut egui::Ui, f: &mut Factory, remotes: Option<&remote::Remote
 fn settings_page(ui: &mut egui::Ui, f: &mut Factory) {
     let mut delete = false;
     let mut export = false;
+    let others: Vec<String> = f.store.teams.iter().enumerate().filter(|(i, _)| *i != f.selected).map(|(_, t)| t.name.clone()).collect();
     let team = &mut f.store.teams[f.selected];
+    let running: Vec<String> = f.running.keys().filter(|(t, _)| *t == team.name).map(|(_, agent)| agent.clone()).collect();
     let none = |_: &mut egui::Ui| {};
     egui::ScrollArea::vertical().id_salt(f.view as u8).auto_shrink(false).show(ui, |ui| {
         ui.set_max_width(ui.available_width().min(760.0));
@@ -919,9 +923,9 @@ fn settings_page(ui: &mut egui::Ui, f: &mut Factory) {
                     delete = ui.add(theme::danger(ui, theme::icon::DELETE, "Delete team")).clicked();
                     export = ui.button("Export…").on_hover_text("Save this team to a JSON file").clicked();
                 });
-                team_editor(ui, team, &models::offered(&team.name, &f.running));
+                team_editor(ui, team, &others, !running.is_empty(), &models::offered(&team.name, &f.running));
                 section(ui, "Git worktrees", |ui| f.workspaces.settings(ui, team, &f.running, &f.sessions));
-                section(ui, "Agents", |ui| members_editor(ui, team));
+                section(ui, "Agents", |ui| members_editor(ui, team, &running));
                 section(ui, "Prompt sent at session start", |ui| prompt_preview(ui, team));
             }
             View::Roles => {
@@ -1390,13 +1394,20 @@ fn section<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) ->
     theme::fold(theme::bold(ui, title)).id_salt(("design_section", title)).default_open(true).show_unindented(ui, add).body_returned
 }
 
-/// `offered`: the models Claude Code is known to offer the team; empty when that is not known.
-fn team_editor(ui: &mut egui::Ui, team: &mut Team, offered: &[models::Model]) {
+/// `others`: the names of the other teams. `offered`: the models Claude Code is known to offer the team; empty when that is
+/// not known.
+fn team_editor(ui: &mut egui::Ui, team: &mut Team, others: &[String], running: bool, offered: &[models::Model]) {
     form(ui, "team", |ui| {
         form_row(ui, "Name", "", |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.add(theme::field(&mut team.name).desired_width(240.0));
+                // The lead's name is made from it, and is not to be that of an agent either.
+                let agents = &team.members;
+                let taken = |name: &str| others.iter().any(|o| o.trim() == name) || agents.iter().any(|m| m.name.trim() == Team::new(name).lead_name());
+                let taken = name_field(ui, egui::Id::new((&team.id, "name")), &mut team.name, running, taken);
                 theme::checkbox(ui, &mut team.enabled, "Send at session start");
+                if taken {
+                    name_taken(ui);
+                }
             });
         });
         form_row(ui, "Directory", "Only sessions started in this folder get the team. Empty: every session.", |ui| {
@@ -1486,7 +1497,7 @@ fn agent_menu(ui: &mut egui::Ui, team: &mut Team, on: Option<&str>, copied: &mut
 
 /// Appends `m`, numbering its name ("Developer 2") if another agent already has it.
 fn add_member(team: &mut Team, mut m: Member) {
-    let taken = |team: &Team, name: &str| team.members.iter().any(|o| o.name == name) || name == team.lead_name();
+    let taken = |team: &Team, name: &str| team.members.iter().any(|o| o.name.trim() == name.trim()) || name.trim() == team.lead_name();
     if taken(team, &m.name) {
         let base = m.name.clone();
         m.name = (2..).map(|n| format!("{base} {n}")).find(|n| !taken(team, n)).unwrap();
@@ -1502,26 +1513,60 @@ fn summary_row(ui: &mut egui::Ui, summary: &mut String, enabled: bool) {
     .on_hover_text("What teammates are told this agent does. The lead and the agent itself get the full prompt.");
 }
 
-/// The row of a card's name, with `buttons` at its right end.
-fn name_row(ui: &mut egui::Ui, name: &mut String, buttons: impl FnOnce(&mut egui::Ui)) {
+/// The name of a team or an agent, which the app and what it started go by: it stays as it is while they run (`running`), and
+/// never becomes one that is `taken`. True while such a one is typed.
+fn name_field(ui: &mut egui::Ui, id: egui::Id, name: &mut String, running: bool, taken: impl Fn(&str) -> bool) -> bool {
+    // What is typed, and the name before: that is the name again while what is typed cannot be, like the "Team 1" there is on
+    // the way to "Team 10".
+    let (mut text, before) = ui.data(|d| d.get_temp::<(String, String)>(id)).unwrap_or_else(|| (name.clone(), name.clone()));
+    let field = ui.add_enabled(!running, theme::field(&mut text).id(id).desired_width(240.0)).on_disabled_hover_text("Stop the team to change this name.");
+    let taken = taken(text.trim());
+    // In the frame that disables it, the field still takes a key.
+    if field.changed() && !running {
+        name.clone_from(if taken || text.trim().is_empty() { &before } else { &text });
+    }
+    if field.has_focus() && !running {
+        ui.data_mut(|d| d.insert_temp(id, (text, before)));
+    } else {
+        ui.data_mut(|d| d.remove::<(String, String)>(id));
+    }
+    taken
+}
+
+fn name_taken(ui: &mut egui::Ui) {
+    ui.colored_label(ui.visuals().error_fg_color, "This name is taken.");
+}
+
+/// The row of a card's name, with `buttons` at its right end. `field` says whether the name is taken.
+fn name_row(ui: &mut egui::Ui, field: impl FnOnce(&mut egui::Ui) -> bool, buttons: impl FnOnce(&mut egui::Ui)) {
     form_row(ui, "Name", "", |ui| {
-        theme::split(ui, |ui| _ = ui.add(theme::field(name).desired_width(240.0)), |ui| {
+        let mut taken = false;
+        theme::split(ui, |ui| taken = field(ui), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             buttons(ui);
         });
+        if taken {
+            name_taken(ui);
+        }
     });
 }
 
-fn members_editor(ui: &mut egui::Ui, team: &mut Team) {
+/// `running`: the names of the team's agents that run.
+fn members_editor(ui: &mut egui::Ui, team: &mut Team, running: &[String]) {
     let mut remove = None;
     let mut swap = None;
     let last = team.members.len().saturating_sub(1);
     let team_roles = team.roles.clone();
     // Team roles named like a built-in one already apply through it.
     let own_roles = || team_roles.iter().map(|r| r.name.trim()).filter(|name| !name.is_empty() && !Role::ALL.iter().any(|b| b.label() == *name));
+    // Also those of agents that were removed while they run.
+    let names: Vec<String> = team.members.iter().map(|m| m.name.clone()).chain([team.lead_name()]).collect();
+    let removed: Vec<&String> = running.iter().filter(|r| !names.contains(r)).collect();
     for (i, m) in team.members.iter_mut().enumerate() {
+        let taken = |name: &str| names.iter().enumerate().any(|(j, n)| j != i && n.trim() == name) || removed.iter().any(|r| *r == name);
+        let running = running.contains(&m.name);
         theme::card(ui).show(ui, |ui| form(ui, ("agent", i), |ui| {
-            name_row(ui, &mut m.name, |ui| {
+            name_row(ui, |ui| name_field(ui, egui::Id::new((&team.id, "agent", i)), &mut m.name, running, taken), |ui| {
                 if theme::icon_button(ui, theme::icon::DELETE, "Remove this agent").clicked() {
                     remove = Some(i);
                 }
@@ -1642,7 +1687,7 @@ fn roles_editor(ui: &mut egui::Ui, team: &mut Team) {
     for (i, r) in team.roles.iter_mut().enumerate() {
         let before = r.name.trim().to_string();
         theme::card(ui).show(ui, |ui| form(ui, ("role", i), |ui| {
-            name_row(ui, &mut r.name, |ui| {
+            name_row(ui, |ui| { ui.add(theme::field(&mut r.name).desired_width(240.0)); false }, |ui| {
                 if theme::icon_button(ui, theme::icon::DELETE, "Delete this role").clicked() {
                     remove = Some(i);
                 }
@@ -1709,7 +1754,7 @@ fn routines_editor(ui: &mut egui::Ui, team: &mut Team) {
     let mut remove = None;
     for (i, r) in team.routines.iter_mut().enumerate() {
         theme::card(ui).show(ui, |ui| form(ui, ("routine", i), |ui| {
-            name_row(ui, &mut r.name, |ui| {
+            name_row(ui, |ui| { ui.add(theme::field(&mut r.name).desired_width(240.0)); false }, |ui| {
                 if theme::icon_button(ui, theme::icon::DELETE, "Remove this routine").clicked() {
                     remove = Some(i);
                 }
@@ -3843,6 +3888,71 @@ mod tests {
             crate::worktree::tests::draw(&context(), 800.0, None, |ui| width = super::bubble_width(ui, text, 680.0));
             assert!(width < 300.0 && height(width) == height(680.0), "{text:?} at {width}");
         }
+    }
+
+    #[test]
+    fn a_name_stays_while_it_is_in_use_and_is_never_that_of_another() {
+        use egui::{Event, Id, Key, Modifiers};
+        let lists = crate::tasks::tests::Lists::new("app-names");
+        let (ctx, mut f) = (context(), app(&lists));
+        f.view = super::View::Design;
+        for (team, name) in f.store.teams.iter_mut().zip(["Team 1", "Team 3"]) {
+            team.name = name.into();
+            team.members = vec![Member::new("Dev", Role::Developer), Member::new("Dev 3", Role::Developer)];
+        }
+        let lead = f.store.teams[0].lead_name();
+        f.running.extend([&lead, "Dev"].map(|name| (("Team 1".to_string(), name.to_string()), crate::runner::Agent::fake(95, name))));
+        // Types in the field `id` of team `i`: "<" is Backspace. Returns the texts there are then.
+        let write = |f: &mut super::Factory, i: usize, id: Id, keys: &str| {
+            f.selected = i;
+            let mut frame = |events| {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 1400.0));
+                let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| super::shell(ui, f, None));
+                let texts: Vec<_> = output.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None }).collect();
+                output.drop_without_applying_deltas();
+                texts
+            };
+            frame(vec![]);
+            ctx.memory_mut(|m| m.request_focus(id));
+            frame(vec![]);
+            for key in keys.chars() {
+                frame(vec![match key {
+                    '<' => Event::Key { key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                    key => Event::Text(key.into()),
+                }]);
+            }
+            frame(vec![])
+        };
+        let ids: Vec<_> = f.store.teams.iter().map(|t| t.id.clone()).collect();
+        let (team, agent) = (|i: usize| Id::new((&ids[i], "name")), |i: usize, j: usize| Id::new((&ids[i], "agent", j)));
+
+        // The team runs, and so does its first agent. The second one was added since.
+        let texts = write(&mut f, 0, team(0), "0");
+        assert!(f.store.teams[0].name == "Team 1" && texts.iter().any(|t| t == "Stop team"), "{texts:?}");
+        write(&mut f, 0, agent(0, 0), "0");
+        write(&mut f, 0, agent(0, 1), "0");
+        assert_eq!(f.store.teams[0].members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Dev", "Dev 30"]);
+
+        // The other team is never "Team 1", and shows it only while it is typed.
+        assert!(write(&mut f, 1, team(1), "<1").iter().any(|t| t == "This name is taken."));
+        assert_eq!(f.store.teams[1].name, "Team 3", "nor half a name when it is left at that");
+        write(&mut f, 1, team(1), "0");
+        assert_eq!(f.store.teams[1].name, "Team 10");
+        write(&mut f, 1, agent(1, 1), "<<");
+        write(&mut f, 1, team(1), "<");
+        assert_eq!((f.store.teams[1].name.as_str(), f.store.teams[1].members[1].name.as_str()), ("Team 10", "Dev 3"));
+        // Nor is it nothing, or one that gives the lead the name of an agent.
+        write(&mut f, 1, team(1), "0<<<<<<<<<");
+        assert_eq!(f.store.teams[1].name, "Team 10");
+        f.store.teams[1].members[0].name = "X-lead".into();
+        assert!(write(&mut f, 1, team(1), "X").iter().any(|t| t == "This name is taken."));
+        // A key pressed as the team starts comes too late.
+        f.store.teams[1].members[0].name = "Dev".into();
+        write(&mut f, 1, team(1), "Y");
+        let name = f.store.teams[1].name.clone();
+        f.running.insert((name.clone(), "Dev".into()), crate::runner::Agent::fake(96, "Dev"));
+        write(&mut f, 1, team(1), "Z");
+        assert_eq!(f.store.teams[1].name, name);
     }
 
     #[test]

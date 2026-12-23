@@ -101,8 +101,8 @@ it has none). Give the lead the work, or pick any other agent in the list to tal
 - **History** lists an agent's past conversations. Click one to read it, and **Reopen** to continue it.
 - **Stop team**, or closing the app, ends every session.
 
-Give the agents of a team different names. The app adds a random suffix to the session names at each launch, so two
-teams can both have a "Developer".
+No two teams have the same name, and no two agents of a team; stop the team to change one. The app adds a random suffix
+to the session names at each launch, so two teams can both have a "Developer".
 
 ### Sessions
 
