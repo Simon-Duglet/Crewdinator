@@ -10,7 +10,7 @@ use crate::team::{Member, Team, is_task, write_atomic};
 use crate::{Running, live, state_color};
 use bevy_egui::egui;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -26,6 +26,8 @@ const WRITE: Duration = Duration::from_secs(600);
 /// How often the workspaces of a running team, and of one that is only displayed, are looked at.
 const LOOK_RUNNING: Duration = Duration::from_secs(5);
 const LOOK_SHOWN: Duration = Duration::from_secs(30);
+
+const NO_DIRECTORY: &str = "the team has no directory";
 
 /// A task, as (id, subject) like a session's completed ones: the id alone may be a later task's. `Book::rename`
 /// follows a subject that is edited.
@@ -54,10 +56,12 @@ pub struct Spot {
 }
 
 /// Who can end a pause.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Help {
-    /// It ends when a teammate is done.
-    Nobody,
+    /// It ends when the task with this id is completed.
+    Task(String),
+    /// It ends when a teammate is done in the worktree they share.
+    Turn,
     /// The lead: the task, or what a teammate left behind, is not in order.
     Lead,
     /// The user: Git or the disk is in the way.
@@ -79,17 +83,17 @@ impl Spot {
 }
 
 /// Whether `m` does the task to check the work of others.
-fn checks(m: &Member, task: &Task) -> bool {
-    crate::presets::verifies(m.role_label()) || linked(task, "reviews").is_some()
+pub fn checks(m: &Member, task: &Task) -> bool {
+    crate::presets::verifies(m.role_label()) || task.linked("reviews").is_some()
 }
 
 /// Where the verdict of a check goes; `of`: the id of the task it is of, if known.
 fn verdict(of: Option<&str>) -> String {
     let on = of.map_or("If you check a task of someone else, record your verdict on that task".into(), |of| format!("Record your verdict on task #{of}"));
-    format!(" {on}, not on your own: TaskUpdate it with metadata {{\"qa\": \"pass\"}} or {{\"qa\": \"fail\"}}.")
+    format!(" {on}, not on your own, with this call: TaskUpdate {{\"taskId\": \"{}\", \"metadata\": {{\"qa\": \"pass\"}}}}, or \"fail\" instead of \"pass\".", of.unwrap_or("<its id>"))
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Workspace {
     /// The task it was made for, then the follow-ups that go on in it.
     tasks: Vec<Key>,
@@ -100,12 +104,15 @@ struct Workspace {
     kind: Kind,
     /// The commit the branch was made at, or the one checked out for a review. Empty until planned.
     commit: String,
+    /// The one that was checked out there last. Nobody made that commit there.
+    #[serde(default)]
+    checkout: String,
     state: State,
     /// It was ready once, so its branch must exist.
     made: bool,
     /// The ids of its tasks that were completed when last seen.
     done: BTreeSet<String>,
-    /// Those that were given the folder and not completed since.
+    /// Those that were given the folder, and since then neither completed nor made to wait again.
     #[serde(default)]
     placed: BTreeSet<String>,
     /// Its tasks were cleared from the list: a new one that looks the same is another task.
@@ -114,13 +121,13 @@ struct Workspace {
     /// None of its tasks is on the team's list.
     #[serde(skip)]
     unlisted: bool,
-    /// One of them is in progress.
+    /// The id of one of them that somebody is at: in progress, and given the folder.
     #[serde(skip)]
-    active: bool,
+    active: Option<String>,
     /// Counts the completions, to tell a look from before the last one.
     #[serde(skip)]
     round: u32,
-    /// A review: nobody worked there since it was put on `commit`.
+    /// Nobody worked there since it was last set up.
     #[serde(skip)]
     fresh: bool,
     /// Since the app started, Git was seen to work there, on the task's branch.
@@ -143,16 +150,31 @@ enum Kind {
     Work {
         /// Empty until planned.
         branch: String,
-        /// The commit to check: the branch's when one of its tasks was last completed.
-        review: Option<String>,
-        /// The ids of the tasks completed since, for which the commit to check is not certain yet.
-        waiting: BTreeSet<String>,
+        /// Where its completed tasks, by id, were finished: what a check of one is of, and what others build on.
+        #[serde(default)]
+        finished: BTreeMap<String, Finished>,
+        /// Where the last one was.
+        #[serde(default)]
+        settled: Option<String>,
         /// The branch's last known commit, for when the branch is gone or not looked at yet.
         last: Option<String>,
         verdicts: Vec<Verdict>,
     },
     /// A checkout on no branch, of the finished work of a task or of what the team folder is at.
     Review { of: Option<Key> },
+}
+
+impl Default for Kind {
+    fn default() -> Self {
+        Kind::Work { branch: String::new(), finished: BTreeMap::new(), settled: None, last: None, verdicts: Vec::new() }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Finished {
+    commit: String,
+    /// Nothing was committed for it: the branch was made there, or a task was finished there last.
+    empty: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -165,9 +187,10 @@ struct Verdict {
     commit: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 enum State {
     /// To be planned, made or moved.
+    #[default]
     Making,
     Ready,
     Failed {
@@ -192,6 +215,8 @@ struct Seen {
     head: Option<String>,
     /// The branch is in what the team folder is at.
     merged: bool,
+    /// Those commits at which its tasks were finished that are.
+    landed: Vec<String>,
     /// None when the folder is gone.
     folder: Option<Folder>,
 }
@@ -212,20 +237,22 @@ enum Job {
     /// Plans, makes or moves the workspace at this path.
     Setup(PathBuf),
     Look,
-    Verdict { path: PathBuf, by: String, pass: bool },
     /// Removes the folder, and the branch too if `branch`.
     Remove { path: PathBuf, branch: bool },
 }
 
 enum Done {
     Planned { repo: PathBuf, prefix: String, branch: String, commit: String, made: bool },
-    Made,
+    /// With what the team folder is at by then.
+    Made(Repo),
     /// The branch it had is gone.
     Gone,
-    Looked { repo: Result<(), String>, seen: Vec<Result<Seen, String>> },
-    At(String),
+    Looked { repo: Repo, seen: Vec<Result<Seen, String>> },
     Removed,
 }
+
+/// The top folder of the team folder's checkout and the commit that is at, or why there can be no worktrees for it.
+type Repo = Result<(PathBuf, String), String>;
 
 /// A job on its thread, with the workspaces as they were when it started.
 struct Busy {
@@ -254,9 +281,9 @@ struct Book {
     /// When the last look started; None = look now.
     #[serde(skip)]
     looked: Option<Instant>,
-    /// Whether worktrees can be made for the team folder, by that folder.
+    /// What the last look said of the team folder, by that folder.
     #[serde(skip)]
-    repo: Option<(String, Result<(), String>)>,
+    repo: Option<(String, Repo)>,
     /// The subjects by task id when the list was last followed, and which list that was.
     #[serde(skip)]
     subjects: (String, HashMap<String, String>),
@@ -273,13 +300,6 @@ pub struct Workspaces {
 
 fn key(task: &Task) -> Key {
     (task.id.clone(), task.subject.clone())
-}
-
-/// The task id an agent put in the task's metadata under `name`.
-fn linked(task: &Task, name: &str) -> Option<String> {
-    let value = &task.metadata[name];
-    let id = value.as_str().map_or_else(|| value.as_u64().map(|n| n.to_string()), |s| Some(s.trim().trim_start_matches('#').into()));
-    id.filter(|id| !id.is_empty())
 }
 
 fn short(commit: &str) -> &str {
@@ -300,8 +320,28 @@ fn free(name: &str, taken: impl Fn(&str) -> bool) -> String {
     std::iter::once(name.to_string()).chain(numbered).find(|n| !taken(n)).expect("endless")
 }
 
+/// Worded without a plural, at the end of a reason: another number is not another reason.
 fn files(n: usize) -> String {
-    format!("{n} uncommitted file{}", if n == 1 { "" } else { "s" })
+    format!("uncommitted files: {n}")
+}
+
+/// Work on another branch that a task builds on.
+struct Built {
+    task: String,
+    commit: String,
+    branch: String,
+}
+
+/// Tells the agent what to bring in before it starts: the work its task builds on, and what the team folder is at if that
+/// is not `made`, where its branch was made. Git knows whether it is there already.
+fn bring(builds: &[Built], head: Option<&str>, made: &str) -> String {
+    let works = builds.iter().map(|b| (format!(" It builds on the work of task #{} (commit {} of branch {}).", b.task, short(&b.commit), b.branch), b.commit.as_str()));
+    let moved = head.filter(|h| *h != made).map(|h| (format!(" The team folder has moved on to commit {}.", short(h)), h));
+    let (what, merges): (String, Vec<String>) = works.chain(moved).map(|(what, commit)| (what, format!("`git merge {commit}`"))).unzip();
+    if merges.is_empty() {
+        return what;
+    }
+    format!("{what} Before you start, run {} here. Git says so if it is there already. Conflicts are yours to resolve.", merges.join(" and "))
 }
 
 impl Workspace {
@@ -333,30 +373,34 @@ impl Workspace {
         Some(clean && last.as_ref().is_none_or(|c| *c == self.commit))
     }
 
-    /// Why the commit to check is not certain, although the work is completed; None also while that is looked up.
-    fn hold(&self) -> Option<String> {
-        let Kind::Work { branch, waiting, .. } = &self.kind else { return None };
-        if waiting.is_empty() {
-            return None;
-        }
-        if self.active {
-            return Some("another task is being worked on in its worktree".into());
-        }
-        // A look from before it was completed may have missed the last commit.
-        match self.seen.as_ref().filter(|_| self.seen_in == self.round)? {
-            Err(e) => Some(format!("Git cannot read its folder: {e}")),
-            Ok(Seen { head: None, .. }) => Some(format!("its branch {branch} is gone")),
-            Ok(Seen { folder: Some(f), .. }) if f.on.as_ref() != Some(branch) => {
-                Some(format!("its folder is on {}, not on {branch}", f.on.as_deref().unwrap_or("no branch")))
-            }
-            Ok(Seen { folder: Some(f), .. }) if f.changes > 0 => Some(files(f.changes)),
-            Ok(_) => None,
-        }
+    /// The ids of its completed tasks for which it is not certain yet at which commit they were finished.
+    fn waiting(&self) -> impl Iterator<Item = &String> {
+        self.done.iter().filter(|id| self.made && self.state != State::TeamFolder && matches!(&self.kind, Kind::Work { finished, .. } if !finished.contains_key(*id)))
     }
 
-    /// Who can end that.
-    fn holds(&self) -> Help {
-        if self.active { Help::Nobody } else { Help::Lead }
+    /// Why the finished work of the task `id` cannot be checked or merged yet.
+    fn unready(&self, id: &str) -> Option<(String, Help)> {
+        self.hold().filter(|_| self.waiting().any(|w| w == id))
+    }
+
+    /// Why that is not certain, and who can end that; None also while it is looked up.
+    fn hold(&self) -> Option<(String, Help)> {
+        let Kind::Work { branch, .. } = &self.kind else { return None };
+        self.waiting().next()?;
+        if let Some(id) = &self.active {
+            return Some((format!("task #{id} is being worked on in its worktree"), Help::Task(id.clone())));
+        }
+        // A look from before it was completed may have missed the last commit.
+        let why = match self.seen.as_ref().filter(|_| self.seen_in == self.round)? {
+            Err(e) => format!("Git cannot read its folder: {e}"),
+            Ok(Seen { head: None, .. }) => format!("its branch {branch} is gone"),
+            Ok(Seen { folder: Some(f), .. }) if f.on.as_ref() != Some(branch) => {
+                format!("its folder is on {}, not on {branch}", f.on.as_deref().unwrap_or("no branch"))
+            }
+            Ok(Seen { folder: Some(f), .. }) if f.changes > 0 => files(f.changes),
+            Ok(_) => return None,
+        };
+        Some((why, Help::Lead))
     }
 
     /// Whether it has neither a folder nor a branch, as far as known.
@@ -364,15 +408,19 @@ impl Workspace {
         matches!(&self.seen, Some(Ok(Seen { head: None, folder: None, .. })))
     }
 
-    /// What the agent of `task` is told about the folder it is started in. `branch`: that of the work it checks.
-    fn note(&self, task: &Task, cwd: &str, branch: Option<&str>) -> String {
+    fn finished(&self, id: &str) -> Option<&Finished> {
+        if let Kind::Work { finished, .. } = &self.kind { finished.get(id) } else { None }
+    }
+
+    /// What the agent of `task` is told about the folder it is started in. `work`: where the work it checks was done;
+    /// `builds`: what it builds on; `head`: what the team folder is at.
+    fn note(&self, task: &Task, cwd: &str, work: Option<&Self>, builds: &[Built], head: Option<&str>) -> String {
         let id = &task.id;
         let verdict = |of: &Option<Key>| verdict(of.as_ref().map(|(of, _)| of.as_str()));
         match (&self.kind, &self.state) {
             (Kind::Work { .. }, State::TeamFolder) => {
-                let earlier = self.earlier().map_or(String::new(), |(branch, last)| {
-                    format!(" Earlier work on it was committed on branch {branch}, last at {}, and may not be in this folder: do not do it again, have it merged first.", short(last))
-                });
+                let earlier = self.earlier().into_iter().chain(builds.iter().map(|b| (b.branch.as_str(), b.commit.as_str())));
+                let earlier: String = earlier.map(|(branch, last)| format!(" Work that it goes on with is on branch {branch}, last at {}, and may not be in this folder: do not do it again, have it merged first.", short(last))).collect();
                 format!("The user chose to have task #{id} done in the team folder itself, {cwd}, without a worktree of its own. Others may work there too.{earlier}")
             }
             (Kind::Review { of }, State::TeamFolder) => {
@@ -382,17 +430,21 @@ impl Workspace {
                 let first = &self.tasks[0].0;
                 let shared = if first == id { String::new() } else { format!(" It is the one of task #{first}, which this one follows.") };
                 format!(
-                    "Task #{id} has its own Git worktree: this session's folder, {cwd}, on branch {branch}, made at commit {}.{shared} Work and commit only there, on that branch, and name the branch when you report.",
-                    short(&self.commit)
+                    "Task #{id} has its own Git worktree: this session's folder, {cwd}, on branch {branch}, made at commit {}.{shared} Work and commit only there, on that branch, and name the branch when you report.{}",
+                    short(&self.commit),
+                    bring(builds, head, &self.commit)
                 )
             }
             (Kind::Review { of }, _) => {
-                let what = match of {
-                    Some((of, _)) => format!("the finished work of task #{of}{}", branch.map_or(String::new(), |b| format!(" (branch {b})"))),
-                    None => "what the team folder was at".into(),
+                let what = match (of, work.map(|w| &w.kind)) {
+                    (Some((of, _)), Some(Kind::Work { branch, .. })) => format!("the finished work of task #{of} (branch {branch})"),
+                    (Some((of, _)), _) => format!("the finished work of task #{of}"),
+                    (None, _) => "what the team folder was at".into(),
                 };
+                let empty = of.as_ref().zip(work).and_then(|((of, _), work)| work.finished(of)).is_some_and(|f| f.empty);
+                let empty = if empty { " Nothing new was committed for it: if the task was to change files, that is a failure." } else { "" };
                 format!(
-                    "For task #{id}, this session's folder, {cwd}, is a checkout of commit {}, {what}. It is on no branch: check that revision and do not commit there.{}",
+                    "For task #{id}, this session's folder, {cwd}, is a checkout of commit {}, {what}.{empty} It is on no branch: check that revision and do not commit there. What other tasks change at the same time is not in it, and that is no failure of this one.{}",
                     self.commit,
                     verdict(of)
                 )
@@ -501,139 +553,126 @@ impl Book {
         }
     }
 
-    /// `Workspaces::place` for the member `m`.
-    fn place(&mut self, team: &Team, m: &Member, task: &Task, list: &List) -> Place {
+    /// `Workspaces::place` for the member `m`; Err when it has to wait.
+    fn place(&mut self, team: &Team, m: &Member, task: &Task, list: &List) -> Result<Place, Place> {
         if let Some(why) = &self.lost {
-            return Place::Paused { why: why.clone(), help: Help::User };
+            return Err(Place::Paused { why: why.clone(), help: Help::User });
         }
         // Handed to a member who does the other kind of job before anything was done: that takes the other kind.
+        // So does one that was said only later to follow a task that has another.
         let review = checks(m, task);
-        let other = self.find(task).filter(|i| matches!(self.workspaces[*i].kind, Kind::Review { .. }) != review);
+        let elsewhere = |w: &Workspace| matches!(w.kind, Kind::Review { .. }) != review || !review && self.followed(task, list).is_some_and(|f| f.path != w.path);
+        let other = self.find(task).filter(|i| elsewhere(&self.workspaces[*i]));
         if let Some(w) = other.filter(|_| task.status == "pending").map(|i| &mut self.workspaces[i]) {
             match w.unused() {
-                None => return Place::Preparing,
+                None => return Err(Place::Preparing),
                 Some(true) => w.keep_tasks(|id| id != task.id),
                 Some(false) => {}
             }
         }
-        let i = match self.find(task) {
-            Some(i) => i,
-            None if !team.worktrees => return Place::Off,
-            None => match self.assign(review, task, list) {
-                Ok(i) => i,
-                Err(place) => return place,
-            },
+        let found = self.find(task);
+        if found.is_none() && !team.worktrees {
+            return Ok(Place::Off);
+        }
+        // Not one that was completed, or had to wait, since it was given the folder: that starts again.
+        let under_way = task.in_progress() && found.is_some_and(|i| self.workspaces[i].placed.contains(&task.id));
+        let builds = match self.builds_on(task, list) {
+            _ if review => Vec::new(),
+            Err(place) if !under_way => return Err(place),
+            builds => builds.unwrap_or_default(),
         };
-        // Not one that was completed since it was given the folder: that starts again.
-        let under_way = task.in_progress() && self.workspaces[i].placed.contains(&task.id);
-        if !under_way && let Err(place) = self.aim(i, task, list) {
-            return place;
+        let i = match found {
+            Some(i) => i,
+            None => self.assign(review, task, list)?,
+        };
+        // A check is of the latest finished work, also when it was left open while that was done again. One of what the
+        // team folder was at keeps what it looks at until it is done.
+        let fixed = under_way && !matches!(self.workspaces[i].kind, Kind::Review { of: Some(_) });
+        if !fixed {
+            self.aim(i, task, list)?;
         }
         // A check goes where the work is.
         let moved = self.work(&self.workspaces[i]).is_some_and(|w| w.state == State::TeamFolder);
-        if moved && !under_way && self.workspaces[i].state != State::TeamFolder {
+        if moved && self.workspaces[i].state != State::TeamFolder {
             self.workspaces[i].state = State::TeamFolder;
             let _ = self.save();
         }
         let w = &self.workspaces[i];
         match &w.state {
             State::TeamFolder => {
-                return Place::Ready(Spot::team_folder(team, w.note(task, &team.working_dir(), None)));
+                return Ok(Place::Ready(Spot::team_folder(team, w.note(task, &team.working_dir(), None, &builds, None))));
             }
-            State::Failed { why, .. } => return Place::Paused { why: format!("Its worktree is not set up: {why}"), help: Help::User },
+            State::Failed { why, .. } => return Err(Place::Paused { why: format!("Its worktree is not set up: {why}"), help: Help::User }),
             State::Making | State::Ready => {}
         }
-        // One member at a time: the one who was given the folder, else the one who is at work.
-        let waits = |t: &Task| t.blocked_by.iter().any(|b| list.tasks.iter().any(|o| o.id == *b && !o.done()));
-        let there = |t: &&Task| w.has(t) && !t.done() && t.owner.is_some() && (t.in_progress() || (w.placed.contains(&t.id) && !waits(t)));
+        // One member at a time: the one who was given the folder, else the one who is at work. Not one whose task waits for
+        // another: that may be this one.
+        let there = |t: &&Task| w.has(t) && !t.done() && t.owner.is_some() && !t.waits(&list.tasks) && (t.in_progress() || w.placed.contains(&t.id));
         let first = list.tasks.iter().filter(there).min_by_key(|t| (!w.placed.contains(&t.id), !t.in_progress()));
         if let Some(Task { id, owner: Some(owner), .. }) = first.filter(|t| t.id != task.id && t.owner.as_ref() != Some(&m.name)) {
-            return Place::Paused { why: format!("{owner} is on task #{id} in the same worktree, so this one waits until that is completed."), help: Help::Nobody };
+            return Err(Place::Paused { why: format!("{owner} is on task #{id} in the same worktree, so this one waits until that is completed."), help: Help::Turn });
         }
         if self.pending(&w.path) {
-            return Place::Preparing;
+            return Err(Place::Preparing);
         }
         // What was finished there is committed first, or it gets mixed up with this one. When Git cannot say, setting it
         // up tells why.
-        if let Kind::Work { waiting, .. } = &w.kind
-            && let Some(id) = waiting.first().filter(|_| !task.in_progress())
+        if let Some(id) = w.waiting().next().filter(|_| !task.in_progress())
             && matches!(&w.seen, None | Some(Ok(Seen { head: Some(_), .. })))
         {
-            return w.hold().map_or(Place::Preparing, |why| Place::Paused { why: format!("Task #{id}, done in the same worktree, cannot be checked yet: {why}."), help: w.holds() });
+            return Err(w.hold().map_or(Place::Preparing, |(why, help)| Place::Paused { why: format!("Task #{id}, done in the same worktree, cannot be checked yet: {why}."), help }));
         }
-        let mut setup = w.state == State::Making || !w.sound || !w.cwd().is_dir();
+        let mut setup = w.state == State::Making || !w.sound || !w.cwd().is_dir() || !under_way && !w.fresh;
         let mut commit = w.commit.clone();
-        // A check that starts, or starts again, is of the latest finished work. One under way keeps what it looks at.
+        let head = self.repo.as_ref().and_then(|(_, repo)| repo.as_ref().ok()).filter(|(top, _)| *top == w.repo).map(|(_, head)| head.as_str());
         if let Kind::Review { of } = &w.kind
-            && !under_way
+            && !fixed
         {
             commit = match of {
-                Some(of) => match self.commit_of(of, list) {
-                    Ok(commit) => commit,
-                    Err(place) => return place,
-                },
-                // Planned again: the team folder may have moved on.
-                None if !w.fresh && w.state == State::Ready => String::new(),
+                Some(of) => self.commit_of(of, list)?,
+                // Planned again once the team folder has moved on.
+                None if w.state == State::Ready && head.is_some_and(|h| *h != w.commit) => String::new(),
                 None => commit,
             };
-            setup |= !w.fresh || commit != w.commit;
+            setup |= commit != w.commit;
         }
         if !setup {
             let cwd = w.cwd().display().to_string();
-            let branch = self.work(w).and_then(|w| if let Kind::Work { branch, .. } = &w.kind { Some(branch.as_str()) } else { None });
-            let spot = Spot { note: w.note(task, &cwd, branch), name: w.name(), cwd };
-            if self.workspaces[i].placed.insert(task.id.clone()) {
+            let spot = Spot { note: w.note(task, &cwd, self.work(w), &builds, head), name: w.name(), cwd };
+            // Without an owner it is nobody's yet: `follow` would take it out again.
+            if task.owner.is_some() && self.workspaces[i].placed.insert(task.id.clone()) {
                 let _ = self.save();
             }
-            return Place::Ready(spot);
+            return Ok(Place::Ready(spot));
         }
         let path = w.path.clone();
         let w = &mut self.workspaces[i];
         (w.commit, w.state) = (commit, State::Making);
         // On record first, so that what a crash leaves behind is known to be ours.
-        if let Err(why) = self.save() {
-            return Place::Paused { why, help: Help::User };
-        }
+        self.save().map_err(|why| Place::Paused { why, help: Help::User })?;
         self.queue.push_back(Job::Setup(path));
-        Place::Preparing
+        Err(Place::Preparing)
     }
 
     /// Finds or adds the workspace for a task that has none yet; Err when it has to wait.
     fn assign(&mut self, review: bool, task: &Task, list: &List) -> Result<usize, Place> {
-        let earlier = linked(task, "follows").and_then(|id| self.by_id(&id, list));
-        let mut new = Workspace {
-            tasks: vec![key(task)],
-            path: PathBuf::new(),
-            repo: PathBuf::new(),
-            prefix: String::new(),
-            kind: Kind::Work { branch: String::new(), review: None, waiting: BTreeSet::new(), last: None, verdicts: Vec::new() },
-            commit: String::new(),
-            state: State::Making,
-            made: false,
-            done: BTreeSet::new(),
-            placed: BTreeSet::new(),
-            cleared: false,
-            unlisted: false,
-            active: false,
-            round: 0,
-            fresh: false,
-            sound: false,
-            seen: None,
-            seen_in: 0,
-            refused: None,
-        };
+        let mut new = Workspace { tasks: vec![key(task)], ..Workspace::default() };
         // Not independent work: it goes on where the earlier task was done, also when what it names is that task's check.
-        let mut joins = earlier.and_then(|w| self.work(w));
+        let mut joins = self.followed(task, list);
         if review {
-            let of = self.target(task, list)?;
-            joins = earlier.filter(|w| matches!(&w.kind, Kind::Review { of: o } if of.is_none() || *o == of));
+            let (of, here) = self.target(task, list)?;
+            let earlier = task.linked("follows").and_then(|id| self.by_id(&id, list));
+            joins = earlier.filter(|w| (w.state == State::TeamFolder) == here && matches!(&w.kind, Kind::Review { of: o } if of.is_none() || *o == of));
             if let Some(of) = &of
                 && let Some(work) = self.find_key(of)
             {
-                if work.state != State::TeamFolder {
+                if !here {
                     new.commit = self.commit_of(of, list)?;
                 }
                 (new.repo, new.prefix) = (work.repo.clone(), work.prefix.clone());
+            }
+            if here {
+                new.state = State::TeamFolder;
             }
             new.kind = Kind::Review { of };
         }
@@ -658,75 +697,205 @@ impl Book {
         list.tasks.iter().find(|t| t.id == id).and_then(|t| self.find(t)).map(|i| &self.workspaces[i])
     }
 
-    /// The id of the task that the check `task` is of: the one it names, or else the one piece of work that it follows
-    /// or waits for.
-    fn named(&self, task: &Task, list: &List) -> Option<String> {
-        let work = |id: &&String| self.by_id(id, list).is_some_and(|w| matches!(w.kind, Kind::Work { .. }));
-        linked(task, "reviews").or_else(|| linked(task, "follows").filter(|id| work(&id))).or_else(|| {
-            let mut works = task.blocked_by.iter().filter(work);
-            works.next().filter(|_| works.next().is_none()).cloned()
-        })
+    /// Where the work was done that `task` says it follows, also when what it names is the check of that.
+    fn followed(&self, task: &Task, list: &List) -> Option<&Workspace> {
+        self.by_id(&task.linked("follows")?, list).and_then(|w| self.work(w))
     }
 
-    /// The work that the check `task` is of; None = what the team folder is at, for one that names none. Never that
-    /// instead of work that is not found: it would pass or fail code without the work.
-    fn target(&self, task: &Task, list: &List) -> Result<Option<Key>, Place> {
+    /// The work that the task with that id on the list is, or is the check of. None when it has no worktree, unless it is a
+    /// check that names its work: somebody did that in another way.
+    fn piece(&self, id: &str, list: &List) -> Option<Key> {
+        let on_list = |id: &str| list.tasks.iter().find(|t| t.id == id);
+        let work = |task: &Task| {
+            self.find(task).map(|i| match &self.workspaces[i].kind {
+                Kind::Work { .. } => Some(key(task)),
+                Kind::Review { of } => of.clone(),
+            })
+        };
+        let task = on_list(id)?;
+        work(task).unwrap_or_else(|| on_list(&task.linked("reviews")?).and_then(|of| work(of).unwrap_or_else(|| Some(key(of)))))
+    }
+
+    /// The pieces of work that `task` waits for.
+    fn pieces(&self, task: &Task, list: &List) -> BTreeSet<Key> {
+        task.blocked_by.iter().filter_map(|id| self.piece(id, list)).collect()
+    }
+
+    /// The ids of the tasks that the check `task` is of: the one it names, or else the one it follows, or else the pieces
+    /// of work it waits for.
+    fn named(&self, task: &Task, list: &List) -> Vec<String> {
+        let one = task.linked("reviews").or_else(|| Some(self.piece(&task.linked("follows")?, list)?.0));
+        one.map_or_else(|| self.pieces(task, list).into_iter().map(|(id, _)| id).collect(), |id| vec![id])
+    }
+
+    /// What the check `task` is of, None = what the team folder is at, and whether it is done in the team folder itself,
+    /// where the work may not be committed. Never that instead of work that is not found: it would pass or fail code
+    /// without the work.
+    fn target(&self, task: &Task, list: &List) -> Result<(Option<Key>, bool), Place> {
         let unknown = |id: &str| Place::Paused {
-            why: format!("There is no worktree with the work of task #{id}, which task #{} is to check. Set its metadata `reviews` to the id of one task that was done in a worktree, or to null to check what the team folder is at.", task.id),
+            why: format!("There is no worktree with the work of task #{id}, which it is to check. Set the metadata `reviews` of the check to the id of one task that is on the list, or to null to check what the team folder is at."),
             help: Help::Lead,
         };
-        let Some(id) = self.named(task, list) else {
-            // There was a task with that id, but under another subject.
-            let other = |id: &&String| self.by_id(id, list).is_none() && self.workspaces.iter().any(|w| !w.cleared && w.tasks.iter().any(|(i, _)| i == *id));
-            return linked(task, "follows").iter().chain(&task.blocked_by).find(other).map_or(Ok(None), |id| Err(unknown(id)));
+        // There was a task with that id, but under another subject.
+        let other = |id: &str| self.by_id(id, list).is_none() && self.workspaces.iter().any(|w| !w.cleared && w.tasks.iter().any(|(i, _)| i == id));
+        let on_list = |id: &str| list.tasks.iter().find(|t| t.id == id);
+        let named = self.named(task, list);
+        let id = match &named[..] {
+            [id] => id,
+            [] => {
+                let mut here = Vec::new();
+                for id in task.linked("follows").iter().chain(&task.blocked_by) {
+                    if other(id) {
+                        return Err(unknown(id));
+                    }
+                    let Some(before) = on_list(id).filter(|t| self.find(t).is_none()) else { continue };
+                    if !before.done() {
+                        return Err(not_completed(id));
+                    }
+                    here.push(key(before));
+                }
+                return Ok((here.first().filter(|_| here.len() == 1).cloned(), !here.is_empty()));
+            }
+            _ => {
+                let missing = self.pieces(task, list).iter().filter_map(|of| self.missing(of, list).transpose()).collect::<Result<Vec<_>, _>>()?;
+                if missing.is_empty() {
+                    return Ok((None, false));
+                }
+                return Err(Place::Paused {
+                    why: format!("A check of several tasks is of what the team folder is at, and that does not have all of their work yet. Missing: {}. Once a task has passed a check of its own, if it gets one, merge its branch into the team folder. If its changes are there in another way, such as a squash, set its metadata to {{\"merged\": \"<the commit it was finished at>\"}}. To check one task only, set `reviews`.", missing.join(", ")),
+                    help: Help::Lead,
+                });
+            }
         };
-        let Some(checked) = list.tasks.iter().find(|t| t.id == id) else { return Err(unknown(&id)) };
+        let Some(checked) = on_list(id) else { return Err(unknown(id)) };
         if !checked.done() {
-            return Err(not_completed(&id));
+            return Err(not_completed(id));
         }
-        let of = match self.find(checked).map(|i| &self.workspaces[i].kind) {
-            Some(Kind::Work { .. }) => Some(key(checked)),
+        let of = match self.find(checked).map(|i| &self.workspaces[i]) {
+            None if other(id) => return Err(unknown(id)),
+            // Done without a worktree.
+            None => return Ok((Some(key(checked)), true)),
             // A check of a check is of the same work.
-            Some(Kind::Review { of }) => of.clone(),
-            None => return Err(unknown(&id)),
+            Some(Workspace { kind: Kind::Review { of }, state, .. }) if of.is_none() || *state == State::TeamFolder => return Ok((of.clone(), *state == State::TeamFolder)),
+            Some(Workspace { kind: Kind::Review { of: Some(of) }, .. }) => of.clone(),
+            Some(_) => key(checked),
         };
-        match of {
-            Some(of) if !self.find_key(&of).is_some_and(|w| matches!(w.kind, Kind::Work { .. })) => Err(unknown(&of.0)),
-            of => Ok(of),
+        match self.find_key(&of) {
+            Some(Workspace { kind: Kind::Work { .. }, state, .. }) => Ok((Some(of), *state == State::TeamFolder)),
+            _ => Err(unknown(&of.0)),
         }
     }
 
     /// Has the check in workspace `i` be of what `task` names by now: the lead can add that after creating the task.
     fn aim(&mut self, i: usize, task: &Task, list: &List) -> Result<(), Place> {
         let Kind::Review { of } = &self.workspaces[i].kind else { return Ok(()) };
-        if self.named(task, list).is_none_or(|id| of.as_ref().is_some_and(|(of, _)| *of == id)) {
+        if let Some(of) = of
+            && matches!(&self.named(task, list)[..], [id] if *id == of.0)
+        {
+            return if list.tasks.iter().any(|t| is_task(of, t) && !t.done()) { Err(not_completed(&of.0)) } else { Ok(()) };
+        }
+        // What it waited for may not be on the list any more.
+        if of.is_some() && self.named(task, list).is_empty() && !task.blocked_by.iter().any(|id| list.tasks.iter().any(|t| t.id == *id)) {
             return Ok(());
         }
-        let target = self.target(task, list)?;
-        if target == *of {
+        let (target, here) = self.target(task, list)?;
+        let was_here = self.workspaces[i].state == State::TeamFolder;
+        if target == *of && (was_here || !here) {
             return Ok(());
         }
         let place = target.as_ref().and_then(|of| self.find_key(of)).map(|w| (w.repo.clone(), w.prefix.clone()));
         let w = &mut self.workspaces[i];
         (w.kind, w.fresh) = (Kind::Review { of: target }, false);
+        if here {
+            w.state = State::TeamFolder;
+        } else if was_here {
+            w.state = State::Making;
+            w.commit.clear();
+        }
         if let Some(place) = place {
             (w.repo, w.prefix) = place;
         }
         self.save().map_err(|why| Place::Paused { why, help: Help::User })
     }
 
-    /// The commit to check of the finished task `of`; Err when it has to wait.
+    /// The workspace in which the task `of` is done on a branch of its own, and that branch.
+    fn branch_of(&self, of: &Key) -> Option<(&Workspace, &str)> {
+        let w = self.find_key(of).filter(|w| w.state != State::TeamFolder)?;
+        if let Kind::Work { branch, .. } = &w.kind { Some((w, branch)) } else { None }
+    }
+
+    /// The finished work on other branches that `task` builds on, as it waited for it. Err while one of those tasks has no
+    /// finished commit, or that failed its last check.
+    fn builds_on(&self, task: &Task, list: &List) -> Result<Vec<Built>, Place> {
+        // A check of several, or what was done without a worktree, stands for what it waited for itself.
+        let before = |id: &String| list.tasks.iter().find(|t| t.id == *id).filter(|_| self.piece(id, list).is_none()).map_or(Vec::new(), |t| t.blocked_by.clone());
+        let ids: BTreeSet<String> = task.blocked_by.iter().flat_map(|id| before(id).into_iter().chain([id.clone()])).collect();
+        let works: BTreeSet<Key> = ids.iter().filter_map(|id| self.piece(id, list)).filter(|of| !is_task(of, task)).collect();
+        if let Some(open) = list.tasks.iter().find(|t| !t.done() && t.id != task.id && (ids.contains(&t.id) || works.contains(&key(t)))) {
+            return Err(not_completed(&open.id));
+        }
+        let own = self.find(task).map(|i| &self.workspaces[i]).or_else(|| self.followed(task, list));
+        let mut builds = Vec::new();
+        for of in works {
+            // What was done in the team folder is in every branch, or cannot be brought in.
+            let Some((w, branch)) = self.branch_of(&of) else { continue };
+            let commit = self.commit_of(&of, list)?;
+            let Kind::Work { verdicts, .. } = &w.kind else { continue };
+            if verdicts.iter().rfind(|v| v.task == of.0 && v.commit == commit).is_some_and(|v| !v.pass) {
+                // The one who checked it reports that, so the lead is told only when nothing comes of it.
+                return Err(Place::Paused { why: format!("The work of task #{}, which it builds on, failed its check: reopen it.", of.0), help: Help::Task(of.0) });
+            }
+            if own.is_none_or(|o| o.path != w.path) {
+                builds.push(Built { task: of.0, commit, branch: branch.into() });
+            }
+        }
+        Ok(builds)
+    }
+
+    /// The finished work `of`, one of several that are checked together, if it is not in what the team folder is at.
+    fn missing(&self, of: &Key, list: &List) -> Result<Option<String>, Place> {
+        let Some((w, branch)) = self.branch_of(of) else { return Ok(None) };
+        let commit = self.commit_of(of, list)?;
+        // Git does not show it when the changes were brought over in another way than a merge.
+        let said = list.tasks.iter().find(|t| is_task(of, t)).and_then(|t| t.linked("merged"));
+        let landed = match &w.seen {
+            _ if said.as_ref().is_some_and(|c| c.len() >= 7 && commit.starts_with(c.as_str())) => true,
+            None => return Err(Place::Preparing),
+            Some(seen) => seen.as_ref().is_ok_and(|s| s.landed.contains(&commit)),
+        };
+        let but = said.map_or(String::new(), |said| format!(", not at {said}"));
+        Ok((!landed).then(|| format!("task #{} (branch {branch}, finished at {}{but})", of.0, short(&commit))))
+    }
+
+    /// The commit at which the task `of` was finished; Err when it has to wait.
     fn commit_of(&self, of: &Key, list: &List) -> Result<String, Place> {
         let id = &of.0;
         if list.tasks.iter().any(|t| is_task(of, t) && !t.done()) {
             return Err(not_completed(id));
         }
-        let paused = |why: &str, help| Place::Paused { why: format!("There is no commit of task #{id} to check: {why}."), help };
-        let Some(w @ Workspace { kind: Kind::Work { review, waiting, .. }, .. }) = self.find_key(of) else { return Err(paused("its worktree is not on record", Help::Lead)) };
-        if !waiting.is_empty() || self.pending(&w.path) {
-            return Err(w.hold().map_or(Place::Preparing, |why| paused(&why, w.holds())));
+        let paused = |why: &str, help| Place::Paused { why: format!("There is no finished commit of task #{id}: {why}."), help };
+        let Some(w) = self.find_key(of) else { return Err(paused("its worktree is not on record", Help::Lead)) };
+        match w.finished(id) {
+            Some(f) => Ok(f.commit.clone()),
+            None if !w.made && !self.pending(&w.path) => Err(paused("its worktree was never set up", Help::Lead)),
+            None => Err(w.hold().map_or(Place::Preparing, |(why, help)| paused(&why, help))),
         }
-        review.clone().ok_or_else(|| paused("none was recorded when it was completed", Help::Lead))
+    }
+
+    /// The finished work of the task with that id, and the commit of it, that an agent in `cwd` has there to check.
+    // shortcut: when that task is done again during a check of several, the verdict counts for the new commit; note the
+    // commits with the checkout if that turns out to matter.
+    fn checked(&self, cwd: &str, id: &str, list: &List) -> Option<(Key, String)> {
+        let w = self.workspaces.iter().find(|w| !w.cleared && Path::new(cwd).starts_with(&w.path))?;
+        match &w.kind {
+            Kind::Review { of: Some(of) } if of.0 == id => Some((of.clone(), w.commit.clone())),
+            Kind::Review { of: None } => {
+                let of = list.tasks.iter().filter(|t| w.has(t)).flat_map(|t| self.pieces(t, list)).find(|of| of.0 == id)?;
+                let commit = self.find_key(&of)?.finished(id)?.commit.clone();
+                Some((of, commit))
+            }
+            _ => None,
+        }
     }
 
     /// Follows tasks whose subject was edited: as long as a list lasts, an id is the same task. True if there were any.
@@ -754,29 +923,24 @@ impl Book {
         for w in &mut self.workspaces {
             let tasks: Vec<&Task> = list.tasks.iter().filter(|t| w.has(t)).collect();
             w.unlisted = tasks.is_empty();
-            w.active = tasks.iter().any(|t| t.in_progress());
-            for task in tasks {
+            for task in &tasks {
                 w.fresh &= task.status == "pending" || !w.placed.contains(&task.id);
-                if task.done() || task.owner.is_none() {
+                // What it waits for is done again, so it is started anew after that. Until then it holds up nothing.
+                if task.done() || task.owner.is_none() || task.waits(&list.tasks) {
                     changed |= w.placed.remove(&task.id);
                 }
                 let new = if task.done() { w.done.insert(task.id.clone()) } else { w.done.remove(&task.id) };
-                if let Kind::Work { waiting, .. } = &mut w.kind
+                if let Kind::Work { finished, .. } = &mut w.kind
                     && new
-                    && w.made
-                    && w.state != State::TeamFolder
                 {
-                    if task.done() {
-                        waiting.insert(task.id.clone());
-                    } else {
-                        // Reopened: there will be another commit to check.
-                        waiting.remove(&task.id);
-                    }
+                    // Reopened, it will be finished at another commit.
+                    finished.remove(&task.id);
                     w.round += u32::from(task.done());
                     self.looked = None;
                 }
                 changed |= new;
             }
+            w.active = tasks.iter().find(|t| t.in_progress() && w.placed.contains(&t.id)).map(|t| t.id.clone());
         }
         changed
     }
@@ -830,10 +994,13 @@ impl Book {
                 }
             }
             Job::Setup(path) => {
+                if let Ok(Done::Made(repo)) = &result {
+                    self.repo = Some((dir, repo.clone()));
+                }
                 let Some(before) = was.into_iter().find(|w| w.path == path) else { return };
                 let Some(w) = self.at(&path).filter(|w| w.state == State::Making && w.commit == before.commit) else { return };
                 let failed = |why: String, gone| State::Failed { why, gone };
-                let mut planned = false;
+                let planned = matches!(result, Ok(Done::Planned { .. }));
                 match result {
                     Ok(Done::Planned { repo, prefix, branch: name, commit, made }) => {
                         (w.repo, w.prefix, w.commit) = (repo, prefix, commit);
@@ -841,21 +1008,15 @@ impl Book {
                         if let Kind::Work { branch, .. } = &mut w.kind {
                             *branch = name;
                         }
-                        planned = true;
                     }
-                    Ok(Done::Made) => {
+                    Ok(Done::Made(_)) => {
                         (w.state, w.made, w.fresh, w.sound) = (State::Ready, true, true, true);
-                        // Completed before there was a branch to take the commit of.
-                        if let Kind::Work { review: None, waiting, .. } = &mut w.kind
-                            && !w.done.is_empty()
-                        {
-                            waiting.clone_from(&w.done);
-                            w.round += 1;
-                        }
+                        w.checkout.clone_from(&w.commit);
+                        w.round += 1;
                     }
                     Ok(Done::Gone) => {
-                        let Kind::Work { branch, review, .. } = &w.kind else { return };
-                        let last = review.as_ref().map_or(String::new(), |c| format!(" Its last finished commit was {}.", short(c)));
+                        let Kind::Work { branch, last, .. } = &w.kind else { return };
+                        let last = last.as_ref().map_or(String::new(), |c| format!(" Its last commit was {}.", short(c)));
                         w.state = failed(format!("Its branch {branch} is gone.{last} Try again makes a new one at the team folder's current commit, unless that branch is back by then."), true);
                     }
                     Ok(_) => return,
@@ -867,15 +1028,6 @@ impl Book {
                     Ok(()) if planned => self.queue.push_front(Job::Setup(path)),
                     Err(why) if planned => self.at(&path).into_iter().for_each(|w| w.state = State::Failed { why: why.clone(), gone: false }),
                     _ => {}
-                }
-            }
-            Job::Verdict { path, by, pass } => {
-                let Some(Kind::Review { of: Some(of) }) = self.at(&path).map(|w| w.kind.clone()) else { return };
-                let Some(Kind::Work { verdicts, .. }) = self.workspaces.iter_mut().find(|w| !w.cleared && w.tasks.contains(&of)).map(|w| &mut w.kind) else { return };
-                if let Ok(Done::At(commit)) = result {
-                    verdicts.retain(|v| v.task != of.0 || v.by != by);
-                    verdicts.push(Verdict { task: of.0, by, pass, commit });
-                    let _ = self.save();
                 }
             }
             Job::Remove { path, .. } => {
@@ -890,39 +1042,41 @@ impl Book {
     /// Takes a look at a workspace, as it `was` when the look started.
     fn look_at(&mut self, was: &Workspace, seen: Result<Seen, String>) {
         let Some(w) = self.at(&was.path) else { return };
-        let (mut settled, mut moved) = (false, false);
+        let waits = w.waiting().next().is_some();
+        let (mut certain, mut moved) = (false, false);
         w.sound = match (&mut w.kind, &seen) {
             (_, Err(_)) => false,
             (Kind::Review { .. }, Ok(_)) => true,
             (Kind::Work { .. }, Ok(Seen { head: None, .. })) => false,
-            (Kind::Work { branch, waiting, last, .. }, Ok(Seen { head: Some(head), folder, .. })) => {
+            (Kind::Work { branch, last, .. }, Ok(Seen { head: Some(head), folder, .. })) => {
                 moved = w.made && last.as_ref() != Some(head);
                 if moved {
                     *last = Some(head.clone());
                 }
                 // Else there was a commit in the middle of the look: the next one tells.
-                settled = !waiting.is_empty() && was.round == w.round && folder.as_ref().is_none_or(|f| f.head == *head);
+                certain = waits && was.round == w.round && folder.as_ref().is_none_or(|f| f.head == *head);
                 folder.as_ref().is_none_or(|f| f.on.as_ref() == Some(branch))
             }
         };
         (w.seen, w.seen_in) = (Some(seen), was.round);
-        if settled && w.hold().is_none() {
-            self.take_review(&was.path);
+        if certain && w.hold().is_none() {
+            self.take_commit(&was.path);
         } else if moved {
             let _ = self.save();
         }
     }
 
-    /// Makes the branch's last commit the one to check.
-    fn take_review(&mut self, path: &Path) {
+    /// Makes the branch's last commit the one at which the tasks that wait for that were finished.
+    fn take_commit(&mut self, path: &Path) {
         let Some(w) = self.at(path) else { return };
-        let Some(Ok(Seen { head: Some(head), .. })) = &w.seen else { return };
-        let head = head.clone();
-        if let Kind::Work { review, waiting, .. } = &mut w.kind {
-            *review = Some(head);
-            waiting.clear();
-            let _ = self.save();
+        let ids: Vec<String> = w.waiting().cloned().collect();
+        let (Kind::Work { finished, settled, .. }, Some(Ok(Seen { head: Some(head), merged, landed, .. }))) = (&mut w.kind, &mut w.seen) else { return };
+        let empty = settled.replace(head.clone()).as_ref() == Some(head) || *head == w.commit;
+        finished.extend(ids.into_iter().map(|id| (id, Finished { commit: head.clone(), empty })));
+        if *merged {
+            landed.push(head.clone());
         }
+        let _ = self.save();
     }
 
     /// The user's "Try again".
@@ -949,7 +1103,7 @@ impl Book {
 }
 
 fn not_completed(id: &str) -> Place {
-    Place::Paused { why: format!("Task #{id} is not completed yet, so there is no commit of it to check."), help: Help::Nobody }
+    Place::Paused { why: format!("Task #{id} is not completed yet, so there is no finished commit of it."), help: Help::Task(id.into()) }
 }
 
 impl Workspaces {
@@ -1004,7 +1158,7 @@ impl Workspaces {
 
     /// What a task's card says of its workspace and of why it cannot start, with the ways out when the workspace could not
     /// be set up or the check waits.
-    pub fn card(&mut self, ui: &mut egui::Ui, team: &Team, task: &Task, running: &mut Running) {
+    pub fn card(&mut self, ui: &mut egui::Ui, team: &Team, task: &Task, list: &List, running: &mut Running) {
         let Some(book) = self.books.get_mut(&team.id) else { return };
         let warn = ui.visuals().warn_fg_color;
         let w = book.find(task).map(|i| &book.workspaces[i]);
@@ -1015,9 +1169,10 @@ impl Workspaces {
         let Some(w) = w else { return };
         let path = w.path.clone();
         let (mut retry, mut team_folder, mut anyway) = (false, false, false);
-        // What a verdict or a check is out of date against.
-        let last = book.work(w).and_then(|w| if let Kind::Work { last, .. } = &w.kind { last.as_deref() } else { None });
-        let old = |commit: &str| last.is_some_and(|l| l != commit);
+        // A verdict or a check is out of date once the work it is of was finished at another commit.
+        let of = if let Kind::Review { of: Some((of, _)) } = &w.kind { of } else { &task.id };
+        let now = book.work(w).and_then(|w| w.finished(of));
+        let old = |commit: &str| now.is_some_and(|now| now.commit != commit);
         match &w.kind {
             _ if w.state == State::TeamFolder => {
                 let earlier = w.earlier().map_or(String::new(), |(branch, last)| format!("; earlier work is on branch {branch}, last at {}", short(last)));
@@ -1045,9 +1200,9 @@ impl Workspaces {
                 });
             }
         }
-        if let Kind::Work { review, waiting, verdicts, .. } = &w.kind {
-            if let Some(why) = w.hold() {
-                ui.colored_label(warn, format!("The check waits: {why}"));
+        if let Kind::Work { verdicts, .. } = &w.kind {
+            if let Some((why, _)) = w.unready(&task.id) {
+                ui.colored_label(warn, format!("Not ready to be checked or merged: {why}"));
                 ui.horizontal_wrapped(|ui| {
                     if let Some(owner) = &task.owner {
                         let agent = running.get_mut(&(team.name.clone(), owner.clone())).filter(|a| a.status() != Status::Exited);
@@ -1060,8 +1215,8 @@ impl Workspaces {
                         anyway = ui.small_button("Review the last commit anyway").on_hover_text(format!("The check is of commit {}, without what is not in it", short(head))).clicked();
                     }
                 });
-            } else if let (Some(commit), true, true) = (review, waiting.is_empty(), task.done()) {
-                ui.weak(format!("To check: commit {}", short(commit)));
+            } else if let Some(f) = w.finished(&task.id) {
+                ui.weak(format!("Finished at commit {}{}", short(&f.commit), if f.empty { ", with nothing new on the branch" } else { "" }));
             }
             for v in verdicts.iter().filter(|v| v.task == task.id) {
                 let (word, state) = if v.pass { ("passed", NodeState::Done) } else { ("failed", NodeState::Failed) };
@@ -1072,9 +1227,16 @@ impl Workspaces {
                     ui.colored_label(state_color(ui, state), text);
                 }
             }
+            for check in list.tasks.iter().filter(|t| t.done()) {
+                let (Some(by), Some(i)) = (&check.owner, book.find(check)) else { continue };
+                let Workspace { kind: Kind::Review { of: Some((of, _)) }, commit, .. } = &book.workspaces[i] else { continue };
+                if *of == task.id && !old(commit) && !verdicts.iter().any(|v| v.task == *of && v.by == *by && v.commit == *commit) {
+                    ui.colored_label(warn, format!("Checked by {by}, no result recorded"));
+                }
+            }
         }
         if anyway {
-            book.take_review(&path);
+            book.take_commit(&path);
         }
         if retry {
             book.retry(&path);
@@ -1090,15 +1252,15 @@ impl Workspaces {
         let dir = team.directory.trim().to_string();
         let book = self.books.get_mut(&team.id);
         let repo = book.as_ref().and_then(|b| b.repo.as_ref()).filter(|(of, _)| *of == dir).map(|(_, repo)| repo.clone());
-        let repo = if dir.is_empty() { Some(Err("the team has no directory".into())) } else { repo };
+        let repo = if dir.is_empty() { Some(Err(NO_DIRECTORY.into())) } else { repo };
         // One that is on can always be turned off.
-        ui.add_enabled(team.worktrees || matches!(repo, Some(Ok(()))), egui::Checkbox::new(&mut team.worktrees, "Give each task its own Git worktree"));
+        ui.add_enabled(team.worktrees || matches!(repo, Some(Ok(_))), egui::Checkbox::new(&mut team.worktrees, "Give each task its own Git worktree"));
         match repo {
-            Some(Ok(())) => {}
+            Some(Ok(_)) => {}
             Some(Err(why)) => _ = ui.colored_label(ui.visuals().warn_fg_color, format!("Not available: {why}")),
             None => _ = ui.weak("Checking the team's directory…"),
         }
-        ui.weak("Each task gets a branch and a folder of its own, so that developers do not see each other's unfinished edits; QA and reviewers check the finished commit in a separate checkout, and the lead merges. The app starts the agents on their tasks: starting the team puts them to work on every open task of theirs that waits on no other. A worktree has only what is in Git, so no .env files, installed packages or files of submodules.");
+        ui.weak("Each task gets a branch and a folder of its own, so that developers do not see each other's unfinished edits; QA and reviewers check the finished commit in a separate checkout, and the lead merges. The app starts the agents on their tasks: starting the team puts them to work on every open task of theirs that waits on no other. A worktree has only what is in Git: no .env files, installed packages or files of submodules, and no .mcp.json, CLAUDE.md or .claude/settings.json that is not committed. The folders and branches stay after their tasks, to be removed with the buttons below. The MCP servers and settings of your own, .claude/settings.local.json included, apply there too.");
         let Some(book) = book else { return };
         for problem in book.lost.iter().chain(&book.unsaved) {
             ui.colored_label(ui.visuals().warn_fg_color, problem);
@@ -1155,7 +1317,7 @@ impl Places for Workspaces {
         // The lead works in the team folder: it puts the branches together there.
         let Some(m) = team.members.iter().find(|m| m.name == member) else { return Place::Off };
         let book = self.book(team);
-        let place = book.place(team, m, task, list);
+        let place = book.place(team, m, task, list).unwrap_or_else(|waits| waits);
         match &place {
             Place::Paused { why, .. } => _ = book.paused.insert(task.id.clone(), why.clone()),
             _ => _ = book.paused.remove(&task.id),
@@ -1169,15 +1331,20 @@ impl Places for Workspaces {
         book.lost.is_some() || book.find(task).is_some()
     }
 
-    /// Only counts from a checkout of that task's work.
-    // shortcut: Git tells the commit on the thread, so a verdict in the last second before the app is closed is not on the
-    // task's card; save it without the commit first, if that turns out to matter.
-    fn verdict(&mut self, team: &Team, by: &str, cwd: &str, task: &str, pass: bool) {
+    fn unready(&mut self, team: &Team, task: &Task) -> Option<String> {
         let book = self.book(team);
-        let checks = |w: &&Workspace| !w.cleared && matches!(&w.kind, Kind::Review { of: Some((id, _)) } if id == task) && Path::new(cwd).starts_with(&w.path);
-        if let Some(path) = book.workspaces.iter().find(checks).map(|w| w.path.clone()) {
-            book.queue.push_back(Job::Verdict { path, by: by.into(), pass });
-        }
+        let (why, help) = book.workspaces[book.find(task)?].unready(&task.id)?;
+        (help == Help::Lead).then_some(why)
+    }
+
+    /// Only counts from a checkout of that task's work.
+    fn verdict(&mut self, team: &Team, list: &List, by: &str, cwd: &str, task: &str, pass: bool) {
+        let book = self.book(team);
+        let Some((of, commit)) = book.checked(cwd, task, list) else { return };
+        let Some(Kind::Work { verdicts, .. }) = book.workspaces.iter_mut().find(|w| !w.cleared && w.tasks.contains(&of)).map(|w| &mut w.kind) else { return };
+        verdicts.retain(|v| v.task != of.0 || v.by != by);
+        verdicts.push(Verdict { task: of.0, by: by.into(), pass, commit });
+        let _ = book.save();
     }
 }
 
@@ -1215,27 +1382,50 @@ pub fn lead_section(team: &Team) -> String {
     if !team.worktrees {
         return String::new();
     }
-    "\n## Git worktrees\n\
-     The app gives every new task a branch and a folder of its own, made at the commit the team folder is at, starts \
-     the teammate there and points it at the task. So for a new task, TaskCreate it with its `owner` and end your turn; \
-     do not message the teammate about it.\n\
-     - For each developer task create one QA task, blocked by it and with metadata {\"reviews\": \"<task id>\"}: it is \
-     done on a checkout of the commit the developer finished.\n\
-     - A follow-up that has to go on the branch of an earlier task gets metadata {\"follows\": \"<task id>\"}. A \
-     reopened task goes on in its own branch and folder.\n\
-     - You put the work together; the app never merges. Once the check of a task has passed, merge its branch, which \
-     the developer names in the report, into the team folder, before you hand out other work that builds on it.\n"
-        .into()
+    let checks = team.members.iter().any(|m| crate::presets::verifies(m.role_label()));
+    let (of_check, check, passed) = if checks {
+        (
+            ", or for its check: then it starts on checked work",
+            "- A check: one QA task for each developer task, waiting for it, with metadata {\"reviews\": \"<task id>\"}. It is of \
+             the commit the developer finished, and completed whatever the result: after a failure first reopen the task \
+             that failed, then its check. A check of several tasks, without `reviews`, is of the team folder once you have merged \
+             them all.\n",
+            "has passed its check",
+        )
+    } else {
+        ("", "", "is completed")
+    };
+    let session = if team.sessions == crate::team::SessionPolicy::Persistent { "branch and folder" } else { "branch, folder and session" };
+    format!(
+        "\n## Git worktrees\n\
+         The app starts each task's `owner` on it, on a branch and in a folder of its own, made from what is committed in the \
+         team folder. So once a task has its owner, end your turn; do not message the teammate about it. A teammate gets its \
+         next task once it completed the one it is on: for something urgent, message it about that one or ask the user.\n\
+         - A change to finished work: reopen its task (TaskUpdate its status back to `pending` and add what to change to its \
+         description). It goes on in the same {session}.\n\
+         - More work on the same piece, on its branch: a new task with metadata {{\"follows\": \"<task id>\"}}, in the same \
+         TaskUpdate as its owner.\n\
+         - Separate work that needs it: a new task that waits for it{of_check}. The app tells the developer what to merge.\n\
+         {check}\
+         - You put the work together; the app never merges. Once a task {passed}, merge its branch, which the developer names \
+         in the report, into the team folder. Commit there what you change yourself.\n"
+    )
 }
 
 /// What the running lead is told when the user turns worktrees on or off: its prompt says the other.
 pub fn switched(team: &Team) -> String {
     if team.worktrees {
-        return format!("[Crewloom] The user turned on Git worktrees for this team. From now on:\n{}", lead_section(team).trim_start());
+        return format!(
+            "[Crewloom] The user turned on Git worktrees for this team. The new folders have only what is in Git. If anything is \
+             not committed in the team folder, do not commit it: it can be the user's own unfinished work. Tell the user which \
+             files these are and let them decide. From now on:\n{}",
+            lead_section(team).trim_start()
+        );
     }
     "[Crewloom] The user turned off Git worktrees for this team. From now on teammates do new tasks in the team folder, and \
      the app does not start them on those: message the teammate with the task id when you hand one over. Tasks that have a \
-     branch and folder of their own already keep them until they are done, and you still merge those."
+     branch and folder of their own already keep them until they are done, and you still merge those. What is under way \
+     goes on by itself: do not hand it over again."
         .into()
 }
 
@@ -1250,9 +1440,10 @@ pub fn member_section(team: &Team, spot: Option<&Spot>) -> String {
         "\n## Your folder\n\
          The app gives each task a folder of its own, a Git worktree. When it starts you on a task it tells you which \
          folder that is and what you may do there. If the folder is on the task's branch, commit everything before you mark \
-         the task `completed`: only what is committed gets checked. If you are asked to start another task, do not start \
-         it: end your turn, and the app moves you to that task's folder. As long as the app has not given you a folder, do \
-         not edit anything.\n\n{now}\n"
+         the task `completed`: only what is committed gets checked. The task you are on comes first. If you \
+         are asked for something else, put it on the list, unless it is there: TaskCreate it, then TaskUpdate it with your \
+         own name as `owner`. Then go on: the app starts you on it, in its own folder, once the current one is completed. As \
+         long as the app has not given you a folder, do not edit anything.\n\n{now}\n"
     )
 }
 
@@ -1347,24 +1538,31 @@ fn run_job(job: &Job, all: &[Workspace], dir: &Path) -> Result<Done, String> {
     let at = |path: &PathBuf| all.iter().find(|w| w.path == *path).ok_or_else(|| "It is not on record any more.".to_string());
     match job {
         Job::Look => {
-            let repo = if dir.as_os_str().is_empty() { Err("the team has no directory".into()) } else { repository(dir).map(|_| ()) };
             // The folders before the branches: a commit that comes in between then shows as a branch that is ahead.
             let there = |w: &Workspace| Ok(if w.path.try_exists().map_err(|e| e.to_string())? { Some(folder(&w.path)?) } else { None });
             let folders: Vec<Result<Option<Folder>, String>> = all.iter().map(there).collect();
             let mut refs = HashMap::new();
-            Ok(Done::Looked { repo, seen: all.iter().zip(folders).map(|(w, folder)| look(w, folder?, &mut refs)).collect() })
+            let seen = all.iter().zip(folders).map(|(w, folder)| look(w, folder?, all, &mut refs)).collect();
+            // After what is merged into it: what was, still is.
+            Ok(Done::Looked { repo: repo(dir), seen })
         }
         Job::Setup(path) => {
             let w = at(path)?;
-            if w.commit.is_empty() { plan(w, dir) } else { make(w) }
+            if w.commit.is_empty() {
+                return plan(w, dir);
+            }
+            Ok(if make(w)? { Done::Made(repo(dir)) } else { Done::Gone })
         }
-        Job::Verdict { path, .. } => Ok(Done::At(folder(&at(path)?.path)?.head)),
         Job::Remove { path, branch } => remove(at(path)?, *branch).map(|()| Done::Removed),
     }
 }
 
 /// The top folder of the checkout `dir` is in, the place of `dir` in it, and the commit it is at.
 fn repository(dir: &Path) -> Result<(PathBuf, String, String), String> {
+    // Else Git would take the folder that Crewloom was started in.
+    if dir.as_os_str().is_empty() {
+        return Err(NO_DIRECTORY.into());
+    }
     let text = run(git(dir).args(["rev-parse", "--show-toplevel", "--show-prefix"]), READ)?;
     let mut lines = text.lines();
     let (top, prefix) = (lines.next().unwrap_or_default(), lines.next().unwrap_or_default());
@@ -1372,14 +1570,13 @@ fn repository(dir: &Path) -> Result<(PathBuf, String, String), String> {
     Ok((top.into(), prefix.trim_end_matches('/').into(), commit.trim().into()))
 }
 
-/// The commits of the app's branches in `repo`, by branch; those in HEAD only, if `merged`.
-fn branches(repo: &Path, merged: bool) -> Result<HashMap<String, String>, String> {
-    let mut cmd = git(repo);
-    cmd.args(["for-each-ref", "--format=%(objectname) %(refname)"]);
-    if merged {
-        cmd.arg("--merged=HEAD");
-    }
-    let text = run(cmd.arg("refs/heads/crewloom/"), READ)?;
+fn repo(dir: &Path) -> Repo {
+    repository(dir).map(|(top, _, commit)| (top, commit))
+}
+
+/// The commits of the app's branches in `repo`, by branch.
+fn branches(repo: &Path) -> Result<HashMap<String, String>, String> {
+    let text = run(git(repo).args(["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/crewloom/"]), READ)?;
     Ok(text.lines().filter_map(|l| l.split_once(" refs/heads/")).map(|(commit, name)| (name.into(), commit.into())).collect())
 }
 
@@ -1403,17 +1600,27 @@ fn folder(path: &Path) -> Result<Folder, String> {
     })
 }
 
-/// The branches of a repository, and those of them that are merged.
-type Refs = Result<(HashMap<String, String>, HashMap<String, String>), String>;
+/// The branches of a repository, and the commits on them or at which tasks were finished that its HEAD does not have.
+type Refs = Result<(HashMap<String, String>, HashSet<String>), String>;
 
-fn look(w: &Workspace, folder: Option<Folder>, refs: &mut HashMap<PathBuf, Refs>) -> Result<Seen, String> {
-    let mut seen = Seen { head: None, merged: false, folder };
+/// `all`: every workspace, to ask for the commits of a repository at once.
+fn look(w: &Workspace, folder: Option<Folder>, all: &[Workspace], refs: &mut HashMap<PathBuf, Refs>) -> Result<Seen, String> {
+    let mut seen = Seen { head: None, merged: false, landed: Vec::new(), folder };
+    let commits = |w: &Workspace| if let Kind::Work { finished, .. } = &w.kind { finished.values().map(|f| f.commit.clone()).collect() } else { Vec::new() };
     if let Kind::Work { branch, .. } = &w.kind
         && !branch.is_empty()
     {
-        let read = || Ok((branches(&w.repo, false)?, branches(&w.repo, true)?));
-        let (all, merged) = refs.entry(w.repo.clone()).or_insert_with(read).as_ref().map_err(String::clone)?;
-        (seen.head, seen.merged) = (all.get(branch).cloned(), merged.contains_key(branch));
+        let read = || {
+            let heads = branches(&w.repo)?;
+            let finished = all.iter().filter(|o| o.repo == w.repo).flat_map(commits);
+            // One that Git has thrown away was on no branch for long: there is no telling, so it does not hold up anything.
+            let ahead = run(git(&w.repo).args(["rev-list", "--ignore-missing"]).args(heads.values().cloned().chain(finished)).args(["--not", "HEAD"]), READ)?;
+            Ok((heads, ahead.lines().map(String::from).collect()))
+        };
+        let (heads, ahead) = refs.entry(w.repo.clone()).or_insert_with(read).as_ref().map_err(String::clone)?;
+        seen.head = heads.get(branch).cloned();
+        seen.merged = seen.head.as_ref().is_some_and(|c| !ahead.contains(c));
+        seen.landed = commits(w).into_iter().filter(|c| !ahead.contains(c)).collect();
     }
     Ok(seen)
 }
@@ -1423,7 +1630,7 @@ fn plan(w: &Workspace, dir: &Path) -> Result<Done, String> {
     let (repo, prefix, head) = repository(dir)?;
     let planned = |branch: String, commit, made| Ok(Done::Planned { repo: repo.clone(), prefix, branch, commit, made });
     let Kind::Work { branch, .. } = &w.kind else { return planned(String::new(), head, false) };
-    let existing = branches(&repo, false)?;
+    let existing = branches(&repo)?;
     if branch.is_empty() {
         let (id, subject) = &w.tasks[0];
         let words = Some(slug(subject)).filter(|s| !s.is_empty()).unwrap_or("work".into());
@@ -1496,8 +1703,8 @@ fn not_a_worktree(w: &Workspace) -> String {
 }
 
 /// Makes the folder as planned, takes over one that is there already, or moves a review to its commit. Whatever is not
-/// as the record says is left alone.
-fn make(w: &Workspace) -> Result<Done, String> {
+/// as the record says is left alone. False when the branch it had is gone.
+fn make(w: &Workspace) -> Result<bool, String> {
     let shown = w.path.display();
     let known = registered(&w.repo, &w.path)?;
     if w.path.try_exists().map_err(|e| e.to_string())? {
@@ -1514,9 +1721,10 @@ fn make(w: &Workspace) -> Result<Done, String> {
             }
             Kind::Review { .. } if at.head != w.commit || at.on.is_some() => {
                 if at.tracked > 0 {
-                    return Err(format!("{shown} has {}, so it was not moved to commit {}. Commit them on a branch or undo them first.", files(at.tracked), short(&w.commit)));
+                    return Err(format!("{shown} was not moved to commit {}, as that would lose changes. Commit them on a branch or undo them first; {}.", short(&w.commit), files(at.tracked)));
                 }
-                if at.on.is_none() {
+                // On no branch any more, the developer has replaced it.
+                if at.on.is_none() && at.head != w.checkout {
                     kept(w, &at.head)?;
                 }
                 run(git(&w.path).args(["checkout", "--detach", &w.commit, "--"]), WRITE)?;
@@ -1528,8 +1736,8 @@ fn make(w: &Workspace) -> Result<Done, String> {
         add.args(["worktree", "add"]);
         match &w.kind {
             Kind::Review { .. } => add.arg("--detach").arg("--").arg(&w.path).arg(&w.commit),
-            Kind::Work { branch, .. } => match branches(&w.repo, false)?.get(branch) {
-                None if w.made => return Ok(Done::Gone),
+            Kind::Work { branch, .. } => match branches(&w.repo)?.get(branch) {
+                None if w.made => return Ok(false),
                 None => add.args(["-b", branch, "--"]).arg(&w.path).arg(&w.commit),
                 Some(at) if !w.made && *at != w.commit => return Err(format!("There is a branch {branch} that Crewloom did not make.")),
                 Some(_) => add.arg("--").arg(&w.path).arg(branch),
@@ -1543,7 +1751,7 @@ fn make(w: &Workspace) -> Result<Done, String> {
     }
     // A folder without committed files is not in the checkout.
     fs::create_dir_all(w.cwd()).map_err(|e| format!("{}: {e}", w.cwd().display()))?;
-    Ok(Done::Made)
+    Ok(true)
 }
 
 /// Removes the folder, and the branch if `branch`. Git refuses when that would lose something.
@@ -1571,7 +1779,7 @@ fn remove(w: &Workspace, branch: bool) -> Result<(), String> {
         forget(w, known)?;
     }
     if let (true, Kind::Work { branch, .. }) = (branch, &w.kind)
-        && let Some(at) = branches(&w.repo, false)?.get(branch)
+        && let Some(at) = branches(&w.repo)?.get(branch)
     {
         if !w.made && *at != w.commit {
             return foreign(&format!("the branch {branch}"));
@@ -1583,7 +1791,7 @@ fn remove(w: &Workspace, branch: bool) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::runner::Agent;
     use crate::team::Role;
@@ -1705,12 +1913,17 @@ mod tests {
             }
         }
 
+        /// The agent in `cwd` records its verdict on the task.
+        fn verdict(&mut self, by: &str, cwd: &Path, task: &str, pass: bool) {
+            self.spaces.verdict(&self.team, &self.list, by, &cwd.display().to_string(), task, pass);
+        }
+
         fn space(&mut self, id: u32) -> Workspace {
             self.book().workspaces.iter().find(|w| w.tasks.iter().any(|(t, _)| *t == id.to_string())).unwrap().clone()
         }
 
         fn review(&mut self, id: u32) -> Option<String> {
-            if let Kind::Work { review, .. } = self.space(id).kind { review } else { None }
+            self.space(id).finished(&id.to_string()).map(|f| f.commit.clone())
         }
 
         fn branch(&mut self, id: u32) -> String {
@@ -1786,35 +1999,35 @@ mod tests {
         assert_ne!(qa, dev);
         let Place::Ready(Spot { note, .. }) = w.place("QA", 2) else { panic!() };
         assert!(note.contains(&first) && note.contains("#1") && note.contains(&w.branch(1)), "{note}");
-        assert!(note.contains(r#"on task #1, not on your own: TaskUpdate it with metadata {"qa": "pass"} or {"qa": "fail"}"#), "{note}");
+        assert!(note.contains(r#"on task #1, not on your own, with this call: TaskUpdate {"taskId": "1", "metadata": {"qa": "pass"}}"#), "{note}");
 
         // A verdict counts from the checkout only, and with the commit that is at.
         w.set(2, "in_progress");
         w.settle();
-        let team = w.team.clone();
-        w.spaces.verdict(&team, "Dev", &dev.display().to_string(), "1", true);
-        w.spaces.verdict(&team, "QA", &qa.display().to_string(), "2", true);
-        w.spaces.verdict(&team, "QA", &qa.display().to_string(), "1", false);
+        w.verdict("Dev", &dev, "1", true);
+        w.verdict("QA", &qa, "2", true);
+        w.verdict("QA", &qa, "1", false);
         w.settle();
         let verdicts = |w: &mut World| if let Kind::Work { verdicts, .. } = w.space(1).kind { verdicts.into_iter().map(|v| (v.by, v.pass, v.commit)).collect::<Vec<_>>() } else { vec![] };
         assert_eq!(verdicts(&mut w), [("QA".to_string(), false, first.clone())]);
 
-        // Reopened: the same branch and folder. The check under way stays on what it looks at.
+        // Reopened: the same branch and folder. The check that was left open waits, and goes on with the next commit.
         w.set(1, "pending");
         w.settle();
         assert_eq!(w.folder("Dev", 1), dev);
+        assert!(w.why("QA", 2).contains("#1 is not completed yet"));
         w.set(1, "in_progress");
         let second = commit(&dev, "f", "second");
         w.settle();
-        assert_eq!(w.review(1), Some(first.clone()));
+        assert_eq!(w.review(1), None);
         w.set(1, "completed");
         w.settle();
         assert_eq!(w.review(1), Some(second.clone()));
-        assert_eq!((w.folder("QA", 2), sh(&qa, &["rev-parse", "HEAD"])), (qa.clone(), first.clone()));
+        assert_eq!((w.folder("QA", 2), sh(&qa, &["rev-parse", "HEAD"])), (qa.clone(), second.clone()));
         w.restart();
-        assert_eq!((w.folder("QA", 2), sh(&qa, &["rev-parse", "HEAD"])), (qa.clone(), first.clone()));
-        // Checked again: on the new commit, also after a restart of the app in between, and when the agent has already
-        // set the task to in progress itself.
+        assert_eq!((w.folder("QA", 2), sh(&qa, &["rev-parse", "HEAD"])), (qa.clone(), second.clone()));
+        // Checked again: also after a restart of the app in between, and when the agent has already set the task to in
+        // progress itself.
         w.set(2, "completed");
         w.settle();
         w.restart();
@@ -1825,7 +2038,7 @@ mod tests {
         w.settle();
         assert!(matches!(w.ask("QA", 2), Place::Ready(_)), "whenever it is asked for again");
         assert_eq!((w.folder("QA", 2), sh(&qa, &["rev-parse", "HEAD"])), (qa.clone(), second.clone()));
-        w.spaces.verdict(&team, "QA", &qa.display().to_string(), "1", true);
+        w.verdict("QA", &qa, "1", true);
         w.settle();
         assert_eq!(verdicts(&mut w), [("QA".to_string(), true, second)], "one verdict per agent");
     }
@@ -1878,11 +2091,11 @@ mod tests {
         assert_eq!(w.space(1).hold(), None, "not completed");
         w.set(1, "completed");
         w.settle();
-        assert_eq!((w.review(1), w.space(1).hold().as_deref()), (None, Some("2 uncommitted files")));
-        assert!(w.why("QA", 2).contains("2 uncommitted files"));
+        assert_eq!((w.review(1), w.space(1).hold()), (None, Some(("uncommitted files: 2".into(), Help::Lead))));
+        assert!(w.why("QA", 2).contains("uncommitted files: 2"));
         // The user takes the commit there is, or the developer commits the rest.
         let path = w.space(1).path;
-        w.book().take_review(&path);
+        w.book().take_commit(&path);
         assert_eq!((w.review(1), w.space(1).hold()), (Some(last), None));
         w.set(1, "pending");
         w.settle();
@@ -1903,7 +2116,7 @@ mod tests {
         sh(&dev, &["checkout", "-b", "mine"]);
         w.set(1, "completed");
         w.settle();
-        assert!(w.space(1).hold().unwrap().contains("is on mine, not on crewloom/task-1-fix-login"));
+        assert!(w.space(1).hold().unwrap().0.contains("is on mine, not on crewloom/task-1-fix-login"));
     }
 
     #[test]
@@ -2097,7 +2310,7 @@ mod tests {
         w.put(3, "Fix logout", "pending", "Ann", json!({ "metadata": { "follows": "#1" } }));
         let dir = w.folder("Dev", 1);
         assert!(w.why("Ann", 3).contains("Dev is on task #1 in the same worktree"));
-        commit(&dir, "f", "one done");
+        let one = commit(&dir, "f", "one done");
         w.set(1, "completed");
         w.settle();
         let qa = w.folder("QA", 2);
@@ -2109,8 +2322,10 @@ mod tests {
         w.set(3, "completed");
         let done = commit(&dir, "f", "three done");
         w.settle();
-        assert_eq!((w.folder("Dev", 4), w.folder("QA", 5)), (dir.clone(), qa));
-        assert_eq!((w.review(1), w.trees()), (Some(done), 2));
+        // The first check stays of what #1 was finished at.
+        assert_eq!((w.folder("Dev", 4), w.folder("QA", 5)), (dir.clone(), qa.clone()));
+        assert_eq!((w.review(1), w.review(3), w.trees()), (Some(one.clone()), Some(done), 2));
+        assert_eq!(sh(&qa, &["rev-parse", "HEAD"]), one);
         // What it follows has no workspace: work of its own.
         w.put(6, "Six", "pending", "Dev", json!({ "metadata": { "follows": "99" } }));
         assert_ne!(w.folder("Dev", 6), dir);
@@ -2131,8 +2346,7 @@ mod tests {
         for (id, member, more, of) in [
             (10, "QA", json!({ "blockedBy": ["1"] }), &one),
             (11, "QA", json!({ "blockedBy": ["1"], "metadata": { "reviews": "2" } }), &two),
-            // Not clear which one, or no work of its own: what the team folder is at.
-            (12, "QA", json!({ "blockedBy": ["1", "2"] }), &head),
+            // No work of its own: what the team folder is at.
             (13, "QA", json!({}), &head),
             // Said to be a check, whatever the role is called.
             (14, "Sam", json!({ "metadata": { "reviews": "1" } }), &one),
@@ -2156,6 +2370,318 @@ mod tests {
         w.set(13, "pending");
         w.settle();
         assert_eq!(sh(&w.folder("QA", 13), &["rev-parse", "HEAD"]), head);
+        // Also when it is ready, but has to wait until QA is done with something else.
+        let head = commit(&w.repo(), "h", "last");
+        w.settle();
+        assert_eq!(sh(&w.folder("QA", 13), &["rev-parse", "HEAD"]), head);
+    }
+
+    #[test]
+    fn work_that_builds_on_other_work_is_told_what_to_bring_in() {
+        let mut w = World::new("builds");
+        let (dev, one) = w.dev_did_one();
+        w.put(2, "Test login", "pending", "QA", json!({ "blockedBy": ["1"] }));
+        w.put(3, "Fix logout", "pending", "Ann", json!({ "blockedBy": ["1"] }));
+        w.put(4, "After the check", "pending", "Ann", json!({ "blockedBy": ["2"] }));
+        w.put(5, "More of login", "pending", "Dev", json!({ "blockedBy": ["1"], "metadata": { "follows": "1" } }));
+        let note = |w: &mut World, member: &str, id: u32| if let Place::Ready(spot) = w.place(member, id) { (PathBuf::from(spot.cwd), spot.note) } else { panic!("{id}") };
+        let (three, text) = note(&mut w, "Ann", 3);
+        assert!(text.contains(&format!("It builds on the work of task #1 (commit {} of branch {}). Before you start, run `git merge {one}` here.", short(&one), w.branch(1))), "{text}");
+        sh(&three, &["merge", &one]);
+        assert_eq!(fs::read_to_string(three.join("f")).unwrap(), "fixed");
+        // On the same branch it is there already.
+        let (five, text) = note(&mut w, "Dev", 5);
+        assert!(five == dev && !text.contains("git merge"), "{text}");
+
+        // A check stands for the work it is of, and that waits when it failed. The developer that is at work goes on.
+        let qa = w.folder("QA", 2);
+        w.set(3, "in_progress");
+        w.verdict("QA", &qa, "1", false);
+        w.set(2, "completed");
+        w.settle();
+        assert_eq!(w.place("Ann", 4), Place::Paused { why: "The work of task #1, which it builds on, failed its check: reopen it.".into(), help: Help::Task("1".into()) });
+        assert_eq!(note(&mut w, "Ann", 3).0, three);
+        w.set(1, "pending");
+        w.settle();
+        assert_eq!(w.place("Ann", 4), not_completed("1"));
+        w.set(1, "in_progress");
+        let again = commit(&dev, "f", "fixed again");
+        w.set(1, "completed");
+        w.settle();
+        // That verdict was on an earlier commit, and the team folder has moved on since #5 follows #1 on its branch.
+        assert!(note(&mut w, "Ann", 4).1.contains(&format!("run `git merge {again}` here")));
+        let head = commit(&w.repo(), "h", "main");
+        w.set(5, "in_progress");
+        let later = commit(&dev, "g", "more");
+        w.set(5, "completed");
+        w.settle();
+        assert_eq!((w.review(1), w.review(5)), (Some(again.clone()), Some(later)), "each at its own commit");
+        let (folder, text) = note(&mut w, "Ann", 4);
+        assert!(text.contains(&format!("The team folder has moved on to commit {}. Before you start, run `git merge {again}` and `git merge {head}` here.", short(&head))), "{text}");
+        assert_eq!(text.matches("Before you start").count(), 1);
+        for commit in [&again, &head] {
+            sh(&folder, &["merge", "-m", "merge", commit]);
+        }
+
+        // Work done in the team folder needs nothing.
+        w.put(6, "Six", "pending", "Dev", json!({}));
+        w.folder("Dev", 6);
+        let path = w.space(6).path;
+        w.book().at(&path).unwrap().state = State::TeamFolder;
+        w.set(6, "completed");
+        w.put(7, "Seven", "pending", "Dev", json!({ "blockedBy": ["6"] }));
+        assert!(!note(&mut w, "Dev", 7).1.contains("git merge"));
+        // Nor is there anything to bring in from work whose commit is not certain.
+        fs::write(folder.join("new"), "").unwrap();
+        w.set(4, "completed");
+        w.put(8, "Eight", "pending", "Dev", json!({ "blockedBy": ["4"] }));
+        w.settle();
+        assert_eq!(w.why("Dev", 8), "There is no finished commit of task #4: uncommitted files: 1.");
+        // Asked for by hand, one that waits for a task without a worktree waits all the same.
+        w.put(9, "Nine", "pending", "Dev", json!({ "blockedBy": ["8"] }));
+        assert_eq!(w.place("Dev", 9), not_completed("8"));
+    }
+
+    #[test]
+    fn a_branch_that_is_used_again_is_left_as_it_is() {
+        let mut w = World::new("again");
+        let (dir, done) = w.dev_did_one();
+        sh(&w.repo(), &["merge", "--no-ff", "-m", "merge", &done]);
+        let head = commit(&w.repo(), "g", "since then");
+        w.set(1, "pending");
+        w.settle();
+        let Place::Ready(before) = w.place("Dev", 1) else { panic!() };
+        assert_eq!((Path::new(&before.cwd), sh(&dir, &["rev-parse", "HEAD"])), (&*dir, done));
+        assert!(before.note.contains(&format!("The team folder has moved on to commit {}. Before you start, run `git merge {head}` here.", short(&head))), "{}", before.note);
+        // It moves on again: that alone starts nobody anew.
+        let later = commit(&w.repo(), "g", "later");
+        w.settle();
+        let Place::Ready(after) = w.place("Dev", 1) else { panic!() };
+        assert!(after.note.contains(&later) && (&after.cwd, &after.name) == (&before.cwd, &before.name));
+        // One that was made, but waited before it was handed out.
+        w.put(2, "Two", "pending", "Ann", json!({}));
+        let two = w.folder("Ann", 2);
+        assert_eq!((sh(&two, &["rev-parse", "HEAD"]), w.space(2).commit), (later.clone(), later));
+        let Place::Ready(spot) = w.place("Ann", 2) else { panic!() };
+        assert!(!spot.note.contains("git merge"), "{}", spot.note);
+        let last = commit(&w.repo(), "g", "last");
+        w.settle();
+        let Place::Ready(spot) = w.place("Ann", 2) else { panic!() };
+        assert!(spot.note.contains(&last), "{}", spot.note);
+    }
+
+    #[test]
+    fn a_check_of_work_with_nothing_new_says_so() {
+        let mut w = World::new("empty");
+        w.dev_did_one();
+        w.put(2, "Test login", "pending", "QA", json!({ "metadata": { "reviews": "1" } }));
+        w.put(3, "More of login", "in_progress", "Dev", json!({ "metadata": { "follows": "1" } }));
+        w.put(4, "Test that", "pending", "QA", json!({ "metadata": { "reviews": "3" } }));
+        w.folder("Dev", 3);
+        w.set(3, "completed");
+        w.settle();
+        w.restart();
+        for (id, empty) in [(2, false), (4, true)] {
+            let Place::Ready(spot) = w.place("QA", id) else { panic!() };
+            assert_eq!(spot.note.contains("Nothing new was committed for it"), empty, "{}", spot.note);
+            assert!(spot.note.contains("What other tasks change at the same time is not in it, and that is no failure of this one."), "{}", spot.note);
+        }
+    }
+
+    #[test]
+    fn a_check_of_several_pieces_of_work_waits_until_all_are_merged() {
+        let mut w = World::new("several");
+        let (_, one) = w.dev_did_one();
+        w.put(2, "Two", "pending", "Ann", json!({}));
+        let two = w.folder("Ann", 2);
+        commit(&two, "g", "two");
+        w.set(2, "completed");
+        w.put(3, "Test login", "pending", "QA", json!({ "blockedBy": ["1"] }));
+        w.settle();
+        w.folder("QA", 3);
+        w.set(3, "completed");
+        w.put(4, "Test both", "pending", "QA", json!({ "blockedBy": ["1", "2"] }));
+        // All that is missing at once.
+        let lacks = |w: &mut World, id: u32| format!("task #{id} (branch {}, finished at {}", w.branch(id), short(&w.review(id).unwrap()));
+        let (first, second) = (lacks(&mut w, 1), lacks(&mut w, 2));
+        let why = w.why("QA", 4);
+        assert!(why.contains(&format!("Missing: {first}), {second}). ")) && why.contains("`reviews`"), "{why}");
+        sh(&w.repo(), &["merge", "--no-ff", "-m", "merge", &w.branch(1)]);
+        w.settle();
+        assert!(w.why("QA", 4).contains(&format!("Missing: {second}). ")));
+        sh(&w.repo(), &["merge", "--no-ff", "-m", "merge", &w.branch(2)]);
+        w.settle();
+        let both = w.folder("QA", 4);
+        assert_eq!(sh(&both, &["rev-parse", "HEAD"]), sh(&w.repo(), &["rev-parse", "HEAD"]));
+
+        // Its verdict is on the work it names, and what waits for it does not start on work that failed.
+        w.put(7, "After both", "pending", "Dev", json!({ "blockedBy": ["4"] }));
+        w.verdict("QA", &both, "3", false);
+        w.verdict("QA", &both, "2", false);
+        w.set(4, "completed");
+        w.settle();
+        let Kind::Work { verdicts, .. } = w.space(2).kind else { panic!() };
+        assert!(matches!(&verdicts[..], [v] if v.task == "2" && !v.pass && Some(&v.commit) == w.review(2).as_ref()), "{verdicts:?}");
+        assert_eq!(w.why("Dev", 7), "The work of task #2, which it builds on, failed its check: reopen it.");
+        w.verdict("QA", &both, "2", true);
+        w.folder("Dev", 7);
+        // Brought over in another way than a merge, which only the lead can say.
+        w.set(2, "in_progress");
+        w.settle();
+        let last = commit(&two, "g", "two again");
+        w.set(2, "completed");
+        w.put(6, "Test both again", "pending", "QA", json!({ "blockedBy": ["1", "2"] }));
+        w.settle();
+        let lacks = lacks(&mut w, 2);
+        assert!(lacks.ends_with(short(&last)) && w.why("QA", 6).contains(&format!("Missing: {lacks}). ")) && w.why("QA", 6).contains(r#"{"merged": "#), "{}", w.why("QA", 6));
+        for (merged, starts) in [(short(&one), false), (short(&last), true)] {
+            w.put(2, "Two", "completed", "Ann", json!({ "metadata": { "merged": merged } }));
+            assert!(starts || w.why("QA", 6).contains(&format!("Missing: {lacks}, not at {merged}). ")));
+            assert_eq!(matches!(w.place("QA", 6), Place::Ready(_)), starts, "{merged}");
+        }
+        // The work and its check are one piece.
+        w.put(5, "Test login more", "pending", "QA", json!({ "blockedBy": ["1", "3"] }));
+        assert_eq!(sh(&w.folder("QA", 5), &["rev-parse", "HEAD"]), one);
+        // Work that was merged before it was completed is not missing, from the moment its commit is on record.
+        w.put(8, "Eight", "in_progress", "Ann", json!({}));
+        let eight = w.folder("Ann", 8);
+        commit(&eight, "h", "eight");
+        sh(&w.repo(), &["merge", "--no-ff", "-m", "merge", &w.branch(8)]);
+        w.set(8, "completed");
+        w.settle();
+        assert!(w.review(8).is_some());
+        w.put(9, "Test it all", "pending", "QA", json!({ "blockedBy": ["1", "8"] }));
+        assert_eq!(w.ask("QA", 9), Place::Preparing);
+    }
+
+    #[test]
+    fn a_check_that_got_no_worktree_stands_for_the_work_it_names() {
+        // Somebody closed it, or did it in the team folder unasked.
+        let mut w = World::new("closed-check");
+        w.put(2, "Test login", "completed", "QA", json!({ "metadata": { "reviews": "1" } }));
+        w.put(3, "Fix logout", "pending", "Ann", json!({ "blockedBy": ["2"] }));
+        w.put(1, "Fix login", "pending", "Dev", json!({}));
+        assert_eq!(w.place("Ann", 3), not_completed("1"), "it has no worktree yet");
+        let (_, one) = w.dev_did_one();
+        w.set(1, "in_progress");
+        w.settle();
+        assert_eq!(w.place("Ann", 3), not_completed("1"));
+        w.set(1, "completed");
+        w.settle();
+        let Place::Ready(spot) = w.place("Ann", 3) else { panic!() };
+        assert!(spot.note.contains(&format!("run `git merge {one}` here")), "{}", spot.note);
+        // So does one of several, for each that it waits for.
+        w.put(7, "Seven", "pending", "Dev", json!({}));
+        w.put(8, "Test both", "completed", "QA", json!({ "blockedBy": ["1", "7"] }));
+        w.put(9, "Nine", "pending", "Ann", json!({ "blockedBy": ["8"] }));
+        assert_eq!(w.place("Ann", 9), not_completed("7"));
+        w.set(7, "completed");
+        let Place::Ready(spot) = w.place("Ann", 9) else { panic!() };
+        assert!(spot.note.contains(&format!("run `git merge {one}` here")), "{}", spot.note);
+        // Work does not wait for itself.
+        w.put(10, "Ten", "pending", "Ann", json!({ "blockedBy": ["11", "12"] }));
+        w.put(11, "Test ten", "completed", "QA", json!({ "metadata": { "reviews": "10" } }));
+        w.put(12, "Test that", "completed", "QA", json!({ "blockedBy": ["1", "10"] }));
+        w.folder("Ann", 10);
+        assert!(matches!(w.place("Ann", 10), Place::Ready(_)), "also once it has a worktree");
+        // Two that name each other are nothing to go round in.
+        w.put(4, "Four", "completed", "QA", json!({ "metadata": { "reviews": "5" } }));
+        w.put(5, "Five", "completed", "QA", json!({ "metadata": { "reviews": "4" }, "blockedBy": ["4"] }));
+        w.put(6, "Six", "pending", "Ann", json!({ "blockedBy": ["5"] }));
+        w.settle();
+        w.folder("Ann", 6);
+    }
+
+    #[test]
+    fn a_check_moves_on_from_a_commit_that_the_developer_replaced() {
+        let mut w = World::new("amended");
+        let (dev, one) = w.dev_did_one();
+        w.put(2, "Test login", "pending", "QA", json!({ "metadata": { "reviews": "1" } }));
+        let qa = w.folder("QA", 2);
+        let again = |w: &mut World, how: &[&str]| {
+            w.set(1, "in_progress");
+            w.settle();
+            sh(&dev, how);
+            w.set(1, "completed");
+            w.settle();
+            sh(&dev, &["rev-parse", "HEAD"])
+        };
+        let two = again(&mut w, &["commit", "--amend", "-m", "better"]);
+        assert_ne!(two, one);
+        w.restart();
+        w.settle();
+        assert_eq!((w.folder("QA", 2), sh(&qa, &["rev-parse", "HEAD"])), (qa.clone(), two));
+        // What was committed in the checkout itself is on no branch either, and stays.
+        let own = commit(&qa, "g", "QA's own");
+        again(&mut w, &["commit", "--amend", "-m", "best"]);
+        assert!(w.why("QA", 2).contains(&format!("is at commit {own}, which is on no branch")));
+    }
+
+    #[test]
+    fn work_done_in_the_team_folder_is_checked_there() {
+        let mut w = World::new("there");
+        w.put(1, "Before worktrees", "in_progress", "Dev", json!({}));
+        w.put(2, "Test it", "pending", "QA", json!({ "metadata": { "reviews": "1" } }));
+        w.put(3, "Test it too", "pending", "QA", json!({ "metadata": { "follows": "1" } }));
+        for id in [2, 3] {
+            assert!(w.why("QA", id).contains("#1 is not completed yet"));
+        }
+        w.set(1, "completed");
+        w.put(4, "Test it as well", "pending", "QA", json!({ "blockedBy": ["1"] }));
+        for id in [2, 3, 4] {
+            let Place::Ready(Spot { cwd, note, .. }) = w.place("QA", id) else { panic!() };
+            assert!(cwd == w.team.directory && note.contains("Record your verdict on task #1"), "{note}");
+        }
+        // Done again, and checked again: also by a check that was left open.
+        w.set(2, "in_progress");
+        w.set(1, "pending");
+        assert!(w.why("QA", 2).contains("#1 is not completed yet"));
+        w.set(1, "completed");
+        assert_eq!(w.folder("QA", 2), w.repo());
+        // The lead names other work after all, which has a branch.
+        w.put(5, "Five", "pending", "Dev", json!({}));
+        let done = commit(&w.folder("Dev", 5), "f", "five");
+        w.set(5, "completed");
+        w.put(4, "Test it as well", "pending", "QA", json!({ "blockedBy": ["1"], "metadata": { "reviews": "5" } }));
+        w.settle();
+        assert_eq!(sh(&w.folder("QA", 4), &["rev-parse", "HEAD"]), done);
+    }
+
+    #[test]
+    fn a_task_that_is_said_to_follow_another_later_moves_to_its_branch() {
+        let mut w = World::new("follows-later");
+        let (dir, _) = w.dev_did_one();
+        w.put(2, "More of login", "pending", "Ann", json!({}));
+        let own = w.folder("Ann", 2);
+        let follows = json!({ "metadata": { "follows": "1" } });
+        w.put(2, "More of login", "pending", "Ann", follows.clone());
+        w.settle();
+        assert_eq!((w.folder("Ann", 2), w.folder("Ann", 2)), (dir.clone(), dir));
+        // Not away from what was done.
+        w.put(3, "Even more", "pending", "Ann", json!({}));
+        let own_too = w.folder("Ann", 3);
+        assert_ne!(own_too, own);
+        fs::write(own_too.join("f"), "edited").unwrap();
+        w.put(3, "Even more", "pending", "Ann", follows);
+        w.settle();
+        assert_eq!(w.folder("Ann", 3), own_too);
+    }
+
+    #[test]
+    fn a_task_without_an_owner_is_not_put_on_record_again_and_again() {
+        let mut w = World::new("ownerless");
+        w.dev_did_one();
+        w.set(1, "pending");
+        w.list.tasks[0].owner = None;
+        w.settle();
+        w.folder("Dev", 1);
+        let (file, team, list) = (w.book().file(), w.team.clone(), w.list.clone());
+        fs::remove_file(&file).unwrap();
+        for _ in 0..3 {
+            assert!(matches!(w.ask("Dev", 1), Place::Ready(_)));
+            assert!(!w.book().follow(&team, &list));
+        }
+        assert!(!file.exists());
     }
 
     #[test]
@@ -2222,7 +2748,7 @@ mod tests {
         fs::write(dir.join("new"), "").unwrap();
         assert!(w.clean_up(1, true).unwrap().contains("modified or untracked files"));
         assert!(dir.join("new").exists());
-        assert!(w.space(1).status(true).starts_with("running, 1 uncommitted file, not merged"), "{}", w.space(1).status(true));
+        assert!(w.space(1).status(true).starts_with("running, uncommitted files: 1, not merged"), "{}", w.space(1).status(true));
         fs::remove_file(dir.join("new")).unwrap();
         // Not merged: the branch stays, also when the button that was clicked said otherwise.
         assert!(w.clean_up(1, true).unwrap().contains("is not merged"));
@@ -2308,7 +2834,7 @@ mod tests {
         let mut check = |dir: PathBuf| {
             w.team.directory = dir.display().to_string();
             w.settle();
-            w.book().repo.clone().unwrap().1
+            w.book().repo.clone().unwrap().1.map(|_| ())
         };
         let root = std::env::temp_dir().join(format!("crewloom-worktree-offered-{}", std::process::id()));
         assert_eq!(check(root.join("repo")), Ok(()));
@@ -2318,6 +2844,11 @@ mod tests {
         sh(&root.join("new"), &["init"]);
         assert!(check(root.join("new")).unwrap_err().contains("no commit yet"));
         assert!(check(root.join("missing")).is_err());
+        // Without one, Git would take the folder the app was started in: neither offered nor used.
+        w.team.directory.clear();
+        w.put(1, "One", "pending", "Dev", json!({}));
+        assert!(w.why("Dev", 1).contains(NO_DIRECTORY));
+        assert_eq!(w.book().repo.clone().unwrap().1, Err(NO_DIRECTORY.into()));
     }
 
     #[cfg(unix)]
@@ -2383,7 +2914,7 @@ mod tests {
         w.settle();
         w.put(3, "Three", "pending", "Dev", json!({ "metadata": { "follows": "1" } }));
         let why = w.why("Dev", 3);
-        assert!(why.contains("Task #1, done in the same worktree") && why.contains("1 uncommitted file"), "{why}");
+        assert!(why.contains("Task #1, done in the same worktree") && why.contains("uncommitted files: 1"), "{why}");
         // The agent starts it all the same.
         w.set(3, "in_progress");
         w.settle();
@@ -2391,7 +2922,7 @@ mod tests {
         commit(&dir, "g", "half of three");
         w.settle();
         assert_eq!(w.review(1), None);
-        assert!(w.space(1).hold().unwrap().contains("another task is being worked on"));
+        assert_eq!(w.space(1).hold(), Some(("task #3 is being worked on in its worktree".into(), Help::Task("3".into()))));
         let all = commit(&dir, "g", "all of three");
         w.set(3, "completed");
         w.settle();
@@ -2402,7 +2933,7 @@ mod tests {
         w.settle();
         w.set(3, "completed");
         w.settle();
-        assert_eq!(w.space(1).hold().as_deref(), Some("1 uncommitted file"));
+        assert_eq!(w.space(1).hold(), Some(("uncommitted files: 1".into(), Help::Lead)));
         w.set(3, "pending");
         w.settle();
         assert_eq!(w.folder("Dev", 3), dir);
@@ -2422,7 +2953,7 @@ mod tests {
         fs::write(dir.join("f"), "all").unwrap();
         w.set(3, "completed");
         w.settle();
-        assert_eq!(w.space(3).hold().as_deref(), Some("1 uncommitted file"));
+        assert_eq!(w.space(3).hold().unwrap().0, "uncommitted files: 1");
         // The rest is committed while Git looks at the folder before it.
         let script = w.root.join("monitor");
         let text = format!("#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX\ncase \"$PWD\" in */task-2) git -C {0} -c core.fsmonitor=false commit -am all && : > {0}-ran;; esac >&2\nexit 1\n", dir.display());
@@ -2436,12 +2967,12 @@ mod tests {
 
         // Or after Git looked at the folder, but before it looked at the branches: not certain yet.
         let was = w.space(3);
-        let Kind::Work { waiting, .. } = &mut w.book().workspaces[2].kind else { panic!() };
-        waiting.insert("3".into());
+        let Kind::Work { finished, .. } = &mut w.book().workspaces[2].kind else { panic!() };
+        finished.clear();
         let Some(Ok(mut seen)) = was.seen.clone() else { panic!() };
         seen.head = Some("later".into());
         w.book().look_at(&was, Ok(seen));
-        assert!(matches!(w.space(3).kind, Kind::Work { waiting, .. } if waiting.len() == 1));
+        assert_eq!((w.review(3), w.space(3).waiting().count()), (None, 1));
     }
 
     #[test]
@@ -2483,7 +3014,7 @@ mod tests {
         for (id, reviews) in [(10, "task 1"), (11, "1, 2"), (12, "99")] {
             w.put(id, "Check", "pending", "QA", json!({ "blockedBy": ["1"], "metadata": { "reviews": reviews } }));
             let why = w.why("QA", id);
-            assert!(why.contains(&format!("no worktree with the work of task #{reviews}, which task #{id}")), "{why}");
+            assert!(why.contains(&format!("no worktree with the work of task #{reviews}, which it is to check")), "{why}");
         }
         assert_eq!(w.trees(), 1);
         w.put(10, "Check", "pending", "QA", json!({ "blockedBy": ["1"], "metadata": { "reviews": null } }));
@@ -2536,8 +3067,7 @@ mod tests {
         w.restart();
         assert_eq!((w.folder("QA", 2), sh(&qa, &["rev-parse", "HEAD"])), (qa.clone(), done.clone()));
         assert_eq!(sh(&w.folder("QA", 3), &["rev-parse", "HEAD"]), done);
-        let team = w.team.clone();
-        w.spaces.verdict(&team, "QA", &qa.display().to_string(), "1", true);
+        w.verdict("QA", &qa, "1", true);
         w.settle();
         assert!(matches!(w.space(1).kind, Kind::Work { verdicts, .. } if verdicts.len() == 1));
         // Of another check, which was of what the team folder is at.
@@ -2547,9 +3077,13 @@ mod tests {
         w.put(2, "Test login", "pending", "QA", json!({ "metadata": { "reviews": "4" } }));
         w.settle();
         assert_eq!((w.folder("QA", 2), sh(&qa, &["rev-parse", "HEAD"])), (qa.clone(), sh(&w.repo(), &["rev-parse", "HEAD"])));
-        // Not in the middle of the check.
+        // Also in the middle of the check, but one of what the team folder was at stays on that.
+        w.put(2, "Test login", "in_progress", "QA", json!({ "metadata": { "reviews": "1" } }));
+        assert_eq!((w.folder("QA", 2), sh(&qa, &["rev-parse", "HEAD"])), (qa.clone(), sh(&w.repo(), &["rev-parse", "HEAD"])));
+        w.set(2, "pending");
+        assert_eq!((w.folder("QA", 2), sh(&qa, &["rev-parse", "HEAD"])), (qa.clone(), done));
         w.put(2, "Test login", "in_progress", "QA", json!({ "metadata": { "reviews": "99" } }));
-        assert_eq!(w.folder("QA", 2), qa);
+        assert!(w.why("QA", 2).contains("no worktree with the work of task #99"));
     }
 
     #[test]
@@ -2730,10 +3264,21 @@ mod tests {
             let how = format!("{policy:?} {escalate_to:?} {worktrees}");
             let lead = crate::prompt::render_lead(&team, "");
             // One way to hand over work, whether it is new or reopened.
-            let hand_over = ["then message the teammate", "give the teammate the task id", "message the teammate in a later step"];
-            assert_eq!(hand_over.iter().any(|t| lead.contains(t)), !worktrees, "{how}: {lead}");
+            assert_eq!(lead.contains("then message the teammate"), !worktrees, "{how}: {lead}");
+            let hand_over = ["Give the teammate the task id when you hand it over", "message the teammate, with the task id, in a later step"];
+            assert_eq!(hand_over.map(|t| lead.contains(t)), [!worktrees && policy != Adaptive, !worktrees && policy == Adaptive], "{how}: {lead}");
+            // TaskCreate drops an owner and what a task waits for, and links are metadata of one TaskUpdate too.
+            assert!(lead.contains("one TaskUpdate of it: `owner`") && lead.contains("`addBlockedBy`") && !lead.contains("`blockedBy`") && !lead.contains("with TaskCreate"), "{how}: {lead}");
+            assert_eq!((lead.contains("`metadata`, an object"), lead.matches("follows\": \"<").count()), (worktrees || policy != Fresh, usize::from(worktrees || policy != Fresh)), "{how}: {lead}");
             assert_eq!((lead.contains("do not message the teammate about it"), lead.contains("worktree")), (worktrees, worktrees), "{how}");
-            assert!(lead.matches("reopen that same task").count() == 1 && lead.matches("call ListAgents").count() == 1, "{how}: {lead}");
+            // One place for what to do with a change to finished work, and none for what a message of the app explains.
+            assert!(lead.matches("status back to `pending`").count() == 1 && lead.matches("call ListAgents").count() == 1 && !lead.contains("merged\":"), "{how}: {lead}");
+            // Nobody is asked for a check that nobody does.
+            team.members.pop();
+            let alone = crate::prompt::render_lead(&team, "");
+            let of_checks = ["one QA task", "for its check", "has passed its check"];
+            assert!(of_checks.iter().all(|t| lead.contains(t) == worktrees && !alone.contains(t)), "{how}: {alone}");
+            team.members.clone_from(&w.team.members);
             assert_eq!(lead.contains("remembers nothing"), policy == Adaptive, "{how}");
             // One place for the verdict, and one text on when to give none.
             for (member, spot, verdicts) in [(0, None, 0), (0, work.as_ref(), 0), (2, None, 0), (2, check.as_ref(), 1), (2, begun.as_ref(), 1)] {
@@ -2763,7 +3308,7 @@ mod tests {
         f.refresh_teams();
         f.workspaces.book(&team).finish();
         let book = f.workspaces.book(&team);
-        assert!(matches!(&book.workspaces[0].kind, Kind::Work { review: Some(c), waiting, .. } if *c == done && waiting.is_empty()), "{:?}", book.workspaces);
+        assert!(matches!(&book.workspaces[0].kind, Kind::Work { finished, .. } if finished["1"].commit == done), "{:?}", book.workspaces);
 
         // How long after a look the next one comes, for the displayed team, a running one, and one that is neither.
         let board = lists.board();
@@ -2879,7 +3424,7 @@ mod tests {
         fn card(&mut self, id: u32) -> String {
             let team = self.w.team.clone();
             let task = self.f.board.list(&team).unwrap().tasks.iter().find(|t| t.id == id.to_string()).unwrap().clone();
-            text(&draw(&egui::Context::default(), 400.0, None, |ui| self.f.workspaces.card(ui, &team, &task, &mut self.f.running)))
+            text(&draw(&egui::Context::default(), 400.0, None, |ui| self.f.workspaces.card(ui, &team, &task, &self.w.list, &mut self.f.running)))
         }
 
         fn tree(&self, id: u32) -> PathBuf {
@@ -2899,6 +3444,8 @@ mod tests {
         a.put(2, "pending", "Ann", json!({}));
         let check = json!({ "blockedBy": ["1"], "metadata": { "reviews": "1" } });
         a.put(3, "pending", "QA", check.clone());
+        // More work, on what QA has checked.
+        a.put(4, "pending", "Dev", json!({ "blockedBy": ["3"] }));
         a.start();
         assert_eq!(a.started(), [start("Dev", &dev, ""), start("Ann", &ann, "")]);
         assert!(a.told("Dev").len() == 1 && a.told("Dev")[0].contains("#1") && a.told("Ann")[0].contains("#2") && a.told("QA").is_empty());
@@ -2922,6 +3469,8 @@ mod tests {
         a.put(3, "in_progress", "QA", check.clone());
         a.verdict("QA", 1, "fail");
         a.put(3, "completed", "QA", check.clone());
+        // It reports that to the lead.
+        a.begin("T-lead");
         a.turn("QA", "q1");
         assert_eq!(a.started(), [start("QA", &repo, "")]);
         assert!(a.card(1).contains(&format!("QA: failed at {}", short(&first))) && !a.card(1).contains("out of date"), "{}", a.card(1));
@@ -2930,6 +3479,7 @@ mod tests {
         let branch = sh(&dev, &["branch", "--show-current"]);
         a.put(1, "pending", "Dev", json!({}));
         a.put(3, "pending", "QA", check.clone());
+        a.turn("T-lead", "l1");
         assert_eq!(a.started(), [start("Dev", &dev, "d1")]);
         assert!(a.told("Dev").last().unwrap().contains("Task #1, which you completed in this session, was reopened"));
         assert_eq!((sh(&dev, &["branch", "--show-current"]), sh(&dev, &["rev-parse", "HEAD"])), (branch, first.clone()));
@@ -2944,6 +3494,7 @@ mod tests {
         a.verdict("QA", 1, "pass");
         assert_eq!(a.started(), []);
         assert!(a.card(1).contains(&format!("QA: passed at {}", short(&second))) && a.card(3).contains(short(&second)), "{}", a.card(1));
+        assert_eq!(a.told("T-lead"), Vec::<String>::new());
 
         // The app is closed while Ann and QA are at it. They go on where their work is, QA in the session that completed its
         // task before. Dev is done.
@@ -2955,6 +3506,62 @@ mod tests {
     }
 
     #[test]
+    fn what_was_begun_on_work_that_is_done_again_waits_and_holds_nothing_up() {
+        for policy in crate::team::SessionPolicy::ALL {
+            let mut a = App::new(&format!("again-{}", policy.label()));
+            a.f.store.teams[0].sessions = policy;
+            let (dev, ann) = (a.tree(1), a.tree(3));
+            let check = json!({ "blockedBy": ["1"], "metadata": { "reviews": "1" } });
+            // One on another branch, and one on the same.
+            let (after, follows) = (json!({ "blockedBy": ["1"] }), json!({ "blockedBy": ["1"], "metadata": { "follows": "1" } }));
+            a.put(1, "pending", "Dev", json!({}));
+            a.start();
+            a.started();
+            a.put(1, "in_progress", "Dev", json!({}));
+            let first = commit(&dev, "f", "first");
+            a.put(1, "completed", "Dev", json!({}));
+            a.turn("Dev", "d1");
+            a.put(2, "pending", "QA", check.clone());
+            a.put(3, "pending", "Ann", after.clone());
+            a.put(5, "pending", "Dev", follows.clone());
+            a.started();
+            let note = |a: &App, name: &str| a.told(name).pop().unwrap() + a.agent(name).spot.as_ref().map_or("", |s| &s.note);
+            assert!(note(&a, "Ann").contains(&format!("git merge {first}")) && note(&a, "Dev").contains("task is #5"), "{policy:?}");
+            // Both begin, and end their turns before they are done.
+            a.put(3, "in_progress", "Ann", after.clone());
+            a.put(5, "in_progress", "Dev", follows.clone());
+            a.put(2, "in_progress", "QA", check.clone());
+            assert_eq!(a.started(), []);
+            a.turn("Ann", "a1");
+            let session = a.agent("Dev").session_id().unwrap_or("d2".into());
+            a.turn("Dev", &session);
+            assert_eq!(a.started(), []);
+            a.verdict("QA", 1, "fail");
+            a.put(2, "completed", "QA", check.clone());
+            a.begin("T-lead");
+            a.turn("QA", "q1");
+            a.started();
+            a.put(1, "pending", "Dev", json!({}));
+            a.put(2, "pending", "QA", check.clone());
+            a.turn("T-lead", "l1");
+            a.started();
+            let told = a.told("Dev").pop().unwrap();
+            assert!(numbers(&told)[0] == 1 && a.agent("Dev").status() == Status::Working && a.agent("Dev").cwd == dev.display().to_string(), "{policy:?}: {told}");
+            a.put(1, "in_progress", "Dev", json!({}));
+            let second = commit(&dev, "f", "second");
+            a.put(1, "completed", "Dev", json!({}));
+            let session = a.agent("Dev").session_id().unwrap_or("d3".into());
+            a.turn("Dev", &session);
+            a.started();
+            // The check is of the new commit, whatever became of #5, and Ann is told to bring that in.
+            let qa = PathBuf::from(&a.agent("QA").cwd);
+            assert!(a.agent("QA").status() == Status::Working && sh(&qa, &["rev-parse", "HEAD"]) == second, "{policy:?}");
+            assert!(a.agent("Ann").cwd == ann.display().to_string() && note(&a, "Ann").contains(&format!("git merge {second}")), "{policy:?}: {}", note(&a, "Ann"));
+            assert!(numbers(&a.told("Dev").pop().unwrap())[0] == 5 && a.told("T-lead").is_empty(), "{policy:?}: {:?}", a.told("T-lead"));
+        }
+    }
+
+    #[test]
     fn a_failed_setup_is_reported_once_and_the_task_starts_when_it_is_put_right() {
         let mut a = App::new("failed-setup");
         a.put(1, "pending", "Dev", json!({}));
@@ -2963,11 +3570,16 @@ mod tests {
         // In the way of the worktree, which Git has not been asked for yet.
         fs::create_dir(a.tree(1)).unwrap();
         assert_eq!(a.started(), []);
-        let said = a.agent("Dev").take_notifications();
-        assert!(said.len() == 1 && said[0].contains("task #1 of Dev") && said[0].contains("is not a worktree"), "{said:?}");
+        let said = std::mem::take(&mut a.f.planner.alerts);
+        assert!(said.len() == 1 && said[0].1.contains("task #1 of Dev") && said[0].1.contains("is not a worktree"), "{said:?}");
         let lead = a.told("T-lead");
         assert!(lead.len() == 1 && lead[0].contains("Not started: task #1 of Dev") && a.told("Dev").is_empty(), "{lead:?}");
         assert!(a.card(1).contains("Paused, its worktree is not set up"), "{}", a.card(1));
+        // An agent's own notification can begin like that one.
+        let own = ("T".to_string(), "Not started: the nightly build".to_string(), false);
+        a.f.notifications = vec![(said[0].0.clone(), said[0].1.clone(), true), own.clone()];
+        a.f.refresh_teams();
+        assert_eq!(a.f.notifications.len(), 2);
 
         // It does not hold up another task.
         a.put(2, "pending", "Dev", json!({}));
@@ -2979,7 +3591,18 @@ mod tests {
         a.put(2, "completed", "Dev", json!({}));
         a.turn("Dev", "d2");
         assert_eq!(a.started(), [start("Dev", &tree, "")]);
-        assert!(a.agent("Dev").take_notifications().is_empty() && a.told("T-lead").len() == 1);
+        assert!(a.f.planner.alerts.is_empty() && a.told("T-lead").len() == 1);
+        assert_eq!(a.f.notifications, [own], "that pause is over");
+
+        // Nor is it lost when the agent is restarted for that other task at the same time.
+        let mut a = App::new("failed-setup-restart");
+        a.put(1, "pending", "Dev", json!({}));
+        a.put(2, "pending", "Dev", json!({}));
+        a.start();
+        a.f.refresh_teams();
+        fs::create_dir(a.tree(1)).unwrap();
+        assert_eq!(a.started(), [start("Dev", &a.tree(2), "")]);
+        assert_eq!(a.f.planner.alerts.len(), 1, "for the user, whatever becomes of the agent");
     }
 
     #[test]
@@ -2998,9 +3621,11 @@ mod tests {
 
         a.f.store.teams[0].worktrees = true;
         a.put(2, "pending", "Dev", json!({}));
-        assert_eq!(a.started(), []);
+        // Those with nothing to do are told by a restart, for which they do not have to answer.
+        assert_eq!(a.started(), [start("Ann", &repo, ""), start("QA", &repo, "")]);
+        assert!(a.told("Ann").is_empty());
         let lead = a.told("T-lead");
-        assert!(lead.len() == 1 && lead[0].contains("turned on Git worktrees") && a.w.trees() == 0, "{lead:?}");
+        assert!(lead.len() == 1 && lead[0].contains("turned on Git worktrees") && lead[0].contains("do not commit it") && a.w.trees() == 0, "{lead:?}");
         a.turn("T-lead", "l1");
         a.put(1, "completed", "Dev", json!({}));
         a.turn("Dev", "d1");
@@ -3009,9 +3634,9 @@ mod tests {
         a.put(2, "in_progress", "Dev", json!({}));
         a.f.store.teams[0].worktrees = false;
         a.turn("Dev", "d2");
-        assert_eq!(a.started(), []);
+        assert_eq!(a.started(), [start("Ann", &repo, ""), start("QA", &repo, "")]);
         let lead = a.told("T-lead");
-        assert!(lead.len() == 2 && lead[1].contains("turned off Git worktrees"), "{lead:?}");
+        assert!(lead.len() == 2 && lead[1].contains("turned off Git worktrees") && lead[1].contains("do not hand it over again"), "{lead:?}");
         // The next one is done as without worktrees, and the last one goes on in its own when it is reopened.
         a.put(3, "pending", "Dev", json!({}));
         a.put(2, "completed", "Dev", json!({}));
@@ -3026,7 +3651,7 @@ mod tests {
     }
 
     /// Draws `add` in a panel of `width`, clicks the text `click` if given, and returns the texts and where they are.
-    fn draw(ctx: &egui::Context, width: f32, click: Option<&str>, mut add: impl FnMut(&mut egui::Ui)) -> Vec<(egui::Rect, String)> {
+    pub fn draw(ctx: &egui::Context, width: f32, click: Option<&str>, mut add: impl FnMut(&mut egui::Ui)) -> Vec<(egui::Rect, String)> {
         let mut frame = |events| {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1000.0));
             let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
@@ -3063,7 +3688,7 @@ mod tests {
         let mut card = |w: &mut World, id: u32, click: Option<&str>| {
             let task = w.list.tasks.iter().find(|t| t.id == id.to_string()).unwrap().clone();
             // The tasks panel at its narrowest, less its margins.
-            let texts = draw(&ctx, 184.0, click, |ui| w.spaces.card(ui, &team, &task, &mut running));
+            let texts = draw(&ctx, 184.0, click, |ui| w.spaces.card(ui, &team, &task, &w.list, &mut running));
             assert!(texts.iter().all(|(rect, _)| rect.right() <= 184.5), "too wide: {texts:?}");
             (text(&texts), running.values().next().unwrap().log(|l| l.iter().count()))
         };
@@ -3082,19 +3707,37 @@ mod tests {
         w.set(1, "completed");
         w.settle();
         let (shown, sent) = card(&mut w, 1, Some("Ask Dev to commit"));
-        assert!(shown.contains("The check waits: 1 uncommitted file") && sent == 1, "{shown}");
+        assert!(shown.contains("Not ready to be checked or merged: uncommitted files: 1") && sent == 1, "{shown}");
         let shown = card(&mut w, 1, Some("Review the last commit anyway")).0;
-        assert!(shown.contains(&format!("To check: commit {}", short(&first))), "{shown}");
+        assert!(shown.contains(&format!("Finished at commit {}", short(&first))), "{shown}");
 
         w.put(2, "Test login", "pending", "QA", json!({ "blockedBy": ["1"] }));
         let qa = w.folder("QA", 2);
-        w.spaces.verdict(&w.team.clone(), "QA", &qa.display().to_string(), "1", true);
+        w.verdict("QA", &qa, "1", true);
         w.settle();
         let verdict = format!("QA: passed at {}", short(&first));
+        // Done, but without a verdict; also when somebody else recorded one.
+        let kind = w.book().workspaces[0].kind.clone();
+        w.set(2, "completed");
+        w.settle();
+        if let Kind::Work { verdicts, .. } = &mut w.book().workspaces[0].kind {
+            verdicts[0].by = "Ann".into();
+        }
+        assert!(card(&mut w, 1, None).0.contains("Checked by QA, no result recorded"));
+        // Not of what is out of date by now.
+        if let Kind::Work { finished, .. } = &mut w.book().workspaces[0].kind {
+            finished.get_mut("1").unwrap().commit = base;
+        }
+        assert!(!card(&mut w, 1, None).0.contains("Checked by"));
+        w.book().workspaces[0].kind = kind;
+        assert!(!card(&mut w, 1, None).0.contains("Checked by"));
         let shown = (card(&mut w, 1, None).0, card(&mut w, 2, None).0);
         assert!(shown.0.contains(&verdict) && shown.1.contains(&format!("Checks commit {} of #1", short(&first))) && !(shown.0.clone() + &shown.1).contains("out of date"), "{shown:?}");
-        // A later commit.
+        // Finished again, at a later commit.
+        w.set(1, "in_progress");
+        w.settle();
         commit(&dev, "f", "second");
+        w.set(1, "completed");
         w.settle();
         let shown = (card(&mut w, 1, None).0, card(&mut w, 2, None).0);
         let stale = format!("{verdict}, out of date");
@@ -3197,5 +3840,525 @@ mod tests {
         assert!(shown.contains("Not available: fatal: not a git repository") && !w.team.worktrees, "{shown}");
         w.team.directory = String::new();
         assert!(settings(&mut w, &running, &sessions, None).contains("the team has no directory"));
+    }
+
+    /// A task of a random run as it really is, whatever the app believes.
+    #[derive(Clone, Debug, Default)]
+    struct Real {
+        status: &'static str,
+        owner: Option<&'static str>,
+        after: Vec<u32>,
+        follows: Option<u32>,
+        /// What it checks; empty for work.
+        of: Vec<u32>,
+        /// The commit it was last finished at; None also while it was completed with changes that are not committed.
+        finished: Option<String>,
+        /// What QA said last, and of which commit.
+        verdict: Option<(String, bool)>,
+        /// How often it is still going to fail; for a check of several, how often one of them does although it is fine by
+        /// itself.
+        fails: usize,
+        /// The commit whose changes the lead brought over without a merge, and the one it said that of.
+        squashed: Option<String>,
+        merged: Option<String>,
+        /// A check that the lead marked completed though nobody did it.
+        closed: bool,
+    }
+
+    /// What the lead is going to do.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Act {
+        Own(u32),
+        Reopen(u32),
+        Merge(u32),
+        /// Merges it, or says that its changes are there already.
+        Land(u32),
+        Tidy(u32),
+    }
+
+    const MEMBERS: [&str; 3] = ["Dev", "Ann", "QA"];
+
+    /// A random run: a lead, two developers and QA that do as their prompts and the app's messages say, one step at a time,
+    /// between the refreshes of the whole app.
+    struct Office {
+        a: App,
+        rng: crate::sessions::tests::Rng,
+        tasks: BTreeMap<u32, Real>,
+        /// The task each member is on in its turn, how far it is, and what has to be in its folder once it has merged.
+        doing: BTreeMap<&'static str, (u32, usize, Vec<String>)>,
+        /// The same for those that ended their turn before they were done, and in which folder: until somebody answers, or
+        /// the app starts them on something.
+        asks: BTreeMap<&'static str, (String, (u32, usize, Vec<String>))>,
+        todo: VecDeque<Act>,
+        /// How many of the app's messages the lead has read, and how many there were of tasks that are not started.
+        read: usize,
+        news: usize,
+        /// The most of those that there can be.
+        reasons: usize,
+        /// The files that are not committed.
+        files: BTreeMap<PathBuf, String>,
+        commits: Vec<String>,
+        /// How many requests of the user are still to come.
+        requests: usize,
+        counter: usize,
+    }
+
+    /// The numbers of the tasks a text names, in its order.
+    fn numbers(text: &str) -> Vec<u32> {
+        text.split('#').skip(1).filter_map(|t| t.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).collect()
+    }
+
+    fn has_commit(dir: &Path, commit: &str) -> bool {
+        run(git(dir).args(["merge-base", "--is-ancestor", commit, "HEAD"]), READ).is_ok()
+    }
+
+    impl Office {
+        fn new(seed: u64) -> Self {
+            let mut a = App::new(&format!("office-{seed}"));
+            let mut rng = crate::sessions::tests::Rng(seed);
+            let team = &mut a.f.store.teams[0];
+            team.sessions = crate::team::SessionPolicy::ALL[seed as usize % 3];
+            team.escalate_to = ["", "opus"][rng.below(2)].into();
+            a.w.team = team.clone();
+            a.start();
+            let requests = 3 + rng.below(3);
+            Self { a, rng, requests, tasks: BTreeMap::new(), doing: BTreeMap::new(), asks: BTreeMap::new(), todo: VecDeque::new(), read: 0, news: 0, reasons: 0, files: BTreeMap::new(), commits: Vec::new(), counter: 0 }
+        }
+
+        fn write(&self, id: u32) {
+            let t = &self.tasks[&id];
+            let ids = |ids: &[u32]| ids.iter().map(u32::to_string).collect::<Vec<_>>();
+            let mut links = serde_json::Map::new();
+            if let [of] = t.of[..] {
+                links.insert("reviews".into(), of.to_string().into());
+            }
+            links.extend(t.follows.map(|id| ("follows".to_string(), id.to_string().into())));
+            links.extend(t.merged.clone().map(|c| ("merged".to_string(), c.into())));
+            let owner = t.owner.map(|o| crate::prompt::tagged(o, &self.a.f.tags["T"]));
+            self.a.put(id, t.status, "", json!({ "owner": owner, "blockedBy": ids(&t.after), "metadata": links }));
+        }
+
+        fn set(&mut self, id: u32, status: &'static str) {
+            self.tasks.get_mut(&id).unwrap().status = status;
+            self.write(id);
+        }
+
+        /// Puts a task on the list as TaskCreate does, without what it takes a TaskUpdate for.
+        fn create(&mut self, task: Real) -> u32 {
+            let id = self.tasks.len() as u32 + 1;
+            self.reasons += 1;
+            self.tasks.insert(id, Real { status: "pending", ..Real::default() });
+            self.write(id);
+            self.tasks.insert(id, Real { status: "pending", ..task });
+            id
+        }
+
+        fn works(&self) -> Vec<u32> {
+            self.tasks.iter().filter(|(_, t)| t.of.is_empty()).map(|(id, _)| *id).collect()
+        }
+
+        fn checks(&self, of: u32) -> impl Iterator<Item = u32> {
+            self.tasks.iter().filter(|(_, t)| t.of == [of]).map(|(id, _)| *id).collect::<Vec<_>>().into_iter()
+        }
+
+        /// The work that the task is, or is the check of.
+        fn pieces(&self, id: u32) -> Vec<u32> {
+            if self.tasks[&id].of.is_empty() { vec![id] } else { self.tasks[&id].of.clone() }
+        }
+
+        /// One that is on the list already, so no two wait for each other.
+        fn plan(&mut self) {
+            self.requests -= 1;
+            let all: Vec<u32> = self.tasks.keys().copied().collect();
+            let after = (0..self.rng.below(3)).filter_map(|_| self.rng.pick(&all)).collect();
+            let follows = self.rng.pick(&self.works()).filter(|_| self.rng.below(4) == 0);
+            let (owner, fails) = (Some(MEMBERS[self.rng.below(2)]), self.rng.below(4).saturating_sub(1));
+            let work = self.create(Real { owner, after, follows, fails, ..Real::default() });
+            self.todo.push_back(Act::Own(work));
+            if self.rng.below(3) > 0 {
+                let check = self.create(Real { owner: Some("QA"), after: vec![work], of: vec![work], ..Real::default() });
+                self.todo.push_back(Act::Own(check));
+            } else {
+                self.tasks.get_mut(&work).unwrap().fails = 0;
+            }
+            let works = self.works();
+            if works.len() > 1 && self.rng.below(3) == 0 {
+                let of = vec![work, works[self.rng.below(works.len() - 1)]];
+                let fails = self.rng.below(4).saturating_sub(2);
+                let check = self.create(Real { owner: Some("QA"), after: of.clone(), of, fails, ..Real::default() });
+                self.todo.push_back(Act::Own(check));
+            }
+        }
+
+        fn working(&self, name: &str) -> bool {
+            self.a.agent(name).status() == crate::runner::Status::Working
+        }
+
+        /// The agent is in a session from here on: that of before, or a new one.
+        fn turn_begins(&mut self, name: &str) {
+            self.counter += 1;
+            let agent = self.a.agent(name);
+            let session = agent.session_id().unwrap_or_else(|| format!("{name}-{}", self.counter));
+            agent.replay(Some(&json!({ "type": "system", "session_id": session }).to_string()));
+        }
+
+        fn turn_ends(&mut self, name: &str) {
+            let session = self.a.agent(name).session_id().unwrap();
+            self.a.turn(name, &session);
+        }
+
+        fn tree(&mut self, id: u32) -> PathBuf {
+            let id = id.to_string();
+            self.a.f.workspaces.book(&self.a.w.team).workspaces.iter().find(|w| !w.cleared && w.tasks.iter().any(|(t, _)| *t == id)).unwrap().path.clone()
+        }
+
+        fn commit_all(&mut self, dir: &Path) {
+            // One that went on with the same branch while this one waited can have committed it.
+            if !self.files.keys().any(|f| f.starts_with(dir)) {
+                return;
+            }
+            sh(dir, &["add", "--all"]);
+            sh(dir, &["commit", "-m", "work"]);
+            self.commits.push(sh(dir, &["rev-parse", "HEAD"]));
+            self.files.retain(|file, _| !file.starts_with(dir));
+        }
+
+        /// A refresh of the app, and what has to hold after it.
+        fn refresh(&mut self) {
+            let team = self.a.w.team.clone();
+            // Time passes for the app as the seed has it, not as the machine does.
+            self.a.f.workspaces.book(&team).looked = Some(Instant::now()).filter(|_| self.rng.below(4) > 0);
+            self.a.f.refresh_teams();
+            while self.a.f.workspaces.book(&team).busy.as_ref().is_some_and(|b| !b.thread.is_finished()) {
+                thread::yield_now();
+            }
+            assert_eq!(self.a.f.planner.alerts, [], "nothing is for the user to put right");
+            for (file, text) in &self.files {
+                assert_eq!(fs::read_to_string(file).ok().as_ref(), Some(text), "{}", file.display());
+            }
+            let repo = self.a.w.repo();
+            for name in MEMBERS {
+                if !self.working(name) || self.doing.contains_key(name) {
+                    continue;
+                }
+                let id = numbers(self.a.told(name).last().unwrap())[0];
+                let (task, cwd) = (self.tasks[&id].clone(), PathBuf::from(&self.a.agent(name).cwd));
+                assert!(task.owner == Some(name) && task.status != "completed" && cwd != repo, "{name} is started on #{id} in {}: {task:?}", cwd.display());
+                let mut brings = Vec::new();
+                let first = task.status == "pending";
+                for before in &task.after {
+                    assert!(!first || self.tasks[before].status == "completed", "#{id} is started before #{before} is done");
+                }
+                if task.of.is_empty() {
+                    for piece in task.after.iter().filter(|_| first).flat_map(|id| self.pieces(*id)) {
+                        let of = &self.tasks[&piece];
+                        let commit = of.finished.clone().filter(|_| of.status == "completed").expect("it is started on work that is finished");
+                        assert_ne!(of.verdict, Some((commit.clone(), false)), "#{id} is started on #{piece}, which failed");
+                        brings.push(commit);
+                    }
+                    // What was done for it before is there.
+                    brings.extend(task.finished);
+                } else {
+                    let head = sh(&cwd, &["rev-parse", "HEAD"]);
+                    for of in &task.of {
+                        let of = &self.tasks[of];
+                        let commit = of.finished.as_ref().unwrap();
+                        let landed = task.of.len() > 1 && (of.squashed.as_ref() == Some(commit) || has_commit(&cwd, commit));
+                        assert!(head == *commit || landed, "#{id} checks {head}, not {commit}: {of:?}");
+                    }
+                }
+                self.doing.insert(name, (id, 0, brings));
+                self.asks.remove(name);
+            }
+            let mut folders: Vec<&String> = MEMBERS.iter().filter(|m| self.working(m)).map(|m| &self.a.agent(m).cwd).collect();
+            folders.sort();
+            assert!(folders.windows(2).all(|two| two[0] != two[1]), "two agents are at work in one folder: {folders:?}");
+        }
+
+        /// Somebody answers the member, if its task can go on where it was.
+        fn answer(&mut self, name: &'static str) {
+            let Some((cwd, (id, ..))) = self.asks.get(name).cloned() else { return };
+            // What was finished on the same branch gets the commit that the app sees first.
+            let seen = self.a.f.workspaces.book(&self.a.w.team).workspaces.iter().filter(|w| w.path == Path::new(&cwd)).all(|w| match &w.kind {
+                Kind::Work { finished, .. } => w.tasks.iter().map(|(id, _)| (id, &self.tasks[&id.parse().unwrap()])).all(|(id, t)| t.status != "completed" || finished.get(id).map(|f| &f.commit) == t.finished.as_ref()),
+                Kind::Review { .. } => true,
+            });
+            let free = seen && self.tasks[&id].after.iter().all(|id| self.tasks[id].status == "completed") && !MEMBERS.iter().any(|m| self.working(m) && self.a.agent(m).cwd == cwd);
+            if free && self.a.agent(name).cwd == cwd && self.rng.below(4) == 0 {
+                self.a.begin(name);
+                self.turn_begins(name);
+                self.doing.extend(self.asks.remove(name).map(|(_, was)| (name, was)));
+            }
+        }
+
+        /// The next thing the member does in its turn.
+        fn member(&mut self, name: &'static str) {
+            let Some((id, step, brings)) = self.doing.get(name).cloned() else { return self.answer(name) };
+            let cwd = PathBuf::from(&self.a.agent(name).cwd);
+            if (1..4).contains(&step) && self.rng.below(12) == 0 {
+                self.turn_ends(name);
+                self.asks.extend(self.doing.remove(name).map(|was| (name, (cwd.display().to_string(), was))));
+                return;
+            }
+            let work = self.tasks[&id].of.is_empty();
+            let mut next = step + 1;
+            match step {
+                0 => {
+                    self.turn_begins(name);
+                    self.set(id, "in_progress");
+                }
+                1 if work => {
+                    let agent = self.a.agent(name);
+                    let note = agent.spot.as_ref().unwrap().note.clone() + self.a.told(name).last().unwrap();
+                    let mut merges: Vec<&str> = note.split("`git merge ").skip(1).map(|t| t.split('`').next().unwrap()).collect();
+                    merges.dedup();
+                    for commit in merges {
+                        // Each task has a file of its own. Where two versions of one meet, that of the work itself is the newer.
+                        let side = if has_commit(&self.a.w.repo(), commit) { "ours" } else { "theirs" };
+                        sh(&cwd, &["merge", "-X", side, "-m", "merge", commit]);
+                    }
+                    for commit in brings {
+                        assert!(has_commit(&cwd, &commit), "{name} cannot get {commit} for #{id}: {note}");
+                    }
+                    self.commits.push(sh(&cwd, &["rev-parse", "HEAD"]));
+                }
+                2 if work => {
+                    self.counter += 1;
+                    let (file, text) = (cwd.join(format!("task-{id}")), format!("{}", self.counter));
+                    fs::write(&file, &text).unwrap();
+                    self.files.insert(file, text);
+                    // The user or a teammate asks for something else: it goes on the list.
+                    if self.requests > 0 && self.rng.below(8) == 0 {
+                        self.requests -= 1;
+                        let asked = self.create(Real { owner: Some(name), ..Real::default() });
+                        self.write(asked);
+                    }
+                }
+                3 if work => match self.rng.below(6) {
+                    // It forgets to.
+                    0 => {}
+                    1 | 2 => {
+                        self.commit_all(&cwd);
+                        next = 2;
+                    }
+                    _ => self.commit_all(&cwd),
+                },
+                1 => {
+                    let (head, check) = (sh(&cwd, &["rev-parse", "HEAD"]), self.tasks[&id].clone());
+                    let bad = self.rng.pick(&check.of).filter(|_| check.fails > 0);
+                    for of in check.of.iter().copied() {
+                        let work = self.tasks.get_mut(&of).unwrap();
+                        let there = |c: &String| work.status == "completed" && (has_commit(&cwd, c) || work.squashed.as_ref() == Some(c));
+                        // One of several can have been done again since they were merged.
+                        let Some(commit) = (if check.of.len() == 1 { Some(head.clone()) } else { work.finished.clone().filter(there) }) else { continue };
+                        let pass = work.fails == 0 && bad != Some(of);
+                        work.fails = work.fails.saturating_sub(1);
+                        work.verdict = Some((commit, pass));
+                        self.a.verdict(name, of, if pass { "pass" } else { "fail" });
+                    }
+                    self.tasks.get_mut(&id).unwrap().fails = check.fails.saturating_sub(1);
+                    next = 4;
+                }
+                4 => {
+                    if work {
+                        let clean = !self.files.keys().any(|f| f.starts_with(&cwd));
+                        self.tasks.get_mut(&id).unwrap().finished = clean.then(|| sh(&cwd, &["rev-parse", "HEAD"]));
+                        self.reasons += 1;
+                    }
+                    self.set(id, "completed");
+                }
+                _ => {
+                    self.turn_ends(name);
+                    self.doing.remove(name);
+                    self.report(id);
+                    return;
+                }
+            }
+            self.doing.get_mut(name).unwrap().1 = next;
+        }
+
+        /// The lead reads that a task was completed.
+        fn report(&mut self, id: u32) {
+            let task = self.tasks[&id].clone();
+            let failed: Vec<Act> = task.of.iter().filter(|of| self.tasks[of].verdict.as_ref().is_some_and(|(_, pass)| !pass)).map(|of| Act::Reopen(*of)).collect();
+            match task.of[..] {
+                _ if !failed.is_empty() => self.todo.extend(failed.into_iter().chain([Act::Reopen(id)])),
+                // The work was done again during the check, or still is.
+                [of] if self.tasks[&of].status != "completed" || self.tasks[&of].verdict.as_ref().map(|(c, _)| c) != self.tasks[&of].finished.as_ref() => self.todo.push_back(Act::Reopen(id)),
+                // It merges what passed at once, or when it is told that it has to.
+                [of] if self.rng.below(3) > 0 => self.todo.push_back(Act::Merge(of)),
+                [] if self.rng.below(3) == 0 => self.todo.push_back(Act::Merge(id)),
+                _ => {}
+            }
+            // The user wants something else after all.
+            if self.rng.below(12) == 0 {
+                let works = self.pieces(id);
+                let checks: Vec<u32> = works.iter().flat_map(|of| self.checks(*of)).collect();
+                self.todo.extend(works.into_iter().chain(checks).map(Act::Reopen));
+            }
+        }
+
+        fn lead(&mut self) {
+            let name = "T-lead";
+            if self.a.agent(name).status() == crate::runner::Status::Exited {
+                // The user starts it again.
+                if self.rng.below(5) == 0 {
+                    let (team, f) = (self.a.w.team.clone(), &mut self.a.f);
+                    let agent = &f.running[&("T".to_string(), name.to_string())];
+                    let r = crate::sessions::Restart { team: "T".into(), agent: name.into(), resume: agent.conversation(), ..Default::default() };
+                    crate::sessions::restart_by_hand(&team, r, None, &mut f.running, &mut f.tags, &mut f.planner, &mut f.ledger, &f.board, &mut f.workspaces);
+                    // It is told again of what it has to do something about.
+                    self.reasons += self.tasks.len();
+                }
+                return;
+            }
+            if !self.working(name) {
+                if !self.todo.is_empty() || self.requests > 0 && self.rng.below(4) == 0 {
+                    self.a.begin(name);
+                    self.turn_begins(name);
+                }
+                return;
+            }
+            self.turn_begins(name);
+            let told = self.a.told(name);
+            for text in &told[self.read..] {
+                // It waits for a member that waits for an answer.
+                if text.contains("is not completed yet") || text.contains("is being worked on") || text.contains("in the same worktree, so") {
+                    continue;
+                }
+                self.news += 1;
+                if text.contains("not ready to be checked or merged") {
+                    self.todo.extend(numbers(text).first().copied().map(Act::Tidy));
+                    continue;
+                }
+                let (what, why) = text.lines().next().unwrap().split_once(". ").unwrap();
+                let id = numbers(why).first().copied();
+                self.todo.extend(match id {
+                    _ if why.starts_with("It has no owner") => numbers(what).into_iter().map(Act::Own).collect(),
+                    Some(id) if why.contains("failed its check: reopen it") => [Act::Reopen(id)].into_iter().chain(self.checks(id).map(Act::Reopen)).collect(),
+                    Some(id) if why.contains("uncommitted files") => vec![Act::Tidy(id)],
+                    Some(_) if why.contains("merge its branch") => numbers(why).into_iter().map(Act::Land).collect(),
+                    _ => panic!("the lead does not know what to do: {text}"),
+                });
+            }
+            self.read = told.len();
+            match self.todo.pop_front() {
+                Some(act) => self.act(act),
+                None if self.requests > 0 && self.rng.below(2) == 0 => self.plan(),
+                None => self.turn_ends(name),
+            }
+        }
+
+        fn act(&mut self, act: Act) {
+            let repo = self.a.w.repo();
+            match act {
+                // Sometimes it ends its turn before that, as when the user interrupts it.
+                Act::Own(_) if self.rng.below(12) == 0 => {}
+                Act::Own(id) if !self.tasks[&id].of.is_empty() && self.rng.below(10) == 0 => {
+                    self.tasks.get_mut(&id).unwrap().closed = true;
+                    self.set(id, "completed");
+                }
+                Act::Own(id) => self.write(id),
+                Act::Reopen(id) if self.tasks[&id].status == "completed" => {
+                    if self.tasks[&id].of.is_empty() && self.rng.below(5) == 0 {
+                        self.tasks.get_mut(&id).unwrap().owner = Some(MEMBERS[self.rng.below(2)]);
+                    }
+                    self.reasons += 1;
+                    self.tasks.get_mut(&id).unwrap().closed = false;
+                    self.set(id, "pending");
+                }
+                Act::Reopen(_) => {}
+                Act::Tidy(id) => {
+                    // It has the developer do that, who is not at work there.
+                    let dir = self.tree(id);
+                    if MEMBERS.iter().any(|m| self.working(m) && Path::new(&self.a.agent(m).cwd) == dir) {
+                        self.todo.push_back(act);
+                    } else if self.files.keys().any(|f| f.starts_with(&dir)) {
+                        self.commit_all(&dir);
+                        let head = sh(&dir, &["rev-parse", "HEAD"]);
+                        for id in self.works() {
+                            if self.tasks[&id].status == "completed" && self.tasks[&id].finished.is_none() && self.tree(id) == dir {
+                                self.tasks.get_mut(&id).unwrap().finished = Some(head.clone());
+                            }
+                        }
+                    }
+                }
+                Act::Merge(id) | Act::Land(id) => {
+                    let task = self.tasks.get_mut(&id).unwrap();
+                    let Some(commit) = task.finished.clone().filter(|_| task.status == "completed") else { return };
+                    if matches!(act, Act::Land(_)) && task.squashed.as_ref() == Some(&commit) {
+                        task.merged = Some(short(&commit).into());
+                        return self.write(id);
+                    }
+                    if self.rng.below(3) == 0 {
+                        task.squashed = Some(commit.clone());
+                        sh(&repo, &["merge", "--squash", "-X", "theirs", &commit]);
+                        let _ = run(git(&repo).args(["commit", "-m", "squash"]), READ);
+                    } else {
+                        sh(&repo, &["merge", "-X", "theirs", "-m", "merge", &commit]);
+                    }
+                }
+            }
+        }
+
+        fn done(&self) -> bool {
+            self.requests == 0 && self.todo.is_empty() && self.doing.is_empty() && self.tasks.values().all(|t| t.status == "completed")
+        }
+
+        fn run(&mut self) {
+            for _ in 0..3000 {
+                self.refresh();
+                if self.done() {
+                    break;
+                }
+                for name in MEMBERS {
+                    (0..self.rng.below(3)).for_each(|_| self.member(name));
+                }
+                (0..self.rng.below(3)).for_each(|_| self.lead());
+                match self.rng.below(150) {
+                    0 => self.a.agent("T-lead").replay(None),
+                    1 => {
+                        // What was seen last is saved when the app is closed.
+                        self.a.f.stop(None);
+                        self.a.restart();
+                        // The new lead reads on the list what nobody reports any more.
+                        self.asks.clear();
+                        for (id, ..) in std::mem::take(&mut self.doing).into_values().filter(|(_, step, _)| *step > 4) {
+                            self.report(id);
+                        }
+                        self.read = 0;
+                        self.tasks.keys().for_each(|id| self.write(*id));
+                        self.reasons += self.tasks.len();
+                    }
+                    _ => {}
+                }
+            }
+            assert!(self.done(), "not done: {:#?}\n{:?}\n{:?}", self.tasks, self.doing, self.a.told("T-lead"));
+            for (id, task) in self.tasks.iter().filter(|(_, t)| t.of.len() == 1 && !t.closed) {
+                let of = &self.tasks[&task.of[0]];
+                assert!(of.finished.is_none() || of.verdict == of.finished.clone().map(|c| (c, true)), "#{id} did not end with the check of what was done last: {of:?}");
+            }
+            let kept = sh(&self.a.w.repo(), &["rev-list", "--branches"]);
+            assert!(self.commits.iter().all(|c| kept.contains(c)), "a commit is on no branch");
+            assert!(self.news <= self.reasons, "{} messages to the lead, with {} reasons to send one", self.news, self.reasons);
+        }
+    }
+
+    /// More runs: `CREWLOOM_RUNS=300 cargo test whole_teams`, and one again: `CREWLOOM_RUN=17`.
+    #[test]
+    fn whole_teams_get_everything_done_and_lose_nothing() {
+        let number = |name| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
+        let runs = number("CREWLOOM_RUN").map_or(0..number("CREWLOOM_RUNS").unwrap_or(9), |n| n..n + 1);
+        let (next, end) = (std::sync::atomic::AtomicU64::new(runs.start), runs.end);
+        thread::scope(|scope| {
+            for _ in 0..thread::available_parallelism().map_or(2, |n| n.get().min(9)) {
+                scope.spawn(|| {
+                    while let Some(seed) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).filter(|s| *s < end) {
+                        let run = std::panic::catch_unwind(|| Office::new(seed).run());
+                        assert!(run.is_ok(), "in run {seed}");
+                    }
+                });
+            }
+        });
     }
 }

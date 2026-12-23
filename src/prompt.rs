@@ -110,21 +110,17 @@ pub fn render_lead(team: &Team, tag: &str) -> String {
          for your teammates, hand it over, follow up, enforce the team rules, and report the outcome to the user. \
          Do not do a teammate's work yourself and do not spawn subagents or teammates for it.\n\n\
          ## Shared task list\n\
-         The whole team shares one task list. Plan with it: TaskCreate one task per piece of work, with `owner` set \
-         to the teammate who does it and `blockedBy` for ordering (QA after the developer)",
+         The whole team shares one task list. Plan with it: one task per piece of work. TaskCreate each task; it ignores an \
+         owner and an order. Then one TaskUpdate of it: `owner`, the teammate who does it, `addBlockedBy`, the tasks it \
+         waits for (QA after the developer)",
     );
-    // With worktrees the app does that.
-    out.push_str(if team.worktrees { "" } else { ", then give the teammate the task id when you hand it over" });
-    out.push_str(". Keep the list true: it is what the user watches.\n\n");
-    out.push_str(if team.worktrees { worktree_sessions_section(team.sessions) } else { sessions_section(team.sessions) });
-    if team.worktrees {
-        out.push_str(
-            "When you do message a teammate, for example to answer a question, the app may just be restarting it, which \
-             takes a few seconds: if SendMessage says the teammate is not reachable, call ListAgents and send it again \
-             only once it lists the teammate's exact name. If it does not, end your turn: the app tells you when the \
-             teammate is ready.\n\n",
-        );
+    if team.worktrees || team.sessions != SessionPolicy::Fresh {
+        out.push_str(", and `metadata`, an object with the links described below");
     }
+    // With worktrees the app does that, and for the Adaptive policy there is more to say about it.
+    out.push_str(if team.worktrees || team.sessions == SessionPolicy::Adaptive { "" } else { ". Give the teammate the task id when you hand it over" });
+    out.push_str(". Keep the list true: it is what the user watches.\n\n");
+    out += &sessions_section(team.sessions, team.worktrees);
     out.push_str(
         "## Notifications\n\
          When an event matches a notification rule in the team rules (for example \"notify me when a PR is \
@@ -152,80 +148,62 @@ pub fn render_lead(team: &Team, tag: &str) -> String {
     out
 }
 
-/// What the lead must know of its teammates' sessions.
-fn sessions_section(policy: SessionPolicy) -> &'static str {
-    match policy {
-        SessionPolicy::Fresh => {
-            "Each teammate starts a new session after it completes a task, so it does not remember earlier tasks. For \
-             a change to work a teammate already completed, do not create a new task: reopen that same task first \
-             (TaskUpdate its status back to `pending` and add what to change to its description), then message the \
-             teammate. The app puts the teammate back on the session that completed the task, so it keeps that \
-             context, and points it at the task. The restart takes a few seconds: if SendMessage says the teammate \
-             is not reachable, call ListAgents and send it again only once it lists the teammate's exact name. If it \
-             does not, end your turn: the app tells you when the teammate is ready.\n\n"
-        }
+/// What the lead must know of its teammates' sessions. With worktrees, `worktree::lead_section` says when to reopen or link
+/// a task.
+fn sessions_section(policy: SessionPolicy, worktrees: bool) -> String {
+    let remembers = match policy {
+        SessionPolicy::Fresh => "Each teammate starts a new session after it completes a task, so it does not remember earlier tasks.",
         SessionPolicy::Persistent => {
-            "Each teammate keeps its session from task to task, so it remembers its earlier work until the user gives \
-             it a new session. For a change to work a teammate already completed, do not create a new task: reopen \
-             that same task first (TaskUpdate its status back to `pending` and add what to change to its \
-             description), then message the teammate. The app may restart a teammate now and then, which takes a few \
-             seconds: if SendMessage says the teammate is not reachable, call ListAgents and send it again only once \
-             it lists the teammate's exact name. If it does not, end your turn: the app tells you when the teammate \
-             is ready.\n\n"
+            "Each teammate keeps its session from task to task, so it remembers its earlier work until the user gives it a new \
+             session."
         }
         SessionPolicy::Adaptive => {
-            "The app picks the session for each teammate's next task from the task list. For a reopened task, and for \
-             one that is linked to a task the same teammate completed, it is the session that did the earlier work, \
-             so the teammate remembers it. For any other task it is a new session, which remembers nothing. For a \
-             change to work a teammate already completed, do not create a new task: reopen that same task first \
-             (TaskUpdate its status back to `pending` and add what to change to its description). For new work that \
-             builds on a completed task, give it to the same teammate and link it, with TaskCreate or TaskUpdate \
-             metadata `{\"follows\": \"<task id>\"}`. Set the link before the task has an owner, or in the same call: \
-             the app picks the session as soon as it has one. Do not link work that is only about the same project. \
-             Create, link or reopen the task first and message the teammate in a later step, not in the same one: the app \
-             may restart the teammate in between, and then points it at the task. The restart takes a few seconds: \
-             if SendMessage says the teammate is not reachable, call ListAgents and send it again only once it lists \
-             the teammate's exact name. If it does not, end your turn: the app tells you when the teammate is \
-             ready.\n\n"
+            "The app picks the session for each teammate's next task from the task list. For a reopened task, and for one that \
+             is linked to a task the same teammate completed, it is the session that did the earlier work, so the teammate \
+             remembers it. For any other task it is a new session, which remembers nothing."
         }
+    };
+    let again = "if SendMessage says the teammate is not reachable, call ListAgents and send it again only once it lists the \
+                 teammate's exact name. If it does not, end your turn: the app tells you when the teammate is ready.\n\n";
+    if worktrees {
+        return format!("{remembers} When you do message a teammate, for example to answer a question, the app may just be restarting it, which takes a few seconds: {again}");
     }
-}
-
-/// The same with worktrees, where the app itself starts a teammate on a new or reopened task.
-fn worktree_sessions_section(policy: SessionPolicy) -> &'static str {
-    match policy {
-        SessionPolicy::Fresh => {
-            "Each teammate starts a new session after it completes a task, so it does not remember earlier tasks. For a \
-             change to work a teammate already completed, do not create a new task: reopen that same task (TaskUpdate its \
-             status back to `pending` and add what to change to its description) and end your turn. The app puts the \
-             teammate back on the session that completed the task, so it keeps that context, and points it at the task. "
-        }
+    let back = match policy {
+        SessionPolicy::Fresh => " The app puts the teammate back on the session that completed the task, so it keeps that context, and points it at the task.",
         SessionPolicy::Persistent => {
-            "Each teammate keeps its session from task to task, so it remembers its earlier work until the user gives it a \
-             new session. For a change to work a teammate already completed, do not create a new task: reopen that same \
-             task (TaskUpdate its status back to `pending` and add what to change to its description) and end your turn. \
-             The app points the teammate at it. "
+            " Link new work that builds on a completed task with metadata `{\"follows\": \"<task id>\"}`, in the TaskUpdate that \
+             sets its owner: if another session did that task, the app offers the user to go back to it."
         }
         SessionPolicy::Adaptive => {
-            "The app picks the session for each teammate's next task from the task list. For a reopened task, and for one \
-             that is linked to a task the same teammate completed, it is the session that did the earlier work, so the \
-             teammate remembers it. For any other task it is a new session, which remembers nothing. For a change to work a \
-             teammate already completed, do not create a new task: reopen that same task (TaskUpdate its status back to \
-             `pending` and add what to change to its description) and end your turn. For new work that builds on a completed \
-             task, give it to the same teammate and link it, with TaskCreate or TaskUpdate metadata `{\"follows\": \
-             \"<task id>\"}`. Set the link before the task has an owner, or in the same call: the app picks the session as \
-             soon as it has one. Do not link work that is only about the same project. "
+            " For new work that builds on a completed task, give it to the same teammate and link it with metadata \
+             `{\"follows\": \"<task id>\"}`, in the same TaskUpdate as its owner: the app picks the session as soon as it has \
+             one. Do not link work that is only about the same project."
         }
-    }
+    };
+    let later = if policy == SessionPolicy::Adaptive {
+        " Create, link or reopen the task first and message the teammate, with the task id, in a later step, not in the same \
+         one: the app may restart the teammate in between, and then points it at the task."
+    } else {
+        ""
+    };
+    let restart = match policy {
+        SessionPolicy::Persistent => "The app may restart a teammate now and then, which takes a few seconds",
+        _ => "The restart takes a few seconds",
+    };
+    format!(
+        "{remembers} For a change to work a teammate already completed, do not create a new task: reopen that same task first \
+         (TaskUpdate its status back to `pending` and add what to change to its description), then message the teammate.{back}{later} {restart}: {again}"
+    )
 }
 
 /// How a member records what it found of another's task; empty when nothing depends on it. With worktrees, the note of
 /// its folder says on which task and how.
 fn verdict_section(team: &Team, worktrees: bool) -> &'static str {
     if worktrees {
-        return "When you check a task that another agent did, record your verdict before you report the result, once for \
-                each time you checked it, and only for a result you saw. When the check itself could not run (the \
-                network, the build machine, a tool error), record nothing and report that instead.\n";
+        return "When you check a task that another agent did, first record your verdict, once for each time you checked it \
+                and only for a result you saw. Then complete your own task, also when what you checked failed: the lead \
+                reopens it for the next check. Then report the result. When the check itself could not run (the network, \
+                the build machine, a tool error), record nothing, leave your task in progress and report that instead.\n";
     }
     if team.sessions != SessionPolicy::Adaptive && team.escalate_to.trim().is_empty() {
         return "";
@@ -315,6 +293,8 @@ mod tests {
         // As in the version before the session policies, to the letter.
         let fresh = "Keep the list true: it is what the user watches.\n\nEach teammate starts a new session after it completes a task, so it does not remember earlier tasks. For a change to work a teammate already completed, do not create a new task: reopen that same task first (TaskUpdate its status back to `pending` and add what to change to its description), then message the teammate. The app puts the teammate back on the session that completed the task, so it keeps that context, and points it at the task. The restart takes a few seconds: if SendMessage says the teammate is not reachable, call ListAgents and send it again only once it lists the teammate's exact name. If it does not, end your turn: the app tells you when the teammate is ready.\n\n## Notifications\nWhen an event";
         assert!(lead.contains(fresh), "{lead}");
+        // Unlike there: TaskCreate drops an owner and what the task is blocked by.
+        assert!(!lead.contains("`blockedBy`") && lead.contains("one TaskUpdate of it: `owner`, the teammate who does it, `addBlockedBy`,"), "{lead}");
         let members: Vec<String> = team.members.iter().map(|m| render_member(&team, m, "x1", None)).collect();
         for text in members.iter().chain([&lead]) {
             assert!(!text.contains("metadata") && !text.contains("follows"), "{text}");
@@ -331,11 +311,11 @@ mod tests {
         team.sessions = SessionPolicy::Persistent;
         let (lead, qa) = texts(&team);
         assert!(lead.contains("keeps its session from task to task") && lead.contains("reopen that same task first") && !lead.contains("starts a new session after"));
-        assert!(!lead.contains("follows") && !qa.contains(verdict));
+        assert!(lead.contains(r#"metadata `{"follows": "<task id>"}`"#) && lead.contains("in the TaskUpdate that sets its owner") && !qa.contains(verdict));
         team.sessions = SessionPolicy::Adaptive;
         let (lead, qa) = texts(&team);
         assert!(lead.contains(r#"metadata `{"follows": "<task id>"}`"#) && !lead.contains("starts a new session after"));
-        assert!(lead.contains("Set the link before the task has an owner, or in the same call"));
+        assert!(lead.contains("in the same TaskUpdate as its owner"));
         assert!(qa.contains(verdict) && qa.contains("record nothing") && qa.contains("on that task, not on your own"));
         // Escalation needs the verdicts whatever the policy is.
         (team.sessions, team.escalate_to) = (SessionPolicy::Fresh, "opus".into());

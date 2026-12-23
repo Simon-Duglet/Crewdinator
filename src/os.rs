@@ -26,7 +26,9 @@ pub fn notify(title: &str, body: &str, urgent: bool) {
             cmd.arg("--urgency=critical");
         }
         // No notify-send (or no notification daemon) just leaves the in-app toast.
-        let _ = cmd.args([title, body]).spawn();
+        cmd.args([title, body]);
+        // `status` reaps the child.
+        std::thread::spawn(move || drop(cmd.status()));
     }
     #[cfg(windows)]
     {

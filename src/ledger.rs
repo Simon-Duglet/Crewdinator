@@ -318,6 +318,12 @@ impl Book {
         list.tasks.iter().find(|t| key_of(&self.tasks, t).as_ref() == Some(key))
     }
 
+    /// What agents used on the task alone, over all runs.
+    pub fn cost_of(&self, task: &Task) -> f64 {
+        let Some(key) = key_of(&self.tasks, task) else { return 0.0 };
+        self.runs.iter().flat_map(|r| &r.spent).filter(|s| s.task.as_ref() == Some(&key)).map(|s| s.usage.cost_usd).sum()
+    }
+
     /// Takes the ids now on the team's list, or some of them if not `all` are known. One that left it, by Clear or
     /// otherwise, is another task if it returns.
     fn relist<'a>(&mut self, ids: impl Iterator<Item = &'a str>, all: bool) {
@@ -499,7 +505,7 @@ impl Seat {
 
 /// Whether all that is left to do for `agent` are tasks that wait on others.
 fn blocked(agent: &str, list: &List) -> bool {
-    let waits = |t: &Task| t.status == "pending" && list.tasks.iter().any(|b| !b.done() && t.blocked_by.contains(&b.id));
+    let waits = |t: &Task| t.status == "pending" && t.waits(&list.tasks);
     let mut open = list.tasks.iter().filter(|t| !t.done() && t.owner.as_deref() == Some(agent)).peekable();
     open.peek().is_some() && open.all(waits)
 }
@@ -674,9 +680,6 @@ fn load(dir: &std::path::Path, id: &str) -> Book {
         read => read.and_then(|text| Ok(serde_json::from_str::<Book>(&text)?)),
     };
     let mut book = read.unwrap_or_else(|e| Book { lost: Some(format!("{} ({e})", path.display())), in_the_way: true, dirty: true, ..Book::default() });
-    let runs = book.runs.len();
-    book.runs.retain(|r| r.end != End::UnderWay || !r.is_empty());
-    book.dirty |= book.runs.len() < runs;
     for run in book.runs.iter_mut().filter(|r| r.end == End::UnderWay) {
         run.end = End::Crashed;
         book.dirty = true;
@@ -1150,6 +1153,16 @@ pub mod tests {
         w.ledger.stop(Some("T"), &mut w.running);
         assert_eq!(w.by_task(), [(None, 35), (Some((0, "1")), 35)]);
         assert!(near(w.records.read(&w.teams[0]).runs[0].total().cost_usd, 0.7));
+
+        // Restarted while one that can be its own by now is not readable.
+        let mut w = World::new("stale-restart");
+        w.put(1, "in_progress", "Dev");
+        w.refresh();
+        w.lists.write(&w.teams[0], 2, "{\"id\":");
+        w.says("Dev", &result("d1", 0.1, 0.1));
+        w.refresh();
+        w.restart("Dev");
+        assert_eq!(w.by_task(), [(None, 10)]);
     }
 
     #[test]
@@ -1284,7 +1297,7 @@ pub mod tests {
     #[test]
     fn a_session_cut_off_in_its_first_turn_is_counted_whole_when_it_comes_back() {
         let answer = r#"{"type":"assistant","session_id":"d1","message":{"model":"claude-opus-5-6","content":[]}}"#;
-        for (how, before, gap) in [("stopped", 1, true), ("crashed", 0, false), ("restarted", 0, false)] {
+        for (how, before, gap) in [("stopped", 1, true), ("crashed", 1, false), ("restarted", 0, false)] {
             let mut w = World::new(&format!("first-{how}"));
             w.says("Dev", answer);
             w.refresh();
@@ -1309,7 +1322,7 @@ pub mod tests {
     }
 
     #[test]
-    fn a_run_in_which_nothing_happened_is_not_kept() {
+    fn a_run_in_which_nothing_happened_is_kept_only_when_the_app_crashed() {
         let mut w = World::new("empty");
         w.says("Dev", &result("d1", 0.5, 0.5));
         w.refresh();
@@ -1326,8 +1339,11 @@ pub mod tests {
                 w.refresh();
             }
             let runs = &w.ledger.book(&w.teams[0]).unwrap().runs;
-            assert!(runs.len() == 1 && near(runs[0].total().cost_usd, 0.5), "{how}: {runs:?}");
-            assert_eq!(w.records.read(&w.teams[0]).runs.len(), 1, "{how}");
+            // What a run used before its first record is not known when the app did not end it.
+            let kept = usize::from(how == "crashed");
+            assert!(runs.len() == 1 + kept && near(runs[0].total().cost_usd, 0.5), "{how}: {runs:?}");
+            assert!(runs[1..].iter().all(|r| r.end == End::Crashed), "{how}: {runs:?}");
+            assert_eq!(w.records.read(&w.teams[0]).runs.len(), 1 + kept, "{how}");
         }
     }
 

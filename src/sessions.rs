@@ -25,8 +25,10 @@ pub trait Places {
     fn place(&mut self, team: &Team, member: &str, task: &Task, list: &List) -> Place;
     /// Whether the task has a worktree. Then it is done there, also with worktrees turned off since.
     fn has(&mut self, team: &Team, task: &Task) -> bool;
+    /// Why the work of `task`, which is completed, cannot be checked or merged yet, if somebody has to do something about it.
+    fn unready(&mut self, team: &Team, task: &Task) -> Option<String>;
     /// Notes that the agent `by`, which runs in `cwd`, found that `task` passes or fails.
-    fn verdict(&mut self, team: &Team, by: &str, cwd: &str, task: &str, pass: bool);
+    fn verdict(&mut self, team: &Team, list: &List, by: &str, cwd: &str, task: &str, pass: bool);
 }
 
 /// What the planner knows of a running agent.
@@ -39,6 +41,8 @@ pub struct Seat {
     pub exited: bool,
     /// Its session, once there is something in it to resume.
     pub conversation: Option<String>,
+    /// It is stopped, as the session it was to go back to is not there.
+    pub missing: bool,
     /// The tokens its session holds, if known.
     pub context: Option<u64>,
     /// The model that answers; empty when not known.
@@ -47,6 +51,8 @@ pub struct Seat {
     pub raised: bool,
     /// The folder it was started in for a task; None = the team folder.
     pub spot: Option<Spot>,
+    /// Whether it was told, when it was started, that the team uses worktrees.
+    pub worktrees: bool,
 }
 
 /// The running agents by (team, agent), as in `Running`.
@@ -60,10 +66,12 @@ pub fn seats(running: &Running) -> Seats {
         at_rest: a.at_rest(),
         exited: a.status() == Status::Exited,
         conversation: a.conversation(),
+        missing: a.missing(),
         context: a.context(),
         model: a.model(),
         raised: a.raised,
         spot: a.spot.clone(),
+        worktrees: a.worktrees,
     };
     running.iter().map(|(k, a)| (k.clone(), seat(a))).collect()
 }
@@ -99,10 +107,12 @@ pub struct Raise {
     pub failures: u32,
 }
 
-/// A reopened task that the agent completed in another session than the one it is on.
+/// A task that goes on with what the agent did in another session than the one it is on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Offer {
     pub task: String,
+    /// The task it completed there: the same one, reopened, or the one this follows.
+    pub done: String,
     pub session: String,
     /// Back on it, the agent belongs on the team's stronger model.
     pub raised: bool,
@@ -133,6 +143,11 @@ struct Memory {
     session: Option<String>,
     /// The open tasks that belong to this session: started in it, or what it was started for.
     started: HashSet<String>,
+    /// The tasks it may have completed in this session: those of them, or that it had in progress, that no longer were so
+    /// when the list was last read whole, and those that it marked completed itself since.
+    ended: HashSet<String>,
+    /// The session the app sent it back to, with the task that was for.
+    back: Option<(String, Option<String>)>,
     /// The tasks in progress that it did not start in this session: since before it, or because somebody else put them
     /// in progress. None until its team's list is read whole.
     inherited: Option<HashSet<String>>,
@@ -148,19 +163,31 @@ struct Memory {
     kept: HashSet<String>,
     /// The model it last answered on with nothing set for it, in this session or an earlier one.
     answered: String,
-    /// The tasks that it, or an earlier process of it, may have changed files for: the `started` ones, and those that were
-    /// in progress when the team started. None until its list is read whole after that.
-    begun: Option<HashSet<String>>,
+    /// Its tasks that were in progress when the list was last read whole.
+    busy: HashSet<String>,
+    /// Where its open tasks were when the app started it on them.
+    told: HashMap<String, Told>,
+    /// The tasks it began by itself in a session with other work, until the planner looked at them.
+    began: Vec<String>,
     /// For how many refreshes its new session has waited for a folder.
     waited: u32,
 }
 
-/// A task that is not started until somebody does something about it.
-struct Pause {
-    key: (String, String),
+/// What the app told an agent of a task.
+struct Told {
+    spot: Spot,
+    /// The session it was told in, once that has an id.
+    session: Option<String>,
+    /// If the task is a check: it recorded its verdict on what is there.
+    judged: bool,
+}
+
+/// What came out when it was asked where a task is done.
+struct Asked {
+    /// Whose task it is; empty = nobody's.
+    agent: String,
     task: String,
-    why: String,
-    help: Help,
+    place: Place,
 }
 
 /// What was seen of a running team's tasks since its list was last read whole.
@@ -203,12 +230,17 @@ pub struct Planner {
     pub raises: Vec<Raise>,
     /// Messages for the agents, with the task that one is to start on, until the app sends them.
     pub tells: Vec<((String, String), Option<String>, String)>,
-    /// What to notify the user of, by the agent it is about, until the app does.
-    pub alerts: Vec<((String, String), String)>,
-    /// The tasks found paused in this refresh.
-    pauses: Vec<Pause>,
-    /// The pauses that the running lead and the user were told of, as (team, task, reason, whom).
-    told: Vec<(String, String, String, Help)>,
+    /// What to notify the user of, by team, until the app does.
+    pub alerts: Vec<(String, String)>,
+    /// What was asked for the team that is being planned.
+    asked: Vec<Asked>,
+    /// The pauses that the running lead was told of, or the user if true, as (team, task, reason, whom).
+    told: Vec<(String, String, String, bool)>,
+    /// The tasks begun in the team folder, by running team: files there may have been changed for them. Also those that
+    /// have a worktree by now, which then comes first.
+    begun: HashMap<String, HashSet<String>>,
+    /// For how many refreshes nobody in the team had anything to do.
+    still: HashMap<String, u32>,
     /// Each running lead's process, and whether its team used worktrees when it was last told how it works.
     leads: HashMap<String, (u32, bool)>,
 }
@@ -219,6 +251,7 @@ impl Planner {
     pub fn collect(&mut self, running: &Running) {
         for ((team, agent), a) in running {
             self.verdicts.extend(a.take_verdicts().into_iter().map(|v| (team.clone(), agent.clone(), a.cwd.clone(), v)));
+            self.memory.entry((team.clone(), agent.clone())).or_default().ended.extend(a.take_completed());
         }
         for team in running.keys().map(|(team, _)| team).collect::<HashSet<_>>() {
             let offered = models::offered(team, running);
@@ -233,34 +266,51 @@ impl Planner {
         self.raised.contains(key)
     }
 
+    /// Whether the pause that one of the `alerts` tells of lasts.
+    pub fn holds(&self, team: &str, text: &str) -> bool {
+        self.told.iter().any(|(t, _, why, user)| *user && t == team && text.contains(why))
+    }
+
     pub fn offers(&self, key: &(String, String)) -> &[Offer] {
         self.offers.get(key).map_or(&[], Vec::as_slice)
     }
 
     /// The user is putting the agent on another session, for `task` if given: what it has to do now stays with that one.
-    fn chosen(&mut self, key: &(String, String), task: Option<&str>) {
+    /// `resume`: the session, if a new one does as well when it is not there.
+    fn chosen(&mut self, key: &(String, String), task: Option<&str>, resume: Option<&String>) {
         let memory = self.memory.entry(key.clone()).or_default();
         memory.chosen = Some(memory.started.iter().cloned().chain(task.map(String::from)).collect());
+        memory.back = resume.map(|session| (session.clone(), task.map(String::from)));
         self.offers.remove(key);
     }
 
     /// Has `r`, a restart that the user asked for, start in the folder of its task, or of the one that the agent is on
-    /// there; `spot` is where it is now. If that folder cannot be used now, the agent starts in the team folder and is not
-    /// told of the task: the planner then moves it.
-    fn settle(&mut self, team: &Team, r: &mut Restart, spot: Option<&Spot>, board: &Board, places: &mut dyn Places) {
+    /// there, which a new session is told of. If that folder cannot be used now, the agent starts in the team folder and is
+    /// not told of the task: the planner then moves it.
+    fn settle(&mut self, team: &Team, r: &mut Restart, seats: &Seats, board: &Board, places: &mut dyn Places) {
         let Some(m) = team.members.iter().find(|m| m.name == r.agent) else { return };
+        let key = (team.name.clone(), r.agent.clone());
+        let spot = seats.get(&key).and_then(|s| s.spot.as_ref());
         // Nothing is known of a task while the list cannot be read.
         let list = board.valid(team).cloned().unwrap_or_default();
         if !team.worktrees && spot.is_none() && !list.tasks.iter().any(|t| r.task.as_ref() == Some(&t.id) && places.has(team, t)) {
             return;
         }
-        let memory = self.memory.entry((team.name.clone(), r.agent.clone())).or_default();
+        let memory = self.memory.entry(key).or_default();
+        // Not made here: the first look at the running team fills it.
+        let none = HashSet::new();
+        let begun = self.begun.get(&team.name).unwrap_or(&none);
         let on = |t: &&Task| !t.done() && t.owner.as_ref().is_none_or(|o| *o == m.name) && r.task.as_ref().map_or_else(|| memory.started.contains(&t.id), |id| t.id == *id);
-        let place = list.tasks.iter().filter(on).map(|t| place_of(team, m, t, &list, memory, spot, places));
-        let mut place = place.filter(|p| r.task.is_some() || matches!(p, Place::Ready(s) if s.cwd == folder(team, spot)));
+        let place = list.tasks.iter().filter(on).map(|t| (t, place_of(team, m, t, &list, seats, memory, begun, places)));
+        let mut place = place.filter(|(_, p)| r.task.is_some() || matches!(p, Place::Ready(s) if s.cwd == folder(team, spot)));
         match place.next() {
-            Some(Place::Ready(spot)) => r.spot = Some(spot),
-            Some(Place::Off) => {}
+            Some((t, Place::Ready(spot))) => {
+                r.spot = Some(spot);
+                if r.resume.is_none() && r.task.is_none() {
+                    (r.task, r.prompt) = (Some(t.id.clone()), Some(next_prompt(&t.id)));
+                }
+            }
+            Some((_, Place::Off)) => {}
             _ => r.prompt = None,
         }
     }
@@ -283,9 +333,12 @@ impl Planner {
             let whole = list.stale.is_none();
             if whole {
                 store.keep_tasks(&team.name, &list.tasks);
+                if let Some(begun) = self.begun.get_mut(&team.name) {
+                    begun.retain(|id| list.tasks.iter().any(|t| t.id == *id));
+                }
             }
             if !seats.keys().any(|(t, _)| *t == team.name) {
-                self.memory.iter_mut().filter(|((t, _), _)| *t == team.name).for_each(|(_, m)| m.begun = None);
+                self.begun.remove(&team.name);
                 continue;
             }
             for (key, seat) in seats.iter().filter(|((t, _), _)| *t == team.name) {
@@ -300,6 +353,16 @@ impl Planner {
                 if whole {
                     memory.finished.get_or_insert_with(|| finished_by(list, &key.1));
                     memory.note(list, &key.1, rested);
+                    // Before the team was started, or by an earlier process.
+                    let before = |t: &&Task| t.in_progress() && t.owner.is_some() || store.check(&team.name, t).is_some();
+                    let begun = self.begun.entry(team.name.clone()).or_insert_with(|| list.tasks.iter().filter(before).map(|t| t.id.clone()).collect());
+                    if folder(team, seat.spot.as_ref()) == team.working_dir() {
+                        begun.extend(memory.started.iter().cloned());
+                        // Whoever put it in progress, the agent can have done some of it since.
+                        if !seat.at_rest {
+                            begun.extend(memory.busy.iter().cloned());
+                        }
+                    }
                     if let Some(started) = memory.chosen.take() {
                         memory.worked |= !started.is_empty();
                         memory.started.extend(started);
@@ -325,17 +388,18 @@ impl Planner {
             if !whole {
                 continue;
             }
+            self.memory.iter_mut().filter(|((t, _), _)| *t == team.name).for_each(|(_, m)| m.ended.clear());
             let seen = Seen { list: list.clone(), at: self.refresh, open: HashMap::new(), completed: HashMap::new() };
             let before = self.seen.insert(team.name.clone(), seen);
             for (task, before) in before.iter().flat_map(|b| list.tasks.iter().map(move |t| (t, b))) {
                 let was = before.was_done(&task.id);
                 if task.done() && (!was || before.open.contains_key(&task.id)) {
                     store.check_mut(&team.name, task).completed = true;
+                    self.begun.entry(team.name.clone()).and_modify(|b| _ = b.insert(task.id.clone()));
                     let by = before.completed.get(&task.id);
                     store.record_task(&team.name, by.and_then(|c| c.session.as_deref()), task);
                     // Only for the process that completed it: another one does not have that context.
-                    let memory = by.and_then(|c| self.memory.values_mut().find(|m| m.pid == Some(c.pid)));
-                    if let Some(finished) = memory.and_then(|m| m.finished.as_mut()) {
+                    if let Some(finished) = by.and_then(|c| self.memory.values_mut().find(|m| m.pid == Some(c.pid))).and_then(|m| m.finished.as_mut()) {
                         finished.remove(&task.id);
                     }
                 } else if was
@@ -350,7 +414,10 @@ impl Planner {
             }
             for (_, agent, cwd, verdict) in self.verdicts.extract_if(.., |(t, ..)| *t == team.name) {
                 judge(store, team, list, &agent, &verdict);
-                places.verdict(team, &agent, &cwd, &verdict.task, verdict.pass);
+                places.verdict(team, list, &agent, &cwd, &verdict.task, verdict.pass);
+                if let Some(memory) = self.memory.get_mut(&(team.name.clone(), agent)) {
+                    memory.told.iter_mut().filter(|(id, _)| memory.started.contains(*id)).for_each(|(_, told)| told.judged = true);
+                }
             }
         }
     }
@@ -360,83 +427,175 @@ impl Planner {
         let mut restarts = Vec::new();
         for team in &store.teams.clone() {
             let Some(list) = board.valid(team) else { continue };
+            let before = (restarts.len(), self.tells.len());
             for m in &team.members {
-                restarts.extend(self.plan_member(store, team, list, m, seats.get(&(team.name.clone(), m.name.clone())), places));
+                let Some(r) = self.plan_member(store, team, list, m, seats, places) else { continue };
+                self.memory.get_mut(&(team.name.clone(), m.name.clone())).unwrap().back = r.resume.clone().map(|session| (session, r.task.clone()));
+                restarts.push(r);
             }
-            self.tell_lead(team, list, seats);
+            let mut running = seats.iter().filter(|((t, _), s)| *t == team.name && !s.exited).map(|(_, s)| s).peekable();
+            let still = running.peek().is_some() && running.all(|s| s.at_rest) && before == (restarts.len(), self.tells.len()) && !self.asked.iter().any(|a| a.place == Place::Preparing);
+            let times = self.still.entry(team.name.clone()).or_default();
+            *times = if still { *times + 1 } else { 0 };
+            self.tell_lead(store, team, list, seats, places);
         }
         restarts
     }
 
     /// Tells the lead of the tasks found paused that somebody has to do something about, and the user of those that only
-    /// they can help with, once for each reason. Also tells the lead when worktrees were turned on or off.
-    fn tell_lead(&mut self, team: &Team, list: &List, seats: &Seats) {
-        self.told.retain(|(t, id, ..)| *t != team.name || list.tasks.iter().any(|t| t.id == *id && !t.done()));
+    /// they can help with, once for each reason, and again when it comes back. Also tells the lead of finished work that it
+    /// must not merge yet, and when worktrees were turned on or off.
+    fn tell_lead(&mut self, store: &Store, team: &Team, list: &List, seats: &Seats, places: &mut dyn Places) {
+        let mut asked = std::mem::take(&mut self.asked);
         let lead = (team.name.clone(), team.lead_name());
         let seat = seats.get(&lead).filter(|s| !s.exited);
+        // What ends by itself is news only once nobody is at work any more. So is a task without an owner, as whoever made it
+        // may be about to set that. Without worktrees the lead hands over the tasks itself.
+        let stuck = self.still.get(&team.name).is_some_and(|n| *n >= PATIENCE);
+        if team.worktrees && stuck {
+            for t in list.tasks.iter().filter(|t| t.status == "pending" && !t.waits(&list.tasks)) {
+                let why = match &t.owner {
+                    None if resume_target(store, team, t).is_none() => "It has no owner: set one with TaskUpdate.".into(),
+                    Some(o) if *o != lead.1 && team.members.iter().all(|m| m.name != *o) => format!("Its owner {o} is not in the team: set another one with TaskUpdate."),
+                    _ => continue,
+                };
+                asked.push(Asked { agent: String::new(), task: t.id.clone(), place: Place::Paused { why, help: Help::Lead } });
+            }
+        }
+        // How many files are not committed, which is last, is not another reason.
+        let reason = |why: &str| why.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.').to_string();
+        // What waits for it says so itself, in the pause of that one.
+        let waited = |id: &String| list.tasks.iter().any(|t| !t.done() && (t.blocked_by.contains(id) || t.linked("reviews").as_ref() == Some(id)));
+        let unready: Vec<(&Task, String)> = list.tasks.iter().filter(|t| t.done() && !waited(&t.id)).filter_map(|t| Some((t, places.unready(team, t)?))).collect();
+        let lasts = |id: &String, why: &String| match asked.iter().find(|a| a.task == *id).map(|a| &a.place) {
+            Some(Place::Ready(_) | Place::Off) => false,
+            Some(Place::Paused { why: now, .. }) => reason(now) == *why,
+            Some(Place::Preparing) | None => true,
+        };
+        let still_unready = |id: &String, why: &String| unready.iter().any(|(t, now)| t.id == *id && reason(now) == *why);
+        self.told.retain(|(t, id, why, _)| *t != team.name || still_unready(id, why) || list.tasks.iter().any(|t| t.id == *id && !t.done() && !t.waits(&list.tasks)) && lasts(id, why));
         if let Some(seat) = seat {
             match self.leads.insert(team.name.clone(), (seat.pid, team.worktrees)) {
                 Some((pid, on)) if pid == seat.pid && on != team.worktrees => self.tells.push((lead.clone(), None, worktree::switched(team))),
                 Some((pid, _)) if pid == seat.pid => {}
                 // Another one knows nothing yet.
-                _ => self.told.retain(|(t, .., to)| *t != team.name || *to == Help::User),
+                _ => self.told.retain(|(t, .., user)| *t != team.name || *user),
             }
         }
-        let mut pauses: Vec<Pause> = self.pauses.drain(..).collect();
+        for (t, why) in unready {
+            // It may be about to commit.
+            let owner = t.owner.as_deref().unwrap_or("a teammate");
+            let busy = seats.get(&(team.name.clone(), owner.into())).is_some_and(|s| !s.at_rest && !s.exited);
+            let told = (team.name.clone(), t.id.clone(), reason(&why), false);
+            if seat.is_some() && !busy && !self.told.contains(&told) {
+                self.told.push(told);
+                self.tells.push((lead.clone(), None, format!("[Crewloom] Task #{} of {owner} is completed, but not ready to be checked or merged: {why}.\nHave {owner} put that right before you merge its branch.", t.id)));
+            }
+        }
+        let pause = |a: Asked| match a.place {
+            Place::Paused { why, help } if matches!(help, Help::Lead | Help::User) || stuck => Some((a.agent, a.task, why, help)),
+            _ => None,
+        };
+        let mut pauses: Vec<(String, String, String, Help)> = asked.into_iter().filter_map(pause).collect();
         // The same reason for several tasks is one message.
-        while let Some(Pause { key, why, .. }) = pauses.first() {
-            let (key, why) = (key.clone(), why.clone());
-            let same: Vec<Pause> = pauses.extract_if(.., |p| p.why == why).collect();
-            // How many files are not committed is not another reason.
-            let reason: String = why.chars().filter(|c| !c.is_ascii_digit()).collect();
-            let mut new = |to: Help| {
-                let mut of = Vec::new();
-                for p in same.iter().filter(|p| to == Help::Lead || p.help == to) {
-                    let told = (team.name.clone(), p.task.clone(), reason.clone(), to);
-                    if !self.told.contains(&told) {
-                        of.push(format!("task #{} of {}", p.task, p.key.1));
-                        self.told.push(told);
-                    }
-                }
-                Some(format!("Not started: {}. {}", of.join(", "), why.trim_end())).filter(|_| !of.is_empty())
+        while let Some((agent, _, why, help)) = pauses.first().cloned() {
+            let same: Vec<_> = pauses.extract_if(.., |(_, _, w, _)| *w == why).collect();
+            let mut new = |user: bool| {
+                // Nor is it news for the lead that another task waits for the same. One without an owner is one more to give.
+                let known = !user && !agent.is_empty() && self.told.iter().any(|(t, _, w, u)| *t == team.name && *w == reason(&why) && *u == user);
+                let told = |task: &String| (team.name.clone(), task.clone(), reason(&why), user);
+                let of: Vec<_> = same.iter().filter(|(_, task, ..)| !self.told.contains(&told(task))).collect();
+                self.told.extend(of.iter().map(|(_, task, ..)| told(task)));
+                let of: Vec<String> = of.iter().map(|(agent, task, ..)| if agent.is_empty() { format!("task #{task}") } else { format!("task #{task} of {agent}") }).collect();
+                Some(format!("Not started: {}. {}", of.join(", "), why.trim_end())).filter(|_| !of.is_empty() && !known)
             };
-            let user = new(Help::User);
-            if let Some(text) = seat.and_then(|_| new(Help::Lead)) {
-                let help = if same[0].help == Help::User { "The user was told too: it is theirs to put right." } else { "Put that right, or have the teammate do it." };
+            let user = if help == Help::User { new(true) } else { None };
+            if let Some(text) = seat.and_then(|_| new(false)) {
+                let still = "Nobody in the team is at work, so that does not end by itself.";
+                let help = match help {
+                    Help::User => "The user was told too: it is theirs to put right.".into(),
+                    Help::Lead => "Put that right, or have the teammate do it.".into(),
+                    // One that is completed, but failed its check: what to do about it is in the reason.
+                    Help::Task(id) if list.tasks.iter().any(|t| t.id == id && t.done()) => still.into(),
+                    Help::Task(id) => format!("{still} Have task #{id} completed."),
+                    Help::Turn => format!("{still} Have the other task completed, or have it wait for this one: TaskUpdate it with `addBlockedBy`."),
+                };
                 self.tells.push((lead.clone(), None, format!("[Crewloom] {text}\n{help} The app then starts the task by itself: do not hand it to someone in another way.")));
             }
-            self.alerts.extend(user.map(|text| (key, text)));
+            self.alerts.extend(user.map(|text| (team.name.clone(), text)));
         }
     }
 
     /// Whether to restart `m`, and on what, by its team's policy and the QA failures of its task, and in which folder. All
     /// at once: one event restarts it once. Only a member at rest is restarted, and one restarted for a task is pointed at
     /// it, because the lead's message may come while it restarts and fail. With worktrees the lead sends none.
-    fn plan_member(&mut self, store: &mut Store, team: &Team, list: &List, m: &Member, seat: Option<&Seat>, places: &mut dyn Places) -> Option<Restart> {
+    fn plan_member(&mut self, store: &mut Store, team: &Team, list: &List, m: &Member, seats: &Seats, places: &mut dyn Places) -> Option<Restart> {
         let key = (team.name.clone(), m.name.clone());
+        let seat = seats.get(&key);
         let offered = self.offered.get(&team.name).map_or(&[][..], Vec::as_slice);
         let memory = self.memory.entry(key.clone()).or_default();
+        if let Some(seat) = seat.filter(|s| s.missing)
+            && let Some((session, task)) = memory.back.take_if(|(session, _)| seat.session.as_ref() == Some(session))
+        {
+            // It can be done, someone else's or paused by now: then the agent is given what it can do once it runs.
+            let task = open_tasks(store, team, list, &m.name).into_iter().find(|t| task.as_ref() == Some(&t.id) && !t.waits(&list.tasks));
+            let none = HashSet::new();
+            let begun = self.begun.get(&team.name).unwrap_or(&none);
+            let (task, spot) = match task.map(|t| (t, place_of(team, m, t, list, seats, memory, begun, places))) {
+                Some((t, Place::Off)) => (Some(t.id.clone()), None),
+                Some((t, Place::Ready(spot))) => (Some(t.id.clone()), Some(spot)),
+                _ => (None, None),
+            };
+            store.forget(&session);
+            memory.given.clone_from(&task);
+            memory.told.values_mut().for_each(|told| told.session = None);
+            return Some(Restart {
+                team: team.name.clone(),
+                agent: m.name.clone(),
+                raised: seat.raised,
+                spot,
+                why: format!("{}: the session to go back to is not there any more, new session{}", team.sessions.label(), task.as_ref().map_or(String::new(), |t| format!(" for task #{t}"))),
+                prompt: task.as_ref().map(|t| next_prompt(t)),
+                task,
+                resume: None,
+            });
+        }
         let from = memory.own_model(team, m, seat, offered);
         let open = open_tasks(store, team, list, &m.name);
+        // With worktrees the app starts it on every task, in the folder of that task.
+        let apart = seat.is_some_and(|s| team.worktrees || folder(team, s.spot.as_ref()) != team.working_dir()) || open.iter().any(|t| places.has(team, t));
+        if apart {
+            // It is told again once that can go on.
+            open.iter().filter(|t| t.waits(&list.tasks)).for_each(|t| memory.leave(&t.id));
+        }
         let case = Case { store, team, list, m, seat, open: &open, no_raise: no_raise(team, m, offered, &from), from };
         let strong = |t: &&Task| case.strong(t);
         // What it is on, or without that, what it can go on to.
         let on_it = |t: &Task| if seat.is_some() { memory.started.contains(&t.id) } else { t.in_progress() };
-        let started: Vec<&Task> = open.iter().copied().filter(|t| on_it(t)).collect();
+        let mut started: Vec<&Task> = open.iter().copied().filter(|t| on_it(t)).collect();
         let mut ready: Vec<&Task> = if started.is_empty() { open.iter().copied().filter(|t| case.free(t)).collect() } else { started.clone() };
         // One that goes on in another session comes before one that can start where the agent is: the agent is told of the
         // move, but not of staying, so it could begin that one here on the lead's message.
-        let elsewhere = |t: &Task| !memory.kept.contains(&t.id) && case.link(t).is_some_and(|l| seat.is_some_and(|s| s.session.as_ref() != Some(&l.session)));
-        ready.sort_by_key(|t| (!strong(t), !t.in_progress(), !elsewhere(t)));
+        let kept = memory.kept.clone();
+        let elsewhere = |t: &Task| !kept.contains(&t.id) && case.link(t).is_some_and(|l| seat.is_some_and(|s| s.session.as_ref() != Some(&l.session)));
+        let order = |t: &&Task| (!strong(t), !t.in_progress(), !elsewhere(t));
+        ready.sort_by_key(order);
         let mut on = ready.first().copied();
         if on.as_ref().is_some_and(strong) { self.raised.insert(key.clone()) } else { self.raised.remove(&key) };
 
         let seat = seat?;
         let offer = |t: &&Task| {
-            let link = case.link(t).filter(|l| l.done == t.id && Some(&l.session) != seat.session.as_ref())?;
-            Some(Offer { task: t.id.clone(), session: link.session, raised: strong(t) || started.iter().any(strong) })
+            // What it has begun here is not left for the session of an earlier task.
+            let link = case.link(t).filter(|l| Some(&l.session) != seat.session.as_ref() && (l.done == t.id || !memory.started.contains(&t.id)))?;
+            Some(Offer { task: t.id.clone(), done: link.done, session: link.session, raised: strong(t) || started.iter().any(strong) })
         };
         self.offers.insert(key.clone(), if team.sessions == SessionPolicy::Persistent { open.iter().filter_map(offer).collect() } else { Vec::new() });
+        for id in std::mem::take(&mut memory.began) {
+            let begun = open.iter().find(|t| team.sessions == SessionPolicy::Adaptive && t.id == id && !memory.kept.contains(&id) && !case.failing(t));
+            if begun.is_some_and(|t| matches!(case.adapt(t, seat, true, &self.contexts), Go::New(_))) {
+                self.notes.push((key.clone(), format!("Adaptive: task #{id} was begun in this session before the app could start a new one")));
+            }
+        }
         let done = finished_by(list, &m.name);
         let finished = memory.finished.get_or_insert_with(|| done.clone());
         // A reopened task counts as new when it is completed again.
@@ -461,11 +620,22 @@ impl Planner {
             memory.kept.clear();
         }
 
-        // With worktrees the app starts it on every task, in the folder of that task.
-        let apart = team.worktrees || folder(team, seat.spot.as_ref()) != team.working_dir() || open.iter().any(|t| places.has(team, t));
         let mut spot = None;
         if apart {
-            match case.place(seat, memory, !started.is_empty(), &ready, places, &mut self.pauses) {
+            // One agent that the user started by itself is for the user.
+            if seats.get(&(team.name.clone(), team.lead_name())).is_none_or(|s| s.exited) {
+                return None;
+            }
+            if !started.is_empty() {
+                let mut rest: Vec<&Task> = open.iter().copied().filter(|t| case.free(t) && !memory.started.contains(&t.id)).collect();
+                rest.sort_by_key(order);
+                ready.extend(rest);
+            }
+            let begun = &self.begun[&team.name];
+            let place = case.place(seat, seats, memory, &ready, begun, places, &mut self.asked);
+            // What it cannot go on with now is not what it is on.
+            started.retain(|t| memory.started.contains(&t.id));
+            match place {
                 Ok(found) => (on, spot) = found.unzip(),
                 Err(Waits) if new && team.sessions == SessionPolicy::Fresh && started.is_empty() && memory.waited >= PATIENCE => on = None,
                 Err(Waits) => {
@@ -478,8 +648,17 @@ impl Planner {
         memory.waited = 0;
         memory.finished = Some(done);
         // It began the task in another folder, so it knows what is to be brought over.
-        let astray = !started.is_empty() && on.is_some() && folder(team, spot.as_ref()) != folder(team, seat.spot.as_ref());
+        let here = folder(team, seat.spot.as_ref());
+        let begun_here = |t: &Task| memory.started.contains(&t.id) && memory.told.get(&t.id).is_none_or(|told| told.spot.cwd == here);
+        let astray = on.is_some_and(begun_here) && folder(team, spot.as_ref()) != here;
         let led = |t: &&Task| apart || strong(t);
+
+        // For one with nothing to do whose prompt says how the team worked before.
+        let switched = || {
+            let why = format!("{}: same session, as worktrees were turned {}", team.sessions.label(), if team.worktrees { "on" } else { "off" });
+            let restart = || Restart { team: team.name.clone(), agent: m.name.clone(), resume: seat.conversation.clone(), raised: seat.raised, why, ..Restart::default() };
+            (seat.worktrees != team.worktrees).then(restart)
+        };
 
         // The task it is restarted for, and the session it goes on with.
         let (task, go) = match team.sessions {
@@ -490,6 +669,8 @@ impl Planner {
                 let id = memory.reopened.remove(0);
                 let (t, session) = session_for(&id)?;
                 memory.back_for = Some(id.clone());
+                // If it is there already, what else it is on can still call for the stronger model.
+                let t = on.filter(|t| seat.session.as_ref() == Some(&session) && strong(t)).unwrap_or(t);
                 (Some(t), Go::Back(Link { session, done: id }))
             }
             SessionPolicy::Fresh => {
@@ -504,16 +685,19 @@ impl Planner {
                 let back = |t: &&Task| !astray && (strong(t) && !seat.raised || apart && started.is_empty() && !memory.kept.contains(&t.id));
                 match task.filter(back).and_then(|t| case.link(t).filter(|l| l.done == t.id)) {
                     Some(link) => (task, Go::Back(link)),
-                    None if new && !astray => (task, Go::New(New::Completed)),
+                    // What it had begun is not what the new session is on. Nor is what has no folder yet.
+                    None if new && !astray => (task.or_else(|| open.iter().copied().find(|t| !apart && case.free(t) && strong(t))), Go::New(New::Completed)),
                     None => (task, Go::Stay),
                 }
             }
             SessionPolicy::Persistent => (on.filter(led), Go::Stay),
             SessionPolicy::Adaptive => match started[..] {
                 // Nothing to do yet: the model is chosen with the next task.
-                [] => match on? {
-                    t if memory.kept.contains(&t.id) => (Some(t).filter(led), Go::Stay),
-                    t => (Some(t), case.adapt(t, seat, memory.worked, &self.contexts)),
+                [] => match on {
+                    None => return switched(),
+                    // Or it was started here, and had to wait.
+                    Some(t) if memory.kept.contains(&t.id) || memory.told.get(&t.id).is_some_and(|told| told.session.is_some() && told.session == seat.session) => (Some(t).filter(led), Go::Stay),
+                    Some(t) => (Some(t), case.adapt(t, seat, memory.worked, &self.contexts)),
                 },
                 [t] if case.failing(t) => (Some(t), case.adapt(t, seat, memory.worked, &self.contexts)),
                 // Its new session waits until the others are done.
@@ -528,11 +712,17 @@ impl Planner {
         if let Some((t, spot)) = tell {
             self.tells.push((key.clone(), Some(t.id.clone()), case.told(t, seat, spot)));
         }
+        let told = tell.is_some();
         // One that only waits for the agent, and that it was not told of, is not what this session is for.
-        if let Some(t) = task.filter(|t| restart.is_some() || tell.is_some() || t.in_progress()) {
+        if let Some(t) = task.filter(|t| restart.is_some() || told || t.in_progress()) {
             memory.started.insert(t.id.clone());
-            memory.given = (restart.is_some() || tell.is_some()).then(|| t.id.clone());
+            memory.given = (restart.is_some() || told).then(|| t.id.clone());
+            if let Some(spot) = spot.filter(|_| memory.given.is_some()) {
+                let session = restart.as_ref().map_or_else(|| seat.session.clone(), |r| r.resume.clone());
+                memory.told.insert(t.id.clone(), Told { spot, session, judged: false });
+            }
         }
+        let restart = restart.or_else(|| switched().filter(|_| !told && memory.started.is_empty()));
 
         let (Case { from, no_raise, .. }, to) = (case, team.escalate_to.trim());
         if let Some(why) = no_raise {
@@ -571,16 +761,16 @@ impl Planner {
         tasks.retain(|t| left.contains(&t.id));
         store.keep_tasks(&team.name, &tasks);
         self.verdicts.retain(|(t, _, _, v)| *t != team.name || left.contains(&v.task));
-        self.offers.retain(|(t, _), _| *t != team.name);
         if let Some(seen) = self.seen.get_mut(&team.name) {
             seen.completed.retain(|id, _| left.contains(id));
         }
         if left.is_empty() {
             self.seen.remove(&team.name);
         }
+        self.begun.entry(team.name.clone()).and_modify(|b| b.retain(|id| left.contains(id)));
         for (_, memory) in self.memory.iter_mut().filter(|((t, _), _)| *t == team.name) {
             memory.started.retain(|id| left.contains(id));
-            memory.begun.iter_mut().for_each(|b| b.retain(|id| left.contains(id)));
+            memory.told.retain(|id, _| left.contains(id));
             if left.is_empty() {
                 (memory.finished, memory.reopened, memory.back_for, memory.given) = Default::default();
                 memory.inherited = Some(HashSet::new());
@@ -659,16 +849,24 @@ impl Case<'_> {
 
     /// Whether it waits on no other task.
     fn free(&self, t: &Task) -> bool {
-        !self.list.tasks.iter().any(|b| !b.done() && t.blocked_by.contains(&b.id))
+        !t.waits(&self.list.tasks)
     }
 
-    /// Which of `tasks`, taken in their order, the member goes on with, and in which folder. It has either `started` them
-    /// all or none; what it started is not left for something else.
-    fn place<'t>(&self, seat: &Seat, memory: &Memory, started: bool, tasks: &[&'t Task], places: &mut dyn Places, pauses: &mut Vec<Pause>) -> Result<Option<(&'t Task, Option<Spot>)>, Waits> {
+    /// Which of `tasks`, taken in their order, the member goes on with, and in which folder. What it has started comes
+    /// first, and is left for something else only when it has to wait, or was a check that it has done.
+    #[allow(clippy::too_many_arguments)]
+    fn place<'t>(&self, seat: &Seat, seats: &Seats, memory: &mut Memory, tasks: &[&'t Task], begun: &HashSet<String>, places: &mut dyn Places, asked: &mut Vec<Asked>) -> Result<Option<(&'t Task, Option<Spot>)>, Waits> {
         let here = folder(self.team, seat.spot.as_ref());
         let (mut elsewhere, mut waits) = (None, false);
         for t in tasks {
-            let spot = match place_of(self.team, self.m, t, self.list, memory, seat.spot.as_ref(), places) {
+            let mut started = memory.started.contains(&t.id);
+            if !started && (waits || elsewhere.is_some()) {
+                break;
+            }
+            let place = place_of(self.team, self.m, t, self.list, seats, memory, begun, places);
+            asked.push(Asked { agent: self.m.name.clone(), task: t.id.clone(), place: place.clone() });
+            let told = memory.told.get(&t.id);
+            let spot = match place {
                 Place::Off => None,
                 Place::Ready(spot) => Some(spot),
                 Place::Preparing if !started => return Err(Waits),
@@ -676,14 +874,26 @@ impl Case<'_> {
                     waits = true;
                     continue;
                 }
-                Place::Paused { why, help } => {
-                    if help != Help::Nobody {
-                        pauses.push(Pause { key: (self.team.name.clone(), self.m.name.clone()), task: t.id.clone(), why, help });
-                    }
-                    waits |= started;
+                Place::Paused { .. } => {
+                    // What it began without being told where is not left with its files lying about.
+                    if told.is_some() { memory.leave(&t.id) } else { waits |= started }
                     continue;
                 }
             };
+            if let (Some(told), Some(spot)) = (told, &spot) {
+                let same = told.spot.name == spot.name;
+                if same && told.judged && t.in_progress() && worktree::checks(self.m, t) {
+                    memory.leave(&t.id);
+                    continue;
+                }
+                // Something else to check in the same folder.
+                if !same && told.spot.cwd == spot.cwd {
+                    memory.leave(&t.id);
+                    started = false;
+                }
+            } else if let (true, Some(spot)) = (started, spot.as_ref().filter(|s| s.cwd == here)) {
+                memory.told.insert(t.id.clone(), Told { spot: spot.clone(), session: seat.session.clone(), judged: false });
+            }
             // What it began here comes first: it is not taken away from those files. Nor from ones that may be here.
             if !started || folder(self.team, spot.as_ref()) == here {
                 return Ok(Some((t, spot)));
@@ -728,10 +938,11 @@ impl Case<'_> {
             return None;
         }
         let (id, failures) = task.map_or(("", 0), |t| (&t.id, self.failures(t)));
+        let here = if seat.conversation.is_some() { "this session" } else { "a new session" };
         let what = match &go {
             Go::Stay if task.is_none() => "same session".into(),
-            Go::Stay if moves && !astray => format!("task #{id} starts in this session"),
-            Go::Stay => format!("task #{id} goes on in this session"),
+            Go::Stay if moves && !astray => format!("task #{id} starts in {here}"),
+            Go::Stay => format!("task #{id} goes on in {here}"),
             Go::Back(l) if l.done == id => format!("task #{id} reopened, back on the session that completed it"),
             Go::Back(l) => format!("task #{id} follows task #{}, back on the session that completed that one", l.done),
             Go::New(New::Completed) if spot.is_some() => format!("task completed, new session for task #{id}"),
@@ -779,7 +990,11 @@ impl Case<'_> {
         let prompt = match (resume, self.link(t)) {
             (None, _) => next_prompt(&t.id),
             (Some(s), Some(l)) if *s != l.session => go_on_prompt(&t.id),
-            (_, Some(l)) if l.done == t.id => reopened_prompt(&t.id, reopened),
+            (_, Some(l)) if l.done == t.id => {
+                let here = |id: &&String| self.open.iter().find(|o| o.id == **id).and_then(|o| self.link(o)).is_some_and(|o| o.session == l.session);
+                let (here, others): (Vec<_>, Vec<_>) = reopened.iter().partition(here);
+                reopened_prompt(&t.id, &here, &others)
+            }
             (_, Some(l)) => follow_up_prompt(&t.id, &l.done),
             (_, None) => go_on_prompt(&t.id),
         };
@@ -796,7 +1011,7 @@ impl Case<'_> {
     /// Tells the member, on session `resume` for `t`, to leave the choice of a session for its other tasks to the app.
     fn waiting(&self, t: &Task, resume: Option<&String>) -> String {
         // Those that may need another session; one that follows this task stays with it.
-        let apart = |o: &Task| o.id != t.id && self.free(o) && followed(o).as_ref() != Some(&t.id) && self.link(o).is_none_or(|l| Some(&l.session) != resume);
+        let apart = |o: &Task| o.id != t.id && self.free(o) && o.linked("follows").as_ref() != Some(&t.id) && self.link(o).is_none_or(|l| Some(&l.session) != resume);
         let others: Vec<&str> = self.open.iter().filter(|o| apart(o)).map(|o| o.id.as_str()).collect();
         if self.team.sessions != SessionPolicy::Adaptive || others.is_empty() {
             return String::new();
@@ -810,16 +1025,23 @@ fn folder(team: &Team, spot: Option<&Spot>) -> String {
     spot.map_or_else(|| team.working_dir(), |s| s.cwd.clone())
 }
 
-/// Where `m`, now in `spot`, does `task`. What was begun in the team folder before it could get a worktree is not moved
-/// away from its files.
-fn place_of(team: &Team, m: &Member, task: &Task, list: &List, memory: &Memory, spot: Option<&Spot>, places: &mut dyn Places) -> Place {
-    // Begun in this session, it was begun in this folder.
-    let there = !memory.started.contains(&task.id) || folder(team, spot) == team.working_dir();
-    let begun = memory.started.contains(&task.id) || task.in_progress() && memory.begun.as_ref().is_some_and(|b| b.contains(&task.id));
-    if team.worktrees && begun && there && !places.has(team, task) {
+/// Where `m` does `task`; `begun`: those begun in the team folder. What was done there before the task could get a worktree
+/// is not left behind, whoever goes on with it.
+#[allow(clippy::too_many_arguments)]
+fn place_of(team: &Team, m: &Member, task: &Task, list: &List, seats: &Seats, memory: &Memory, begun: &HashSet<String>, places: &mut dyn Places) -> Place {
+    // A check leaves nothing behind: the next one can be somewhere else.
+    let there = begun.contains(&task.id) && (!worktree::checks(m, task) || task.in_progress() || memory.started.contains(&task.id));
+    if team.worktrees && there && !places.has(team, task) {
         return Place::Ready(Spot::begun(team, m, task));
     }
-    places.place(team, &m.name, task, list)
+    let place = places.place(team, &m.name, task, list);
+    let Place::Ready(spot) = &place else { return place };
+    // A teammate can still be in a turn there, on a task that it is to leave.
+    let there = |((_, name), s): (&(String, String), &Seat)| *name != m.name && !s.at_rest && !s.exited && s.spot.as_ref().is_some_and(|s| s.cwd == spot.cwd);
+    if spot.cwd != team.working_dir() && seats.iter().any(there) {
+        return Place::Paused { why: "A teammate is still at work in its worktree.".into(), help: Help::Turn };
+    }
+    place
 }
 
 /// Why `m`, on model `from`, does not move to the team's stronger one; None when it can, or when there is none.
@@ -853,8 +1075,10 @@ impl Memory {
         let same = if restarted || self.session.is_some() { self.session.is_some() && self.session == seat.session } else { true };
         if !same {
             self.started.clear();
+            self.ended.clear();
             self.kept.clear();
             self.inherited = None;
+            self.back_for.take_if(|id| self.given.as_ref() != Some(id));
             self.worked = seat.conversation.is_some();
         }
         self.session = seat.session.clone();
@@ -869,17 +1093,42 @@ impl Memory {
             self.worked = true;
         }
         let inherited = self.inherited.get_or_insert_with(|| busy.clone());
-        inherited.retain(|id| busy.contains(id));
+        self.ended.extend(inherited.extract_if(|id| !busy.contains(id)));
         if rested {
             inherited.extend(busy.difference(&self.started).cloned());
         }
-        let before = self.started.len();
-        self.started.extend(busy.difference(inherited).cloned());
-        self.worked |= self.started.len() > before;
-        self.started.retain(|id| open.iter().any(|t| t.id == *id));
-        let begun = self.begun.get_or_insert_with(|| busy.clone());
-        begun.extend(self.started.iter().cloned());
-        begun.retain(|id| open.iter().any(|t| t.id == *id));
+        let new: Vec<String> = busy.difference(inherited).filter(|id| !self.started.contains(*id)).cloned().collect();
+        if self.worked {
+            self.began.extend(new.iter().cloned());
+        }
+        self.worked |= !new.is_empty();
+        self.started.extend(new);
+        self.ended.extend(self.started.extract_if(|id| open.iter().all(|t| t.id != *id)));
+        self.told.retain(|id, _| open.iter().any(|t| t.id == *id));
+        // Set back by somebody else, it is to be done again, so the agent is told again. Not one that it set back itself:
+        // it would be told of that for ever.
+        // One that it completed itself since the last time was reopened as quickly.
+        let before = std::mem::replace(&mut self.busy, busy);
+        for id in before.iter().filter(|_| rested).chain(&self.ended).filter(|id| !self.busy.contains(*id)) {
+            if let Some(told) = self.told.get_mut(id) {
+                told.judged = false;
+                self.started.remove(id);
+            }
+        }
+        for (id, told) in &mut self.told {
+            if told.session.is_none() && self.started.contains(id) {
+                told.session.clone_from(&self.session);
+            }
+        }
+    }
+
+    /// The agent cannot go on with the task now. It is offered it again when it can.
+    fn leave(&mut self, id: &str) {
+        if self.started.remove(id)
+            && let Some(inherited) = &mut self.inherited
+        {
+            inherited.insert(id.into());
+        }
     }
 }
 
@@ -889,7 +1138,8 @@ impl Seen {
         self.list.tasks.iter().any(|t| t.id == id && t.done())
     }
 
-    /// Notes what `task` is now, and if a member completed it since the last whole read, in which session.
+    /// Notes what `task` is now, and if a member completed it since the last whole read, in which session. Somebody else
+    /// can have marked it completed: a session counts only when the task was done in it.
     fn note(&mut self, team: &Team, task: &Task, seats: &Seats, memory: &HashMap<(String, String), Memory>, refresh: u64) {
         if !task.done() {
             self.open.insert(task.id.clone(), refresh);
@@ -907,6 +1157,10 @@ impl Seen {
         // Restarted since: either process may have completed it.
         if let Some(seat) = seats.get(&key)
             && open.is_some_and(|open| memory[&key].since <= open)
+            && seat.conversation.is_some()
+            // Under another subject it is another task, though the agent was on the one that had its id.
+            && self.list.tasks.iter().all(|t| t.id != task.id || t.subject == task.subject)
+            && memory[&key].started.union(&memory[&key].ended).any(|id| *id == task.id)
         {
             self.completed.insert(task.id.clone(), Completion { subject: task.subject.clone(), pid: seat.pid, session: seat.session.clone() });
         }
@@ -937,20 +1191,13 @@ fn open_tasks<'a>(store: &Store, team: &Team, list: &'a List, agent: &str) -> Ve
     list.tasks.iter().filter(|t| !t.done() && own(t)).collect()
 }
 
-/// The id of the task that `task` says it follows.
-fn followed(task: &Task) -> Option<String> {
-    let id = &task.metadata["follows"];
-    let id = id.as_str().map(|s| s.trim().trim_start_matches('#').to_string()).or_else(|| id.as_u64().map(|n| n.to_string()));
-    id.filter(|id| !id.is_empty())
-}
-
 /// The session in which `agent` did the work that `task` goes on with: that of the task itself when it was reopened,
 /// else of the one it follows.
 fn link(store: &Store, team: &Team, list: &List, agent: &str, task: &Task) -> Option<Link> {
     if let Some((by, session)) = resume_target(store, team, task) {
         return (by == agent).then(|| Link { session, done: task.id.clone() });
     }
-    let followed = followed(task)?;
+    let followed = task.linked("follows")?;
     let done = list.tasks.iter().find(|t| t.id == followed)?;
     let past = store.task_session(&team.name, done).filter(|h| h.agent == agent)?;
     Some(Link { session: past.id.clone(), done: followed })
@@ -1010,29 +1257,38 @@ fn moved_prompt(task: &str, to: &str, from: Option<&String>) -> String {
 /// The message that starts an agent on a task where it is. `again`: it completed the task in this session before.
 fn told_prompt(task: &str, again: bool, spot: &Spot) -> String {
     let what = if again { format!("Task #{task}, which you completed in this session, was reopened for a follow-up.") } else { format!("Your next task is #{task}, in this session.") };
-    format!("[Crewloom] {what} {} TaskGet #{task}: its description says what to do. {WORK_FROM_IT}", spot.note)
+    format!("[Crewloom] {what} TaskGet #{task}: its description says what to do. {WORK_FROM_IT} {}", spot.note)
 }
 
 /// The restart the user asks for with an offer.
 pub fn take_offer(team: &Team, agent: &str, offer: &Offer) -> Restart {
-    let Offer { task, session, raised } = offer;
-    let why = format!("Task #{task} reopened: back on the session that completed it, as you asked");
-    let prompt = Some(reopened_prompt(task, &[]));
+    let Offer { task, done, session, raised } = offer;
+    let (why, prompt) = if done == task {
+        (format!("Task #{task} reopened: back on the session that completed it, as you asked"), reopened_prompt(task, &[], &[]))
+    } else {
+        (format!("Task #{task} follows task #{done}: back on the session that completed that one, as you asked"), follow_up_prompt(task, done))
+    };
+    let prompt = Some(prompt);
     Restart { team: team.name.clone(), agent: agent.into(), resume: Some(session.clone()), raised: *raised, why, task: Some(task.clone()), prompt, spot: None }
 }
 
-/// The first message of a session resumed for its reopened task, while the `others` it completed wait for their own.
-fn reopened_prompt(task: &str, others: &[String]) -> String {
+/// The first message of a session resumed for its reopened task. `here`: other reopened tasks that it completed too;
+/// `others`: those that wait for a session of their own.
+fn reopened_prompt(task: &str, here: &[&String], others: &[&String]) -> String {
+    let list = |ids: &[&String]| ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
     let mut prompt = format!(
         "[Crewloom] Task #{task}, which you completed in this session, was reopened for a follow-up, so you are \
          back on this session. TaskGet #{task}: its description says what to change. The lead may also message you \
          about it; do not wait for that message, work from the task and report back as usual."
     );
+    if !here.is_empty() {
+        prompt += &format!(" Also reopened, and completed in this session too: {}. Go on with that after #{task}.", list(here));
+    }
     if !others.is_empty() {
         prompt += &format!(
-            " Also reopened: #{}. Finish #{task} and end your turn first: the app then puts you back on the session that \
+            " Also reopened: {}. Finish #{task} and end your turn first: the app then puts you back on the session that \
              completed the next one.",
-            others.join(", #")
+            list(others)
         );
     }
     prompt
@@ -1046,10 +1302,11 @@ pub fn restart_by_hand(team: &Team, mut r: Restart, chat: Option<Log>, running: 
     let key = (team.name.clone(), r.agent.clone());
     // Started again where it was, it goes on as before.
     let same = r.resume.is_some() && running.get(&key).is_some_and(|a| a.conversation() == r.resume);
-    planner.settle(team, &mut r, running.get(&key).and_then(|a| a.spot.as_ref()), board, places);
+    planner.settle(team, &mut r, &seats(running), board, places);
     if !same {
         // One that it is not told of yet is not what it is on.
-        planner.chosen(&key, r.task.as_deref().filter(|_| r.prompt.is_some()));
+        // Without a task there is nothing to go on with in a new session: the user sees that this one is not there.
+        planner.chosen(&key, r.task.as_deref().filter(|_| r.prompt.is_some()), r.resume.as_ref().filter(|_| r.task.is_some()));
     }
     restart_seat(team, r, chat, running, tags, ledger);
 }
@@ -1097,11 +1354,12 @@ pub fn take_seat(team: &Team, tag: &str, r: Restart, mut chat: Log) -> Option<Ag
     agent.raised = r.raised;
     agent.given = r.task.zip(r.prompt);
     agent.spot = r.spot;
+    agent.worktrees = team.worktrees;
     Some(agent)
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::tasks::tests::Lists;
     use crate::team::{Member, PastSession, Role};
@@ -1112,11 +1370,17 @@ mod tests {
         places: HashMap<String, Place>,
         /// The tasks with a workspace: made once one that can have a folder is asked for.
         has: HashSet<String>,
+        /// Why the finished work of a task is not ready.
+        unready: HashMap<String, String>,
         /// The verdicts passed on, as (agent, its folder, task, pass).
         verdicts: Vec<(String, String, String, bool)>,
     }
 
     impl Places for Script {
+        fn unready(&mut self, _: &Team, task: &Task) -> Option<String> {
+            self.unready.get(&task.id).cloned()
+        }
+
         fn place(&mut self, team: &Team, _: &str, task: &Task, _: &List) -> Place {
             if !team.worktrees && !self.has.contains(&task.id) {
                 return Place::Off;
@@ -1132,7 +1396,7 @@ mod tests {
             self.has.contains(&task.id)
         }
 
-        fn verdict(&mut self, _: &Team, by: &str, cwd: &str, task: &str, pass: bool) {
+        fn verdict(&mut self, _: &Team, _: &List, by: &str, cwd: &str, task: &str, pass: bool) {
             self.verdicts.push((by.into(), cwd.into(), task.into(), pass));
         }
     }
@@ -1162,15 +1426,22 @@ mod tests {
         /// Puts the agent on a session, in a process of its own, busy.
         fn start(&mut self, agent: &str, session: &str) {
             self.pids += 1;
-            self.seats.insert(("T".into(), agent.into()), Seat { pid: self.pids, session: Some(session.into()), ..Seat::default() });
+            let worktrees = self.store.teams[0].worktrees;
+            self.seats.insert(("T".into(), agent.into()), Seat { pid: self.pids, session: Some(session.into()), worktrees, ..Seat::default() });
         }
 
         fn rest(&mut self, agent: &str, at_rest: bool) {
             self.seats.get_mut(&("T".into(), agent.into())).unwrap().at_rest = at_rest;
         }
 
-        fn put(&self, id: u32, subject: &str, status: &str, owner: Option<&str>) {
+        /// Puts the task on the list. One is completed by its owner itself.
+        fn put(&mut self, id: u32, subject: &str, status: &str, owner: Option<&str>) {
             self.lists.put(&self.store.teams[0], id, subject, status, owner);
+            let key = ("T".to_string(), owner.and_then(|o| o.strip_suffix("-ab12")).unwrap_or_default().to_string());
+            if let Some(seat) = self.seats.get_mut(&key).filter(|_| status == "completed") {
+                seat.conversation.clone_from(&seat.session);
+                self.planner.memory.entry(key).or_default().ended.insert(id.to_string());
+            }
         }
 
         fn delete(&self, id: u32) {
@@ -1226,7 +1497,8 @@ mod tests {
         fn carry_out(&mut self, r: &Restart) {
             self.pids += 1;
             let session = Some(r.resume.clone().unwrap_or_else(|| format!("{} {}", r.agent, self.pids)));
-            let seat = Seat { pid: self.pids, conversation: r.resume.clone(), session, at_rest: true, raised: r.raised, spot: r.spot.clone(), ..Seat::default() };
+            let worktrees = self.store.teams[0].worktrees;
+            let seat = Seat { pid: self.pids, conversation: r.resume.clone(), session, at_rest: true, raised: r.raised, spot: r.spot.clone(), worktrees, ..Seat::default() };
             self.seats.insert(("T".into(), r.agent.clone()), seat);
         }
 
@@ -1321,6 +1593,7 @@ mod tests {
         fn apart(test: &str, sessions: SessionPolicy) -> Self {
             let mut w = World::with(test, sessions);
             w.store.teams[0].worktrees = true;
+            w.seats.values_mut().for_each(|s| s.worktrees = true);
             // The lead is told, once.
             assert_eq!(w.decide(), []);
             assert_eq!(w.tells(), [("T-lead".into(), None)]);
@@ -1393,7 +1666,7 @@ mod tests {
             assert_eq!(w.decide(), []);
             let (_, task, text) = &w.planner.tells[0];
             assert_eq!(task.as_deref(), Some("1"));
-            assert!(text.starts_with("[Crewloom] Task #1, which you completed in this session, was reopened for a follow-up. Work on #1 in /w/1. TaskGet #1"), "{text}");
+            assert!(text.starts_with("[Crewloom] Task #1, which you completed in this session, was reopened for a follow-up. TaskGet #1") && text.ends_with(" Work on #1 in /w/1."), "{text}");
             assert_eq!(w.tells(), dev("1"));
             assert_eq!((w.step(), w.tells()), (vec![], vec![]), "once");
         }
@@ -1414,11 +1687,27 @@ mod tests {
         w.carry_out(&waits[0]);
         assert_eq!(w.step(), [""; 0]);
         w.place(2, Place::Ready(tree(2)));
-        assert_eq!(w.step(), ["Fresh: task #2 starts in this session, in its worktree on branch b2"]);
+        assert_eq!(w.step(), ["Fresh: task #2 starts in a new session, in its worktree on branch b2"]);
+        // Nor is it told of a task without a folder that belongs on the stronger model.
+        w.done(2);
+        w.fails(2);
+        w.done(2);
+        w.task(3, "in_progress", NONE);
+        w.place(3, Place::Ready(tree(3)));
+        w.step();
+        w.verdict("QA", 2, false);
+        w.task(2, "pending", NONE);
+        w.place(2, Place::Preparing);
+        assert_eq!(w.done(3), [""; 0]);
+        let waits = (0..PATIENCE).find_map(|_| Some(w.decide()).filter(|r| !r.is_empty())).unwrap();
+        assert_eq!((waits[0].why.as_str(), &waits[0].task, waits[0].raised), ("Fresh: task completed, new session for the next task, in the team folder", &None, false));
+        w.carry_out(&waits[0]);
+        w.place(2, Place::Ready(tree(2)));
+        assert_eq!(w.step(), ["Fresh: task #2 reopened, back on the session that completed it, in its worktree on branch b2, on opus instead of sonnet after 2 QA failures in a row"]);
         // With nothing to wait for, at once.
         w.task(3, "pending", NONE);
-        w.place(3, paused("Ann is on it.", Help::Nobody));
-        assert_eq!(w.done(2), ["Fresh: task completed, new session for the next task, in the team folder"]);
+        w.place(3, paused("Ann is on it.", Help::Turn));
+        assert_eq!(w.done(2), ["Fresh: task completed, new session for the next task, in the team folder, back on sonnet"]);
     }
 
     #[test]
@@ -1426,18 +1715,18 @@ mod tests {
         let mut w = World::apart("paused", Fresh);
         w.task(1, "pending", NONE);
         w.task(2, "pending", NONE);
-        w.place(1, paused("Task #7 has 3 uncommitted files.", Help::Lead));
+        w.place(1, paused("Task #7: uncommitted files: 3.", Help::Lead));
         w.place(2, Place::Ready(tree(2)));
         assert_eq!(w.step(), ["Fresh: task #2 starts in this session, in its worktree on branch b2"]);
         let text = w.planner.tells[0].2.clone();
-        assert!(text.starts_with("[Crewloom] Not started: task #1 of Dev. Task #7 has 3 uncommitted files.\n"), "{text}");
+        assert!(text.starts_with("[Crewloom] Not started: task #1 of Dev. Task #7: uncommitted files: 3.\n"), "{text}");
         assert_eq!(w.tells(), [("T-lead".into(), None)]);
         assert_eq!(w.planner.alerts, []);
         w.done(2);
         // One more file is no news, and what ends by itself never is.
         for (place, told, alerts) in [
-            (paused("Task #7 has 12 uncommitted files.", Help::Lead), 0, 0),
-            (paused("Ann is on task #4.", Help::Nobody), 0, 0),
+            (paused("Task #7: uncommitted files: 12.", Help::Lead), 0, 0),
+            (paused("Ann is on task #4.", Help::Turn), 0, 0),
             (paused("Not set up: no space", Help::User), 1, 1),
             (Place::Preparing, 0, 0),
             (paused("Not set up: no space", Help::User), 0, 0),
@@ -1457,7 +1746,7 @@ mod tests {
         // Put right.
         w.tells();
         w.place(1, Place::Ready(tree(1)));
-        assert_eq!(w.step(), ["Fresh: task #1 starts in this session, in its worktree on branch b1"]);
+        assert_eq!(w.step(), ["Fresh: task #1 starts in a new session, in its worktree on branch b1"]);
     }
 
     #[test]
@@ -1479,7 +1768,8 @@ mod tests {
             w.decide();
             w.rest("Dev", true);
             assert_eq!(w.decide(), []);
-            assert!(w.planner.tells[0].2.contains("Your next task is #1, in this session. Task #1 was begun in the team folder, "), "{:?}", w.planner.tells);
+            let text = &w.planner.tells[0].2;
+            assert!(text.contains("Your next task is #1, in this session. ") && text.contains(" Task #1 was begun in the team folder, "), "{text}");
             assert_eq!(w.tells(), dev("1"));
             assert_eq!((w.step(), w.places.has.len()), (vec![], 0));
             // The next one has a folder of its own. It keeps that when worktrees are turned off, and the one after it gets none.
@@ -1500,6 +1790,18 @@ mod tests {
         w.task(1, "in_progress", NONE);
         w.place(1, Place::Ready(tree(1)));
         assert_eq!(w.step(), ["Fresh: task #1 starts in this session, in its worktree on branch b1"]);
+        // Unless Dev was in a turn since.
+        let mut w = World::with("by-the-lead-done-there", Fresh);
+        assert_eq!(w.decide(), []);
+        w.task(1, "in_progress", NONE);
+        assert_eq!(w.decide(), []);
+        w.rest("Dev", false);
+        assert_eq!(w.decide(), []);
+        w.rest("Dev", true);
+        w.store.teams[0].worktrees = true;
+        w.place(1, Place::Ready(tree(1)));
+        w.step();
+        assert_eq!((w.dev_in(), w.places.has.len()), (w.store.teams[0].working_dir(), 0));
     }
 
     #[test]
@@ -1533,9 +1835,8 @@ mod tests {
     #[test]
     fn a_restart_by_hand_keeps_the_folder_of_the_task_only() {
         let settle = |w: &mut World, r: Restart| {
-            let (team, spot) = (w.store.teams[0].clone(), w.dev().spot.clone());
             let mut r = Restart { agent: "Dev".into(), ..r };
-            w.planner.settle(&team, &mut r, spot.as_ref(), &w.board, &mut w.places);
+            w.planner.settle(&w.store.teams[0], &mut r, &w.seats, &w.board, &mut w.places);
             r
         };
         let for_task = |id: &str| Restart { task: Some(id.into()), prompt: Some("Go".into()), ..Restart::default() };
@@ -1544,13 +1845,16 @@ mod tests {
         assert_eq!(settle(&mut w, Restart::default()).spot, None);
         w.task(1, "pending", NONE);
         w.step();
-        assert_eq!(settle(&mut w, Restart::default()).spot, Some(tree(1)));
+        let r = settle(&mut w, Restart::default());
+        assert!(r.spot == Some(tree(1)) && r.task.as_deref() == Some("1") && r.prompt.unwrap().contains("Your next task is #1. This is a new session"));
+        let r = settle(&mut w, Restart { resume: Some("Dev 1".into()), ..Restart::default() });
+        assert_eq!((r.spot, r.task, r.prompt), (Some(tree(1)), None, None), "it remembers what it is on");
         // Offered another task: to the folder of that one, or it is not told of it yet.
         w.task(2, "pending", NONE);
         w.decide();
         let r = settle(&mut w, for_task("2"));
         assert_eq!((r.spot, r.prompt.as_deref()), (Some(tree(2)), Some("Go")));
-        for place in [Place::Preparing, paused("Ann is there.", Help::Nobody)] {
+        for place in [Place::Preparing, paused("Ann is there.", Help::Turn)] {
             w.place(2, place);
             let r = settle(&mut w, for_task("2"));
             assert_eq!((r.spot, r.prompt, r.task.as_deref()), (None, None, Some("2")));
@@ -1567,6 +1871,346 @@ mod tests {
         w.decide();
         let r = settle(&mut w, for_task("1"));
         assert_eq!((r.spot, r.prompt.as_deref()), (None, Some("Go")));
+    }
+
+    /// A check in the folder of task `id`, of `commit`.
+    fn check(id: u32, commit: &str) -> Place {
+        Place::Ready(Spot { name: format!("on commit {commit}"), ..tree(id) })
+    }
+
+    #[test]
+    fn a_check_left_open_is_told_again_once_there_is_something_new_to_check() {
+        for policy in SessionPolicy::ALL {
+            let mut w = World::apart(&format!("left-open-{}", policy.label()), policy);
+            let reviews = serde_json::json!({ "metadata": { "reviews": "9" } });
+            w.task(1, "pending", reviews.clone());
+            w.place(1, check(1, "one"));
+            assert_eq!(w.step().len(), 1);
+            let begin = |w: &mut World| {
+                w.dev().at_rest = false;
+                w.task(1, "in_progress", reviews.clone());
+                w.decide();
+                w.verdict("Dev", 9, false);
+                w.rest("Dev", true);
+            };
+            begin(&mut w);
+            assert_eq!((w.step(), w.tells()), (vec![], vec![]), "{policy:?}: it has judged that");
+            w.place(1, paused("#9 is not completed yet.", Help::Task("9".into())));
+            assert_eq!((w.step(), w.tells()), (vec![], vec![]));
+            w.place(1, check(1, "two"));
+            assert_eq!((w.decide(), w.tells()), (vec![], dev("1")), "{policy:?}");
+            assert_eq!((w.step(), w.tells()), (vec![], vec![]), "once");
+            // Set back by the lead: again, of the same commit. Set back by itself: it does not want to.
+            begin(&mut w);
+            assert_eq!((w.step(), w.tells()), (vec![], vec![]));
+            w.task(1, "pending", reviews.clone());
+            assert_eq!((w.decide(), w.tells()), (vec![], dev("1")), "{policy:?}");
+            begin(&mut w);
+            w.dev().at_rest = false;
+            w.decide();
+            w.task(1, "pending", reviews.clone());
+            w.rest("Dev", true);
+            assert_eq!((w.step(), w.tells()), (vec![], vec![]), "{policy:?}");
+            // Judged, it does not keep the agent from other work, and comes back after that.
+            begin(&mut w);
+            w.task(2, "pending", NONE);
+            w.place(2, Place::Ready(tree(2)));
+            assert_eq!(w.step().len(), 1);
+            assert_eq!(w.dev_in(), "/w/2", "{policy:?}");
+            w.done(2);
+            w.tells();
+            assert_ne!(w.dev_in(), "/w/1");
+            w.place(1, check(1, "three"));
+            let restarts = w.decide();
+            assert!(restarts.len() == 1 && restarts[0].task.as_deref() == Some("1") && !restarts[0].prompt.as_ref().unwrap().contains("bring that over"), "{policy:?}: {restarts:?}");
+        }
+    }
+
+    #[test]
+    fn a_task_that_the_lead_set_back_is_told_again() {
+        for policy in SessionPolicy::ALL {
+            let mut w = World::apart(&format!("set-back-{}", policy.label()), policy);
+            w.task(1, "pending", NONE);
+            w.place(1, Place::Ready(tree(1)));
+            assert_eq!(w.step().len(), 1);
+            w.dev().at_rest = false;
+            w.task(1, "in_progress", NONE);
+            w.decide();
+            w.rest("Dev", true);
+            assert_eq!((w.step(), w.tells()), (vec![], vec![]), "{policy:?}: it stopped halfway");
+            w.task(1, "pending", NONE);
+            assert_eq!((w.decide(), w.tells()), (vec![], dev("1")), "{policy:?}");
+            assert_eq!((w.step(), w.tells()), (vec![], vec![]), "once");
+        }
+    }
+
+    #[test]
+    fn a_task_that_has_to_wait_lets_its_agent_do_another_one() {
+        // The lead has it wait for #3, or it is somebody else's turn in its folder.
+        for (policy, blocked) in SessionPolicy::ALL.into_iter().flat_map(|p| [(p, true), (p, false)]) {
+            let mut w = World::apart(&format!("has-to-wait-{}-{blocked}", policy.label()), policy);
+            (1..3).for_each(|id| w.place(id, Place::Ready(tree(id))));
+            w.lists.put(&w.store.teams[0], 3, "first", "pending", Some("QA-ab12"));
+            w.place(3, Place::Preparing);
+            w.task(1, "pending", NONE);
+            w.step();
+            w.dev().at_rest = false;
+            w.task(1, "in_progress", NONE);
+            w.decide();
+            w.rest("Dev", true);
+            w.task(2, "pending", NONE);
+            assert_eq!((w.step(), w.dev_in().as_str()), (vec![], "/w/1"), "not taken off it");
+            if blocked {
+                w.task(1, "in_progress", serde_json::json!({ "blockedBy": ["3"] }));
+            } else {
+                w.place(1, paused("QA is on it.", Help::Turn));
+            }
+            assert_eq!((w.step().len(), w.dev_in().as_str()), (1, "/w/2"), "{policy:?} {blocked}");
+            // And back to it, told only then.
+            w.done(2);
+            assert_eq!(w.tells(), []);
+            w.lists.put(&w.store.teams[0], 3, "first", "completed", Some("QA-ab12"));
+            w.place(1, Place::Ready(tree(1)));
+            let restarts = w.decide();
+            assert!(restarts.len() == 1 && restarts[0].task.as_deref() == Some("1") && restarts[0].spot == Some(tree(1)), "{restarts:?}");
+            assert!(!restarts[0].prompt.as_ref().unwrap().contains("bring that over"), "{restarts:?}");
+        }
+        // With nothing else to do it stays where it was, in the session that knows the task.
+        let mut w = World::apart("waited-here", Adaptive);
+        w.place(1, Place::Ready(tree(1)));
+        w.task(1, "pending", NONE);
+        w.step();
+        w.dev().at_rest = false;
+        w.task(1, "in_progress", NONE);
+        w.decide();
+        w.rest("Dev", true);
+        w.place(1, paused("QA is on it.", Help::Turn));
+        assert_eq!((w.step(), w.tells()), (vec![], vec![]));
+        w.place(1, Place::Ready(tree(1)));
+        assert_eq!((w.decide(), w.tells()), (vec![], dev("1")));
+    }
+
+    #[test]
+    fn an_idle_agent_learns_that_worktrees_were_turned_on_or_off() {
+        for policy in SessionPolicy::ALL {
+            let mut w = World::with(&format!("switched-{}", policy.label()), policy);
+            w.task(1, "pending", NONE);
+            w.place(1, Place::Preparing);
+            for (on, word) in [(true, "on"), (false, "off")] {
+                w.store.teams[0].worktrees = on;
+                w.places.has.clear();
+                w.rest("Dev", false);
+                assert_eq!(w.step(), [""; 0], "in a turn");
+                w.rest("Dev", true);
+                if on {
+                    // Its task may be about to start in its own folder, which is a restart too.
+                    assert_eq!(w.step(), [""; 0]);
+                    w.place(1, paused("Not yet.", Help::Turn));
+                }
+                let restarts = w.decide();
+                assert_eq!(restarts.len(), 1, "{policy:?} {on}");
+                assert_eq!(restarts[0].why, format!("{}: same session, as worktrees were turned {word}", policy.label()));
+                assert_eq!((restarts[0].resume.as_deref(), &restarts[0].prompt, &restarts[0].spot), (Some("Dev 1"), &None, &None), "nothing to answer");
+                w.carry_out(&restarts[0]);
+                assert_eq!(w.step(), [""; 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn nobody_is_moved_into_a_folder_where_a_teammate_is_at_work() {
+        let mut w = World::apart("occupied", Fresh);
+        let qa = ("T".to_string(), "QA".to_string());
+        w.seats.get_mut(&qa).unwrap().spot = Some(tree(1));
+        w.task(1, "pending", NONE);
+        w.place(1, Place::Ready(tree(1)));
+        for _ in 0..PATIENCE + 1 {
+            assert_eq!(w.step(), [""; 0]);
+        }
+        // It does not wait for that with other work to do.
+        w.task(2, "pending", NONE);
+        w.place(2, Place::Ready(tree(2)));
+        assert_eq!((w.step().len(), w.dev_in().as_str()), (1, "/w/2"));
+        w.done(2);
+        w.rest("QA", true);
+        assert_eq!((w.step().len(), w.dev_in().as_str()), (1, "/w/1"));
+        // Nor told to go on in the folder that it is in itself.
+        w.done(1);
+        w.dev().spot = Some(tree(1));
+        w.rest("QA", false);
+        w.task(1, "pending", NONE);
+        assert_eq!((w.step(), w.tells()), (vec![], vec![]));
+        w.rest("QA", true);
+        assert_eq!((w.step().len() + w.tells().len(), w.dev_in().as_str()), (1, "/w/1"));
+    }
+
+    #[test]
+    fn what_was_begun_in_the_team_folder_goes_on_there_whoever_does_it() {
+        // Dev begins #1 and completes #2 without worktrees. Then they are turned on, and #1 goes to QA and #2 is reopened,
+        // also after the team was started again.
+        for again in [false, true] {
+            let mut w = World::with(&format!("begun-by-another-{again}"), Persistent);
+            w.store.teams[0].members[1] = Member::new("QA", Role::Developer);
+            w.done(2);
+            w.dev().at_rest = false;
+            w.task(1, "in_progress", NONE);
+            w.decide();
+            w.store.teams[0].worktrees = true;
+            (1..4).for_each(|id| w.place(id, Place::Ready(tree(id))));
+            if again {
+                (w.planner, w.board) = (Planner::default(), w.lists.board());
+                ["T-lead", "Dev", "QA"].iter().for_each(|a| w.start(a, &format!("{a} 2")));
+                w.decide();
+            }
+            w.task(1, "pending", serde_json::json!({ "owner": "QA-ab12" }));
+            w.task(2, "pending", NONE);
+            w.decide();
+            w.rest("Dev", true);
+            w.rest("QA", true);
+            let restarts = w.decide();
+            assert!(restarts.iter().all(|r| r.spot.as_ref().is_none_or(|s| s.name == "in the team folder")), "{again}: {restarts:?}");
+            let told: Vec<_> = w.tells().into_iter().filter(|(agent, _)| agent != "T-lead").collect();
+            assert_eq!((told, w.places.has.len()), (vec![("Dev".into(), Some("2".into())), ("QA".into(), Some("1".into()))], 0), "{again}");
+            // Work that nobody has begun gets its folder.
+            w.task(3, "pending", NONE);
+            w.task(2, "completed", NONE);
+            w.dev().at_rest = false;
+            w.decide();
+            w.rest("Dev", true);
+            w.step();
+            assert_eq!(w.dev_in(), "/w/3");
+        }
+    }
+
+    #[test]
+    fn a_pause_that_comes_back_is_reported_again() {
+        let mut w = World::apart("comes-back", Fresh);
+        let (files, git) = (paused("Task #7: uncommitted files: 3.", Help::Lead), paused("Not merged.", Help::Lead));
+        w.lists.put(&w.store.teams[0], 3, "first", "completed", Some("QA-ab12"));
+        w.task(1, "pending", serde_json::json!({ "blockedBy": ["3"] }));
+        let told = |w: &mut World, place: &Place| {
+            w.place(1, place.clone());
+            w.decide();
+            w.decide();
+            w.tells().len()
+        };
+        assert_eq!([&files, &Place::Preparing, &files, &git, &files].map(|p| told(&mut w, p)), [1, 0, 0, 1, 1]);
+        // It had to wait for something else meanwhile.
+        for (status, news) in [("pending", 0), ("completed", 1)] {
+            w.lists.put(&w.store.teams[0], 3, "first", status, Some("QA-ab12"));
+            assert_eq!(told(&mut w, &files), news, "{status}");
+        }
+    }
+
+    #[test]
+    fn the_lead_is_told_when_the_team_waits_for_itself() {
+        let mut w = World::apart("deadlock", Fresh);
+        w.task(1, "pending", NONE);
+        w.place(1, paused("Task #4 is not completed yet.", Help::Task("4".into())));
+        w.rest("T-lead", true);
+        let wait = |w: &mut World| (0..PATIENCE + 2).for_each(|_| assert_eq!(w.decide(), []));
+        wait(&mut w);
+        assert_eq!(w.tells(), [], "QA is at work");
+        w.rest("QA", true);
+        wait(&mut w);
+        let text = w.planner.tells[0].2.clone();
+        assert!(text.starts_with("[Crewloom] Not started: task #1 of Dev. Task #4 is not completed yet.\nNobody in the team is at work") && text.contains("Have task #4 completed.") && !text.contains("`addBlockedBy`"), "{text}");
+        assert_eq!(w.tells().len(), 1);
+        wait(&mut w);
+        assert_eq!(w.tells(), [], "once");
+        // What it says of one that is completed, but failed its check, is enough.
+        w.put(4, "four", "completed", None);
+        w.place(1, paused("The work of task #4 failed its check: reopen it.", Help::Task("4".into())));
+        wait(&mut w);
+        let text = w.planner.tells[0].2.clone();
+        assert!(text.contains("failed its check: reopen it.\nNobody in the team is at work, so that does not end by itself. The app"), "{text}");
+        w.delete(4);
+        w.place(1, paused("Task #4 is not completed yet.", Help::Task("4".into())));
+        wait(&mut w);
+        w.tells();
+        // Another task that waits for the same is no news. Two that wait for each other in one worktree are something else.
+        w.task(2, "pending", NONE);
+        w.place(2, paused("Task #4 is not completed yet.", Help::Task("4".into())));
+        wait(&mut w);
+        assert_eq!(w.tells(), []);
+        w.place(2, paused("QA is on task #5 in the same worktree.", Help::Turn));
+        wait(&mut w);
+        assert!(w.planner.tells[0].2.contains("task #2 of Dev.") && w.planner.tells[0].2.contains("`addBlockedBy`"), "{:?}", w.planner.tells);
+        assert_eq!(w.tells().len(), 1);
+    }
+
+    #[test]
+    fn agents_are_started_on_tasks_only_next_to_a_running_lead() {
+        let mut w = World::apart("alone", Fresh);
+        w.task(1, "pending", NONE);
+        w.place(1, Place::Ready(tree(1)));
+        let lead = w.seats.remove(&("T".to_string(), "T-lead".to_string())).unwrap();
+        assert_eq!((w.step(), w.tells()), (vec![], vec![]));
+        w.seats.insert(("T".into(), "T-lead".into()), Seat { exited: true, ..lead.clone() });
+        assert_eq!((w.step(), w.tells()), (vec![], vec![]));
+        w.seats.insert(("T".into(), "T-lead".into()), lead);
+        assert_eq!(w.step().len(), 1);
+    }
+
+    #[test]
+    fn the_lead_is_told_of_a_task_that_nobody_was_started_on() {
+        let mut w = World::apart("nobodys", Fresh);
+        w.put(1, "one", "pending", None);
+        w.put(2, "two", "pending", Some("Gone"));
+        w.put(3, "three", "pending", Some("T-lead"));
+        w.put(4, "four", "in_progress", None);
+        w.lists.write(&w.store.teams[0], 5, r#"{"id":"5","subject":"later","status":"pending","blockedBy":["1"]}"#);
+        let wait = |w: &mut World| (0..PATIENCE + 2).for_each(|_| assert_eq!(w.decide(), []));
+        ["Dev", "QA"].iter().for_each(|a| w.rest(a, true));
+        wait(&mut w);
+        assert_eq!(w.tells(), [], "the lead may be about to set the owner");
+        (w.rest("T-lead", true), w.rest("QA", false));
+        wait(&mut w);
+        assert_eq!(w.tells(), [], "nor is QA done with what it may be about to do");
+        w.rest("QA", true);
+        w.decide();
+        assert_eq!(w.tells(), [], "a moment later");
+        wait(&mut w);
+        let texts: Vec<String> = w.planner.tells.iter().map(|(.., text)| text.lines().next().unwrap().into()).collect();
+        assert_eq!(texts, ["[Crewloom] Not started: task #1. It has no owner: set one with TaskUpdate.", "[Crewloom] Not started: task #2. Its owner Gone is not in the team: set another one with TaskUpdate."]);
+        w.tells();
+        wait(&mut w);
+        assert_eq!(w.tells(), [], "once");
+        // One reopened without an owner is for who completed it, and without worktrees the lead hands over the tasks itself.
+        let mut w = World::apart("nobodys-reopened", Fresh);
+        w.done(1);
+        w.rest("T-lead", true);
+        w.place(1, Place::Ready(tree(1)));
+        w.put(1, "task 1", "pending", None);
+        w.step();
+        assert!(w.tells().iter().all(|(agent, _)| agent == "Dev"));
+        let mut w = World::with("nobodys-off", Fresh);
+        ["T-lead", "QA"].iter().for_each(|a| w.rest(a, true));
+        w.put(1, "one", "pending", None);
+        wait(&mut w);
+        assert_eq!(w.tells(), []);
+    }
+
+    #[test]
+    fn adaptive_says_when_an_agent_was_quicker_than_the_app() {
+        let begin = |w: &mut World, id: u32, more: serde_json::Value| {
+            w.dev().at_rest = false;
+            w.decide();
+            w.task(id, "in_progress", more);
+            w.decide();
+            w.rest("Dev", true);
+            assert_eq!(w.step(), [""; 0]);
+            w.planner.notes.drain(..).map(|(_, text)| text).collect::<Vec<_>>()
+        };
+        for policy in SessionPolicy::ALL {
+            let mut w = World::with(&format!("quicker-{}", policy.label()), policy);
+            assert_eq!(begin(&mut w, 1, NONE), [""; 0], "{policy:?}: the first one here");
+            assert_eq!(begin(&mut w, 2, serde_json::json!({ "metadata": { "follows": "7" } })), if policy == Adaptive { vec!["Adaptive: task #2 was begun in this session before the app could start a new one"] } else { vec![] });
+        }
+        // One that goes on with what was done here belongs here.
+        let mut w = World::with("quicker-follow-up", Adaptive);
+        w.done(1);
+        assert_eq!(begin(&mut w, 2, serde_json::json!({ "metadata": { "follows": "1" } })), [""; 0]);
     }
 
     #[test]
@@ -1650,9 +2294,243 @@ mod tests {
     }
 
     #[test]
+    fn the_lead_is_told_once_of_finished_work_that_is_not_ready_to_be_merged() {
+        let mut w = World::apart("unready", Persistent);
+        w.done(1);
+        w.planner.tells.clear();
+        let news = |w: &mut World| {
+            w.decide();
+            std::mem::take(&mut w.planner.tells).into_iter().map(|(to, _, text)| (to.1, text)).collect::<Vec<_>>()
+        };
+        w.places.unready.insert("1".into(), "uncommitted files: 2".into());
+        // Dev may be about to commit.
+        w.rest("Dev", false);
+        assert_eq!(news(&mut w), []);
+        w.rest("Dev", true);
+        let told = news(&mut w);
+        assert!(matches!(&told[..], [(to, text)] if to == "T-lead" && text.starts_with("[Crewloom] Task #1 of Dev is completed, but not ready to be checked or merged: uncommitted files: 2.\n")), "{told:?}");
+        // Another number of files, or a turn of Dev in between, is not news.
+        w.places.unready.insert("1".into(), "uncommitted files: 1".into());
+        w.rest("Dev", false);
+        assert_eq!(news(&mut w), []);
+        w.rest("Dev", true);
+        assert_eq!(news(&mut w), []);
+        // Once it was put right, it is news when it comes back; but what waits for it says so itself.
+        w.places.unready.clear();
+        w.task(2, "pending", serde_json::json!({ "owner": "QA-ab12", "blockedBy": ["1"] }));
+        w.places.places.insert("2".into(), Place::Preparing);
+        assert_eq!(news(&mut w), []);
+        w.places.unready.insert("1".into(), "uncommitted files: 1".into());
+        assert_eq!(news(&mut w), []);
+        w.places.unready.clear();
+        w.delete(2);
+        assert_eq!(news(&mut w), []);
+        w.places.unready.insert("1".into(), "uncommitted files: 1".into());
+        assert_eq!(news(&mut w).len(), 1);
+    }
+
+    #[test]
+    fn a_notification_of_a_pause_goes_when_the_pause_is_over() {
+        let mut w = World::apart("over", Fresh);
+        w.task(1, "pending", NONE);
+        w.places.places.insert("1".into(), Place::Paused { why: "Its worktree is not set up: no space left on 2.".into(), help: Help::User });
+        w.decide();
+        let alerts = std::mem::take(&mut w.planner.alerts);
+        let [(team, text)] = &alerts[..] else { panic!("{alerts:?}") };
+        assert!(w.planner.holds(team, text) && !w.planner.holds("U", text));
+        w.places.places.insert("1".into(), Place::Preparing);
+        w.decide();
+        assert!(w.planner.holds(team, text));
+        w.places.places.insert("1".into(), Place::Ready(tree(1)));
+        w.decide();
+        assert!(!w.planner.holds(team, text));
+    }
+
+    #[test]
+    fn a_completed_task_with_the_number_of_the_one_an_agent_was_on_is_not_its_work() {
+        let mut w = World::with("same-number", Fresh);
+        let dev = w.dev();
+        (dev.at_rest, dev.conversation) = (false, dev.session.clone());
+        w.task(1, "in_progress", NONE);
+        assert_eq!(w.decide(), []);
+        // The list was cleared and begun again since it was last read.
+        w.task(1, "completed", serde_json::json!({ "subject": "another" }));
+        w.rest("Dev", true);
+        w.decide();
+        assert_eq!(w.remembered(), 0);
+    }
+
+    #[test]
+    fn a_task_that_somebody_else_completed_is_not_the_owners_work() {
+        // The lead puts it on the list as done, or marks it so while Dev has not begun it, or before Dev's first answer.
+        for policy in SessionPolicy::ALL {
+            for case in ["created", "marked", "no answer"] {
+                let mut w = World::with(&format!("credit-{}-{case}", policy.label()), policy);
+                w.rest("Dev", false);
+                if case != "created" {
+                    w.task(1, if case == "marked" { "pending" } else { "in_progress" }, NONE);
+                    if case == "no answer" {
+                        w.dev().conversation = None;
+                    }
+                    assert_eq!(w.decide(), []);
+                }
+                w.task(1, "completed", NONE);
+                assert_eq!(w.decide(), []);
+                w.rest("Dev", true);
+                // It gets the new session all the same: the work may have been done there without the list saying so.
+                let new = if policy == Fresh { vec!["Fresh: task completed, new session for the next task"] } else { vec![] };
+                assert_eq!((w.step(), w.remembered()), (new.into_iter().map(String::from).collect(), 0), "{policy:?} {case}");
+                // Reopened, it is like a new one.
+                w.task(1, "pending", NONE);
+                let went: Vec<String> = w.step();
+                assert!(went.iter().all(|why| !why.contains("completed")), "{policy:?} {case}: {went:?}");
+                assert_eq!(w.planner.offers(&("T".into(), "Dev".into())), []);
+            }
+        }
+    }
+
+    #[test]
+    fn a_task_that_the_lead_began_and_completed_for_an_agent_is_the_agents_work() {
+        let mut w = World::with("led", Fresh);
+        // It was at rest when the task was put in progress, so it was not Dev that did that.
+        assert_eq!(w.decide(), []);
+        w.task(1, "in_progress", NONE);
+        assert_eq!(w.decide(), []);
+        // Dev does it on a message of the lead.
+        let dev = w.dev();
+        (dev.at_rest, dev.conversation) = (false, dev.session.clone());
+        assert_eq!(w.decide(), []);
+        w.task(1, "completed", NONE);
+        assert_eq!(w.decide(), []);
+        w.rest("Dev", true);
+        assert_eq!((w.step(), w.remembered()), (vec!["Fresh: task completed, new session for the next task".to_string()], 1));
+        w.task(1, "pending", NONE);
+        assert_eq!(w.step(), ["Fresh: task #1 reopened, back on the session that completed it"]);
+    }
+
+    #[test]
+    fn a_task_reopened_as_soon_as_it_was_completed_is_told_again() {
+        for policy in SessionPolicy::ALL {
+            let mut w = World::apart(&format!("at-once-{}", policy.label()), policy);
+            w.task(1, "pending", NONE);
+            w.place(1, Place::Ready(tree(1)));
+            w.step();
+            w.tells();
+            w.rest("Dev", false);
+            assert_eq!(w.decide(), []);
+            // Begun, completed by Dev and reopened by the lead since the list was last read.
+            w.planner.memory.get_mut(&("T".to_string(), "Dev".to_string())).unwrap().ended.insert("1".into());
+            assert_eq!((w.decide(), w.tells()), (vec![], vec![]), "in a turn");
+            w.rest("Dev", true);
+            assert_eq!((w.decide(), w.tells()), (vec![], dev("1")), "{policy:?}");
+            assert_eq!((w.decide(), w.tells()), (vec![], vec![]), "{policy:?}: once");
+        }
+    }
+
+    #[test]
+    fn a_session_that_is_not_there_any_more_gives_way_to_a_new_one_once() {
+        let missing = |w: &mut World| {
+            let dev = w.dev();
+            (dev.missing, dev.exited, dev.at_rest, dev.conversation) = (true, true, false, None);
+        };
+        let mut w = World::with("missing", Fresh);
+        w.done(1);
+        assert_ne!(w.dev_on().0, "Dev 1");
+        w.task(1, "pending", NONE);
+        w.step();
+        assert_eq!(w.dev_on().0, "Dev 1");
+        missing(&mut w);
+        let r = w.decide().pop().unwrap();
+        assert_eq!((r.agent.as_str(), r.resume.clone(), r.task.as_deref(), r.why.as_str()), ("Dev", None, Some("1"), "Fresh: the session to go back to is not there any more, new session for task #1"));
+        assert!(r.prompt.as_ref().unwrap().contains("Your next task is #1. This is a new session"));
+        w.carry_out(&r);
+        // It is on that task, and nothing goes back to the other session.
+        assert_eq!((w.step(), w.remembered()), (vec![], 0));
+        assert!(w.planner.memory[&("T".to_string(), "Dev".to_string())].started.contains("1"));
+        missing(&mut w);
+        assert_eq!(w.decide(), [], "never twice");
+
+        // Chosen by the user for a task, that goes on too, or starts later if it has no folder yet.
+        let key = ("T".to_string(), "Dev".to_string());
+        for (task, why) in [(None, ""), (Some("1"), " for task #1")] {
+            let mut w = World::with(&format!("missing-by-hand-{task:?}"), Persistent);
+            w.task(1, "pending", NONE);
+            w.step();
+            w.planner.chosen(&key, task, Some(&"gone".into()));
+            w.start("Dev", "gone");
+            missing(&mut w);
+            let r = w.decide().pop().unwrap();
+            assert_eq!((r.why, r.resume, r.prompt), (format!("Persistent: the session to go back to is not there any more, new session{why}"), None, task.map(next_prompt)));
+            w.carry_out(&Restart { agent: "Dev".into(), ..Restart::default() });
+            missing(&mut w);
+            assert_eq!(w.decide(), [], "never twice");
+        }
+
+        // By then the task can be done, a teammate's, or one that waits: the new session is not for that one.
+        for (i, (status, more)) in [("completed", NONE), ("pending", serde_json::json!({ "owner": "QA-ab12" })), ("pending", serde_json::json!({ "blockedBy": ["2"] }))].into_iter().enumerate() {
+            let mut w = World::with(&format!("missing-changed-{i}"), Fresh);
+            w.done(1);
+            w.task(2, "pending", serde_json::json!({ "owner": "QA-ab12" }));
+            w.task(1, "pending", NONE);
+            w.step();
+            assert_eq!(w.dev_on().0, "Dev 1");
+            missing(&mut w);
+            w.task(1, status, more);
+            let r = w.decide().pop().unwrap();
+            assert_eq!((r.why.as_str(), r.task, r.prompt, r.resume), ("Fresh: the session to go back to is not there any more, new session", None, None, None), "{i}");
+        }
+
+        // Nor is one it was sent back to earlier any reason when another is not there.
+        let mut w = World::with("missing-later", Fresh);
+        w.done(1);
+        w.task(1, "pending", NONE);
+        w.step();
+        w.start("Dev", "Dev later");
+        missing(&mut w);
+        assert_eq!(w.decide(), []);
+        assert_eq!(w.session_of("1"), Some("Dev 1"));
+    }
+
+    #[test]
+    fn a_task_reopened_before_the_team_was_started_again_holds_back_no_other() {
+        let mut w = World::with("held", Fresh);
+        w.done(1);
+        let second = w.dev_on().0;
+        w.done(2);
+        w.task(1, "pending", NONE);
+        assert_eq!(w.step(), ["Fresh: task #1 reopened, back on the session that completed it"]);
+        w.task(1, "in_progress", NONE);
+        assert_eq!(w.step(), [""; 0]);
+        // Stop team and Start team, or New session.
+        w.start("Dev", "Dev new");
+        w.rest("Dev", true);
+        assert_eq!(w.step(), [""; 0]);
+        w.task(2, "pending", NONE);
+        assert_eq!((w.step(), w.dev_on().0), (vec!["Fresh: task #2 reopened, back on the session that completed it".to_string()], second));
+    }
+
+    #[test]
+    fn tasks_that_one_session_completed_are_reopened_together() {
+        let mut w = World::with("together", Fresh);
+        w.rest("Dev", false);
+        w.task(1, "in_progress", NONE);
+        w.task(3, "in_progress", NONE);
+        w.step();
+        w.dev().conversation = Some("Dev 1".into());
+        w.task(3, "completed", NONE);
+        assert_eq!(w.done(1).len(), 1);
+        w.done(2);
+        [1, 2, 3].iter().for_each(|id| w.task(*id, "pending", NONE));
+        let r = w.decide().pop().unwrap();
+        assert_eq!((r.task.as_deref(), r.resume.as_deref()), (Some("1"), Some("Dev 1")));
+        let prompt = r.prompt.unwrap();
+        assert!(prompt.contains("Also reopened, and completed in this session too: #3. Go on with that after #1. Also reopened: #2. Finish #1"), "{prompt}");
+    }
+
+    #[test]
     fn a_reopening_that_no_longer_applies_resumes_nothing() {
         // While Dev is busy, the task is completed again, given to QA, deleted, or replaced by another.
-        let changes: [&dyn Fn(&World); 4] = [
+        let changes: [&dyn Fn(&mut World); 4] = [
             &|w| w.put(1, "one", "completed", Some("QA-ab12")),
             &|w| w.put(1, "one", "in_progress", Some("QA-ab12")),
             &|w| w.delete(1),
@@ -1664,7 +2542,7 @@ mod tests {
             w.rest("Dev", false);
             w.put(1, "one", "pending", None);
             assert_eq!(w.refresh(), []);
-            change(&w);
+            change(&mut w);
             assert_eq!(w.refresh(), []);
             w.rest("Dev", true);
             assert_eq!(w.refresh(), [], "change {i}");
@@ -1701,6 +2579,17 @@ mod tests {
         assert_eq!(w.refresh(), []);
         w.put(1, "one", "pending", None);
         assert_eq!(w.refresh(), []);
+
+        // Nor does a verdict that was not on record yet count for the new one.
+        let mut w = World::new("reused-verdict");
+        w.dev_completed_one();
+        w.lists.write(&w.store.teams[0], 3, "{");
+        w.verdict("QA", 1, false);
+        w.refresh();
+        assert!(w.clear().is_empty());
+        w.put(1, "one", "completed", Some("Dev-ab12"));
+        w.refresh();
+        assert!(w.store.checked.iter().all(|c| c.failures == 0), "{:?}", w.store.checked);
 
         // Only partly cleared: the same for the tasks that are gone, before anything is read again. Those that remain
         // are still themselves.
@@ -1992,17 +2881,31 @@ mod tests {
         assert_eq!(w.step(), [""; 0]);
         assert!(w.planner.offers(&key).is_empty(), "it is on that session");
         // On another one since.
-        w.planner.chosen(&key, None);
+        w.planner.chosen(&key, None, None);
         w.carry_out(&Restart { agent: "Dev".into(), ..Restart::default() });
         assert_eq!(w.step(), [""; 0]);
-        let offer = Offer { task: "1".into(), session: "Dev 1".into(), raised: false };
+        let offer = Offer { task: "1".into(), done: "1".into(), session: "Dev 1".into(), raised: false };
         assert_eq!(w.planner.offers(&key), std::slice::from_ref(&offer));
         // Taken: it is on that session, and nothing is offered any more.
-        w.planner.chosen(&key, Some("1"));
+        w.planner.chosen(&key, Some("1"), None);
         let restart = take_offer(&w.store.teams[0], "Dev", &offer);
         assert!(restart.resume.as_deref() == Some("Dev 1") && restart.prompt.as_ref().unwrap().contains("Task #1, which you completed in this session"));
         w.carry_out(&restart);
         assert_eq!(w.step(), [""; 0]);
+        assert!(w.planner.offers(&key).is_empty());
+        // What follows it belongs there too, until it is begun elsewhere.
+        w.done(1);
+        w.planner.chosen(&key, None, None);
+        w.carry_out(&Restart { agent: "Dev".into(), ..Restart::default() });
+        w.task(3, "pending", serde_json::json!({ "metadata": { "follows": "1" } }));
+        assert_eq!(w.step(), [""; 0]);
+        let offer = Offer { task: "3".into(), done: "1".into(), session: "Dev 1".into(), raised: false };
+        assert_eq!(w.planner.offers(&key), std::slice::from_ref(&offer));
+        let restart = take_offer(&w.store.teams[0], "Dev", &offer);
+        assert!(restart.resume.as_deref() == Some("Dev 1") && restart.prompt.as_ref().unwrap().contains("Your next task is #3. It follows task #1"), "{restart:?}");
+        w.dev().at_rest = false;
+        w.task(3, "in_progress", serde_json::json!({ "metadata": { "follows": "1" } }));
+        w.decide();
         assert!(w.planner.offers(&key).is_empty());
     }
 
@@ -2271,7 +3174,7 @@ mod tests {
             w.task(1, "pending", NONE);
             w.step();
             let raised = w.planner.raised(&key);
-            w.planner.chosen(&key, None);
+            w.planner.chosen(&key, None, None);
             w.carry_out(&Restart { agent: "Dev".into(), raised, ..Restart::default() });
             assert_eq!(w.step(), [""; 0], "{failures}");
             // What comes after is up to the policy again.
@@ -2306,6 +3209,9 @@ mod tests {
                 assert_eq!(w.decide(), []);
                 w.task(1, "completed", NONE);
                 w.task(2, "pending", NONE);
+                say(&[use_tool(json!({ "type": "tool_use", "id": "u1", "name": "TaskUpdate", "input": { "taskId": "1", "status": "completed" } }))]);
+                say(&[json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "u1", "content": "Updated task #1 status" }] } })]);
+                w.planner.collect(&running);
                 say(begin);
                 w.seats = seats(&running);
                 assert_eq!(w.decide(), [], "{policy:?}, {what}");
@@ -2348,8 +3254,8 @@ mod tests {
 
     #[test]
     fn a_resumed_session_is_told_which_reopened_tasks_wait() {
-        assert!(!reopened_prompt("1", &[]).contains("Also reopened"));
-        assert!(reopened_prompt("1", &["2".into(), "5".into()]).contains("Also reopened: #2, #5. Finish #1"));
+        assert!(!reopened_prompt("1", &[], &[]).contains("Also reopened"));
+        assert!(reopened_prompt("1", &[], &[&"2".into(), &"5".into()]).contains("Also reopened: #2, #5. Finish #1"));
     }
 
     #[test]
@@ -2374,17 +3280,17 @@ mod tests {
     }
 
     /// splitmix64: the same sequences at every run.
-    struct Rng(u64);
+    pub struct Rng(pub u64);
 
     impl Rng {
-        fn below(&mut self, n: usize) -> usize {
+        pub fn below(&mut self, n: usize) -> usize {
             self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
             let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             ((z ^ (z >> 31)) % n as u64) as usize
         }
 
-        fn pick<T: Clone>(&mut self, of: &[T]) -> Option<T> {
+        pub fn pick<T: Clone>(&mut self, of: &[T]) -> Option<T> {
             (!of.is_empty()).then(|| of[self.below(of.len())].clone())
         }
     }
@@ -2398,6 +3304,8 @@ mod tests {
         owner: Option<&'static str>,
         /// The id of the task it is linked to.
         follows: Option<u32>,
+        /// The id of the one it waits for.
+        after: Option<u32>,
     }
 
     /// What really happened in one scripted sequence.
@@ -2423,6 +3331,8 @@ mod tests {
         /// The (agent, task id) of what each agent has begun in its session: it was restarted for it, or the task was put
         /// in progress, by itself or by others, which the list does not tell.
         begun: HashSet<(String, String)>,
+        /// The ids of the tasks that anybody has begun.
+        touched: HashSet<String>,
         /// With worktrees: what each agent has begun itself, or was told to, in its session.
         on: HashMap<(String, u32), Begun>,
         worktrees: bool,
@@ -2433,6 +3343,8 @@ mod tests {
         told: HashSet<(u32, usize, usize)>,
         /// The pauses each lead was told of, as (its process, uid, how often it was reopened, reason).
         reported: HashSet<(u32, usize, usize, String)>,
+        /// What the agents marked completed themselves, as (agent, task id), until the app sees that.
+        updates: Vec<(String, String)>,
     }
 
     /// A task that an agent has begun.
@@ -2448,6 +3360,17 @@ mod tests {
         fn place_event(&mut self, w: &mut World, rng: &mut Rng) {
             if rng.below(12) == 0 {
                 w.store.teams[0].worktrees ^= true;
+                // Without them nothing is paused, so what is afterwards is news.
+                self.reported.clear();
+            }
+            // The lead sets a task back, or has it wait for another one, or not any more.
+            if let Some(id) = rng.pick(&self.ids(|t| t.status != "completed")).filter(|_| rng.below(3) == 0) {
+                let before = rng.pick(&self.ids(|t| t.status != "completed")).filter(|b| *b != id && rng.below(2) == 0);
+                let t = self.tasks.get_mut(&id).unwrap();
+                (t.status, t.after) = ("pending", before);
+                *self.reopened.entry(t.uid).or_default() += 1;
+                self.on.retain(|(_, on), _| *on != id);
+                self.write(w, rng, id);
             }
             for id in self.ids(|t| t.status != "completed") {
                 if !w.places.places.contains_key(&id.to_string()) || rng.below(4) == 0 {
@@ -2457,12 +3380,17 @@ mod tests {
                         1..3 => Place::Preparing,
                         3 => paused(&format!("#{id} waits for the lead."), Help::Lead),
                         4 => paused(&format!("#{id} waits for the user."), Help::User),
-                        5 => paused("It waits.", Help::Nobody),
+                        5 => paused("It waits.", Help::Turn),
                         6 => Place::Ready(Spot { cwd: w.store.teams[0].working_dir(), note: "Here".into(), name: "in the team folder".into() }),
                         // Or in the folder of another one, which may be done.
                         7 => Place::Ready(tree(t.uid.saturating_sub(1) as u32)),
                         _ => Place::Ready(tree(t.uid as u32)),
                     };
+                    // After a pause the agent is told again, and the lead when it comes back.
+                    if matches!(place, Place::Paused { .. }) {
+                        self.told.retain(|(_, uid, _)| *uid != t.uid);
+                    }
+                    self.reported.retain(|(_, uid, ..)| *uid != t.uid);
                     w.place(id, place);
                 }
             }
@@ -2491,7 +3419,8 @@ mod tests {
             let t = &self.tasks[&id];
             let owner = t.owner.map(|o| format!("{o}{}", ["-ab12", "-71d1", ""][rng.below(3)]));
             let metadata = t.follows.map(|id| serde_json::json!({ "follows": id.to_string() }));
-            let task = serde_json::json!({ "id": id.to_string(), "subject": t.subject, "status": t.status, "owner": owner, "metadata": metadata });
+            let after: Vec<String> = t.after.iter().map(u32::to_string).collect();
+            let task = serde_json::json!({ "id": id.to_string(), "subject": t.subject, "status": t.status, "owner": owner, "metadata": metadata, "blockedBy": after });
             w.lists.write(&w.store.teams[0], id, &task.to_string());
             self.taken.insert((id, t.subject.clone()));
             self.broken.remove(&id);
@@ -2511,7 +3440,7 @@ mod tests {
             let agent = ["Dev", "QA"][rng.below(2)];
             // Adaptive decides between two tasks, so there it mostly ends its turn with the task.
             let adaptive = w.store.teams[0].sessions == Adaptive;
-            let Some(seat) = w.seats.get_mut(&("T".into(), agent.into())) else { return };
+            let Some(seat) = w.seats.get_mut(&("T".into(), agent.into())).filter(|s| !s.exited) else { return };
             match rng.below(3) {
                 0 => {
                     let Some(id) = rng.pick(&self.ids(|t| t.status != "completed" && t.owner.is_none_or(|o| o == agent))) else { return };
@@ -2535,6 +3464,7 @@ mod tests {
                     // Sometimes done before anybody looked.
                     if rng.below(if adaptive { 2 } else { 4 }) == 0 {
                         t.status = "completed";
+                        self.updates.push((agent.into(), id.to_string()));
                         seat.at_rest = adaptive;
                         self.completed.insert((t.uid, agent.into(), session));
                         self.on.retain(|(_, on), _| *on != id);
@@ -2546,6 +3476,10 @@ mod tests {
                     let Some(session) = seat.session.clone().filter(|_| !seat.at_rest) else { return };
                     let t = self.tasks.get_mut(&id).unwrap();
                     t.status = "completed";
+                    // It can also be the lead that notes what the agent did.
+                    if rng.below(4) > 0 {
+                        self.updates.push((agent.into(), id.to_string()));
+                    }
                     seat.at_rest = adaptive;
                     self.completed.insert((t.uid, agent.into(), session));
                     self.on.retain(|(_, on), _| *on != id);
@@ -2562,7 +3496,12 @@ mod tests {
                     self.next_id += 1;
                     self.uids += 1;
                     let (id, owner) = (self.next_id, [None, Some("Dev"), Some("QA"), Some("T-lead")][rng.below(4)]);
-                    self.tasks.insert(id, Real { uid: self.uids, subject: self.subject(rng, id), status: "pending", owner, follows: None });
+                    // One can be put on the list as done: its owner knows nothing of it.
+                    let status = ["pending", "pending", "pending", "completed"][rng.below(4)];
+                    self.tasks.insert(id, Real { uid: self.uids, subject: self.subject(rng, id), status, owner, follows: None, after: None });
+                    if status == "completed" {
+                        self.touched.insert(id.to_string());
+                    }
                     self.write(w, rng, id);
                 }
                 4..16 => {
@@ -2588,6 +3527,10 @@ mod tests {
                         self.begun.insert((owner.into(), id.to_string()));
                     }
                     *self.reopened.entry(t.uid).or_default() += 1;
+                    // What waits for it is held up again, and starts again after it.
+                    let waiting: Vec<usize> = self.tasks.values().filter(|t| t.after == Some(id)).map(|t| t.uid).collect();
+                    self.told.retain(|(_, uid, _)| !waiting.contains(uid));
+                    self.reported.retain(|(_, uid, ..)| !waiting.contains(uid));
                     self.write(w, rng, id);
                 }
                 16 => {
@@ -2606,6 +3549,7 @@ mod tests {
                         self.tasks.remove(&id);
                         self.broken.remove(&id);
                         w.planner.verdicts.retain(|(.., v)| v.task != id.to_string());
+                        self.updates.retain(|(_, on)| *on != id.to_string());
                     }
                     if self.tasks.is_empty() {
                         self.next_id = 0;
@@ -2632,12 +3576,12 @@ mod tests {
                     let mut r = Restart { agent: agent.into(), resume: session.clone(), ..Restart::default() };
                     if let Some(seat) = w.seats.get(&key) {
                         let (team, spot) = (w.store.teams[0].clone(), seat.spot.clone());
-                        w.planner.settle(&team, &mut r, spot.as_ref(), &w.board, &mut w.places);
+                        w.planner.settle(&team, &mut r, &w.seats, &w.board, &mut w.places);
                         assert!(r.spot.is_none() || folder(&team, r.spot.as_ref()) == folder(&team, spot.as_ref()));
                     }
                     // Or started again where it was.
                     if session.is_none() || w.seats.get(&key).is_none_or(|s| s.conversation != session) {
-                        w.planner.chosen(&key, None);
+                        w.planner.chosen(&key, None, None);
                     }
                     // What the planner had not seen yet it takes for the lead's.
                     self.on.retain(|(on, _), begun| on != agent || begun.known);
@@ -2653,6 +3597,10 @@ mod tests {
                             self.restart(w, agent, None, raised, true, None);
                         }
                     } else {
+                        // After a last look, as the app has.
+                        self.collect(w);
+                        self.look(w, *displayed);
+                        w.planner.record(&mut w.store, &w.board, &w.seats, &mut w.places);
                         w.seats.clear();
                     }
                 }
@@ -2673,6 +3621,7 @@ mod tests {
                 self.on.retain(|(agent, _), _| *agent != r.agent);
             }
             self.begun.extend(r.task.clone().map(|id| (r.agent.clone(), id)));
+            self.touched.extend(r.task.clone());
             self.restart(w, &r.agent, r.resume, r.raised, at_rest, r.spot);
             if let Some(id) = r.task.and_then(|id| id.parse().ok()) {
                 let begun = r.why.contains("goes on");
@@ -2688,7 +3637,8 @@ mod tests {
         fn restart(&mut self, w: &mut World, agent: &str, session: Option<String>, raised: bool, at_rest: bool, spot: Option<Spot>) {
             w.pids += 1;
             self.fresh.insert(agent.into());
-            w.seats.insert(("T".into(), agent.into()), Seat { pid: w.pids, conversation: session.clone(), session, at_rest, raised, spot, ..Seat::default() });
+            let worktrees = w.store.teams[0].worktrees;
+            w.seats.insert(("T".into(), agent.into()), Seat { pid: w.pids, conversation: session.clone(), session, at_rest, raised, spot, worktrees, ..Seat::default() });
         }
 
         /// Checks where the agents go and what they are told of, with the workspaces that were there before.
@@ -2696,30 +3646,45 @@ mod tests {
             let team = w.store.teams[0].clone();
             let place = |id: &str| if team.worktrees || had.contains(id) { w.places.places.get(id).cloned().unwrap_or(Place::Off) } else { Place::Off };
             // Begun in the team folder before it could have a folder of its own.
-            let begun = self.begun.clone();
-            let begun_there = |agent: &str, id: &str| team.worktrees && !had.contains(id) && (real[&id.parse().unwrap()].status == "in_progress" || begun.contains(&(agent.into(), id.into())));
-            let goes_to = |agent: &str, id: &str, spot: Option<&Spot>| match (place(id), spot) {
+            self.touched.extend(self.begun.iter().map(|(_, id)| id.clone()));
+            let touched = self.touched.clone();
+            // One that has to wait is left, and begun anew after that.
+            if w.board.valid(&team).is_some() {
+                self.on.retain(|(_, id), _| !real.get(id).and_then(|t| t.after).is_some_and(|id| real.get(&id).is_some_and(|t| t.status != "completed")));
+            }
+            let begun_there = |id: &str| team.worktrees && !had.contains(id) && (real[&id.parse().unwrap()].status == "in_progress" || touched.contains(id));
+            let goes_to = |id: &str, spot: Option<&Spot>| match (place(id), spot) {
                 (Place::Ready(at), Some(spot)) if at == *spot => {}
                 (Place::Off, None) => {}
-                (_, Some(spot)) if spot.name == "in the team folder" && begun_there(agent, id) => {}
+                (_, Some(spot)) if spot.name == "in the team folder" && begun_there(id) => {}
                 (place, spot) => panic!("#{id} is started in {spot:?}, not in {place:?}"),
             };
+            // One agent at a time in each folder but the team's.
+            let taken = |agent: &str, cwd: &str| {
+                let there = |((_, name), s): (&(String, String), &Seat)| name != agent && !s.at_rest && !s.exited && folder(&team, s.spot.as_ref()) == cwd;
+                cwd != team.working_dir() && seats.iter().any(there)
+            };
             for r in restarts {
+                assert!(!taken(&r.agent, &folder(&team, r.spot.as_ref())), "{} joins a teammate: {}", r.agent, r.why);
                 match &r.task {
-                    Some(id) => goes_to(&r.agent, id, r.spot.as_ref()),
+                    Some(id) => goes_to(id, r.spot.as_ref()),
                     None => assert_eq!(r.spot, None, "{}", r.why),
                 }
                 let seat = &seats[&("T".to_string(), r.agent.clone())];
                 let here = folder(&team, seat.spot.as_ref());
-                if folder(&team, r.spot.as_ref()) == here {
+                // Nor is it held to a folder that a teammate is at work in.
+                if folder(&team, r.spot.as_ref()) == here || taken(&r.agent, &here) {
                     continue;
                 }
                 for ((_, id), _) in self.on.iter().filter(|((agent, id), b)| *agent == r.agent && b.known && real.get(id).is_some_and(|t| t.status == "in_progress" && t.owner.is_some_and(|o| o == r.agent))) {
                     let home = match place(&id.to_string()) {
-                        _ if team.worktrees && !had.contains(&id.to_string()) && here == team.working_dir() => Some(here.clone()),
+                        // It goes back to where it was begun before.
+                        _ if begun_there(&id.to_string()) && (here == team.working_dir() || r.task.as_ref() == Some(&id.to_string())) => Some(team.working_dir()),
                         Place::Ready(at) => Some(at.cwd),
                         Place::Off => Some(team.working_dir()),
-                        _ => None,
+                        // It is left for another one meanwhile.
+                        Place::Paused { .. } => continue,
+                        Place::Preparing => None,
                     };
                     assert!(home.is_some_and(|home| home != here), "#{id} is under way in {here}: {}", r.why);
                 }
@@ -2729,7 +3694,7 @@ mod tests {
                 let Some(id) = task else {
                     assert_eq!(agent, "T-lead");
                     let Some((tasks, why)) = text.strip_prefix("[Crewloom] Not started: ").map(|t| t.split_once(". ").unwrap()) else { continue };
-                    for id in tasks.split('#').skip(1).map(|t| t.split_once(' ').unwrap().0.parse::<u32>().unwrap()) {
+                    for id in tasks.split('#').skip(1).map(|t| t.split([' ', ',']).next().unwrap().parse::<u32>().unwrap()) {
                         let uid = real[&id].uid;
                         let reopened = self.reopened.get(&uid).copied().unwrap_or_default();
                         assert!(self.reported.insert((seat.pid, uid, reopened, why.into())), "#{id} reported twice: {why}");
@@ -2738,10 +3703,27 @@ mod tests {
                 };
                 assert!(seat.at_rest && restarts.iter().all(|r| r.agent != agent), "{agent} is not there to be told of #{id}");
                 let here = folder(&team, seat.spot.as_ref());
-                let there = matches!(place(&id), Place::Ready(at) if at.cwd == here) || begun_there(&agent, &id) && here == team.working_dir();
+                let there = matches!(place(&id), Place::Ready(at) if at.cwd == here) || begun_there(&id) && here == team.working_dir();
                 assert!(there, "{agent} was told of #{id} in {here}, which is in {:?}", place(&id));
+                assert!(!taken(&agent, &here), "{agent} was told of #{id} next to a teammate");
                 let id = id.parse().unwrap();
                 self.tell(&agent, &seat, id, real[&id].uid);
+            }
+        }
+
+        /// Reads the lists.
+        fn look(&mut self, w: &mut World, displayed: usize) {
+            w.board.refresh(&w.store.teams, displayed, &w.seats, &HashMap::from([("T".into(), "ab12".into())]));
+            w.record_sessions();
+            if w.board.valid(&w.store.teams[0]).is_some() {
+                self.taken = self.tasks.iter().map(|(id, t)| (*id, t.subject.clone())).collect();
+                self.in_progress = self.ids(|t| t.status == "in_progress").into_iter().collect();
+            }
+        }
+
+        fn collect(&mut self, w: &mut World) {
+            for (agent, id) in self.updates.drain(..) {
+                w.planner.memory.entry(("T".into(), agent)).or_default().ended.insert(id);
             }
         }
 
@@ -2750,6 +3732,7 @@ mod tests {
             let scans = |w: &World| [0, 1].map(|i| w.lists.scans(&w.store.teams[i]));
             let before = scans(w);
             let mut seats = w.seats.clone();
+            self.collect(w);
             // The agents do not wait for the app.
             (0..rng.below(3)).for_each(|_| self.agent_event(w, rng));
             let real = self.tasks.clone();
@@ -2790,11 +3773,12 @@ mod tests {
             for r in restarts {
                 assert!(restarted.insert(r.agent.clone()), "{} restarted twice", r.agent);
                 let seat = &seats[&("T".to_string(), r.agent.clone())];
-                assert!(seat.at_rest);
+                assert!(seat.at_rest || seat.missing);
                 let task = r.task.as_ref().map(|id| &real[&id.parse::<u32>().unwrap()]);
                 let open = |t: &Real| t.status != "completed" && t.owner.is_none_or(|o| o == r.agent);
                 assert!(task.is_none_or(open), "#{:?} is not {}'s to go on with", r.task, r.agent);
-                let moved = r.raised != seat.raised || folder(&team, r.spot.as_ref()) != folder(&team, seat.spot.as_ref());
+                // Idle, with a prompt that says how the team worked before.
+                let moved = seat.missing || r.raised != seat.raised || folder(&team, r.spot.as_ref()) != folder(&team, seat.spot.as_ref()) || seat.worktrees != team.worktrees;
                 assert!(!r.raised || r.agent == "Dev" || team.members[1].model.is_empty(), "a pin is on the stronger model");
                 match (&r.resume, team.sessions) {
                     // Another model on the same session is the one reason to resume that.
@@ -2819,6 +3803,16 @@ mod tests {
                 } else {
                     counts.1 += 1;
                 }
+                // Claude does not have every session any more.
+                if let Some(session) = r.resume.clone().filter(|_| rng.below(3) == 0) {
+                    self.begun.retain(|(agent, _)| *agent != r.agent);
+                    self.on.retain(|(agent, _), _| *agent != r.agent);
+                    self.touched.extend(r.task);
+                    self.restart(w, &r.agent, Some(session), r.raised, false, r.spot);
+                    let seat = w.seats.get_mut(&("T".to_string(), r.agent)).unwrap();
+                    (seat.conversation, seat.exited, seat.missing) = (None, true, true);
+                    continue;
+                }
                 let resumed = r.resume.is_some();
                 self.carry_out(w, r, !resumed);
             }
@@ -2831,19 +3825,23 @@ mod tests {
             let mut acted: HashMap<String, usize> = HashMap::new();
             // Turned off, an agent that comes back to the team folder is then where the rules without worktrees apply.
             let limit = if self.worktrees && !w.store.teams[0].worktrees { 2 } else { 1 };
-            let rounds = if self.worktrees { PATIENCE as usize + 3 } else { 2 };
+            // One whose session is not there first gets a new one.
+            let lost: HashSet<String> = w.seats.iter().filter(|(_, s)| s.missing).map(|((_, agent), _)| agent.clone()).collect();
+            let more = usize::from(!lost.is_empty());
+            let rounds = if self.worktrees { PATIENCE as usize + 3 } else { 2 } + more;
             for round in 0..rounds {
-                w.seats.values_mut().for_each(|s| s.at_rest = true);
+                w.seats.values_mut().for_each(|s| s.at_rest = !s.exited);
+                self.collect(w);
                 w.board.refresh(&w.store.teams, displayed, &w.seats, &HashMap::from([("T".into(), "ab12".into())]));
                 w.record_sessions();
                 let (seats, had, real) = (w.seats.clone(), w.places.has.clone(), self.tasks.clone());
                 let restarts = w.planner.decide(&mut w.store, &w.board, &seats, &mut w.places);
-                assert!(round == 0 || restarts.is_empty() || self.worktrees && round + 1 < rounds, "restarted again: {restarts:?}");
+                assert!(round <= more || restarts.is_empty() || self.worktrees && round + 1 < rounds, "restarted again: {restarts:?}");
                 let told: Vec<String> = w.planner.tells.iter().filter(|(_, task, _)| task.is_some()).map(|((_, agent), ..)| agent.clone()).collect();
                 for agent in restarts.iter().map(|r| r.agent.clone()).chain(told) {
                     let times = acted.entry(agent.clone()).or_default();
                     *times += 1;
-                    assert!(*times <= limit, "{agent} got more than one restart or message: {restarts:?}");
+                    assert!(*times <= limit + usize::from(lost.contains(&agent)), "{agent} got more than one restart or message: {restarts:?}");
                 }
                 self.on.values_mut().for_each(|b| b.known = b.busy);
                 self.check_places(w, &seats, &had, &restarts, &real);
@@ -2864,12 +3862,15 @@ mod tests {
                 // One that waits for a folder waits on the model it is on.
                 if self.worktrees {
                     // Whatever can start has started.
-                    let free = |t: &&&Task| matches!(w.places.places.get(&t.id), Some(Place::Ready(_)) | None);
+                    let free = |t: &&&Task| !t.waits(&list.tasks) && matches!(w.places.places.get(&t.id), Some(Place::Ready(_)) | None);
                     let off = open.iter().any(|t| matches!(w.places.places.get(&t.id), Some(Place::Off)) || !w.places.has.contains(&t.id));
                     let started = &w.planner.memory[&(team.name.clone(), m.name.clone())].started;
                     let mine = open_tasks(&w.store, team, list, &m.name);
                     let waits = mine.iter().any(|t| matches!(w.places.places.get(&t.id), Some(Place::Preparing)));
-                    assert!(off || waits || !started.is_empty() || !mine.iter().any(|t| free(&t)), "{} is left without {mine:?}", m.name);
+                    let on_it = mine.iter().any(|t| started.contains(&t.id) && !t.waits(&list.tasks));
+                    // Those that the user started without the lead are the user's.
+                    let alone = !w.seats.contains_key(&(team.name.clone(), team.lead_name()));
+                    assert!(alone || off || waits || on_it || !mine.iter().any(|t| free(&t)), "{} is left without {mine:?}", m.name);
                     continue;
                 }
                 // Adaptive changes the model with the next task only.

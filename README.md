@@ -66,7 +66,10 @@ Teams are saved as you edit them. **Export…** and **Import team…** move a te
 - **Details**: the Design, Roles, Actions, Routines, Secrets, Remote link, Usage and Chat tabs. The **Agents** and prompt
   preview sections of the Design tab collapse.
 - **Tasks** (right): the team's shared task list. Tasks in progress come first, with who is on them; blocked ones
-  show what they wait on. If a task file cannot be read, the last complete list stays, with the reason above it.
+  show what they wait on. A task also shows its cost (turns spent on that task only), how many messages between agents
+  mention it since the app was started, and, when QA results are recorded (see [Escalation](#escalation)), failed checks.
+  Click the line for the owner's chat. If a task file cannot be read, the last complete list stays, with the reason above
+  it.
   **Clear** empties the list, and names the tasks it could not delete.
 
 The Teams and Tasks panels collapse with the arrow in their header. Whether they are open, and their widths, are
@@ -105,8 +108,8 @@ the reason of every restart.
 
 - **Fresh** (the default): a new session after each completed task, so the next one does not carry the old context. If
   a task is reopened, the agent goes back to the session that completed it.
-- **Persistent**: an agent keeps its session. If a task is reopened that another session completed, its chat offers a
-  button to go back to that one.
+- **Persistent**: an agent keeps its session. When a task is reopened, or the lead linked a new task to an earlier one,
+  and another session did that earlier work, the chat offers a button to go back to that session.
 - **Adaptive** (pilot): the next task decides. A reopened task, or one the lead linked to a task the same agent
   completed, goes on in the session of that work. Anything else gets a new session, and so does a task whose session
   reached the **Context limit** or that failed QA twice in a row.
@@ -116,29 +119,42 @@ rest: not during a turn, background work, a question to you, or a message under 
 its chat stays, with **Start again** on the same session and **New session**.
 
 A task is recognized by its number and subject together, so one that was renamed, or a new one with an old number, does
-not bring a session back.
+not bring a session back. Nor does one that the agent did not work on in that session, such as one the lead put on the
+list as done. If Claude no longer has the session, the agent goes on with the task in a new one.
 
 ### Git worktrees
 
 With **Give each task its own Git worktree** in the **Design** tab, developers do not see each other's unfinished edits
 and QA checks exactly what was finished. The team's directory must be in a Git repository with a commit. Off by default.
 
-- **Lead**: creates the tasks, stays in the team's directory, and merges the branches there. The app never merges.
-- **Developers**: each task gets a branch, `crewloom/task-<number>-<subject>`, and a folder of its own, made at the
-  commit the team's directory is at. A reopened task goes on in its own branch and folder, and so does one that the lead
-  linked to an earlier task.
+- **Lead**: creates the tasks, stays in the team's directory, and merges the branches there. The app never merges, and
+  never changes a branch that exists.
+- **Developers**: each task gets a branch, `crewloom/task-<number>-<subject>`, and a folder of its own, made when the
+  task starts, at the commit the team's directory is at. A reopened task goes on in its own branch and folder, and so does
+  one that the lead linked to an earlier task.
 - **QA and reviewers**: their task gets a checkout of the commit that the task they check was completed at. After a
-  rework they get the new commit, and the card marks the earlier verdict as out of date.
+  rework they get the new commit, and the card marks the earlier verdict as out of date. Work that was done in the
+  team's directory is checked there.
+
+A task that waits for other work starts once that is completed and did not fail its last check. The app tells the
+developer which commits to merge into the task's branch first: that of the other work, and the team's directory's when
+that has moved on since the branch was made. It does not have to wait until the lead has merged them. Only a check of
+several tasks together does: that is of the team's directory, and the lead is told what is missing there. A check is
+completed whatever its result; after a failure the lead reopens the task that failed, and then the check. A task without
+an owner starts nobody, and the lead is told so once nobody is at work.
 
 The app starts the agents on their tasks, each in the task's folder and with the session the policy asks for. So
-**Start team** puts them to work on every open task of theirs that waits on no other. The folders are in
-`~/.crewloom/worktrees/<team id>/`, and a task's card shows its branch, commit, folder and verdicts.
+**Start team** puts them to work on every open task of theirs that waits on no other. The app starts agents on tasks only
+while the lead runs. The folders are in
+`~/.crewloom/worktrees/<team id>/`, and a task's card shows its branch, commit, folder and verdicts, and when a check
+was completed without one.
 
 **When a task is paused**, its card says why, and the agent takes its next task meanwhile. The lead is told once if
 someone has to act, and you are notified of a failed setup.
 
 - The worktree could not be set up: **Try again**, or **Use the team folder instead** for that task.
-- The finished work has uncommitted files: **Ask … to commit**, or **Review the last commit anyway**.
+- The finished work has uncommitted files, so it is not ready to be checked or merged: on the card of that finished
+  task, choose **Ask … to commit**, or **Review the last commit anyway**.
 
 **Cleanup** is yours: the **Design** tab lists every folder with what is in it. **Remove the folder** keeps a branch that
 is not merged, and Git refuses while there are uncommitted changes. Files that Git ignores go with the folder. Nothing is
@@ -146,10 +162,15 @@ removed by itself, not even with the team.
 
 **A worktree has only what is in Git.** Files such as `.env`, installed packages, build output and the files of
 submodules are not there: say in the team rules how to get them, for example "Run `npm ci` first in a new folder." The
-MCP servers and Claude Code settings of the team's directory do apply.
+same goes for `.mcp.json`, `CLAUDE.md` and `.claude/settings.json`: commit them if the agents need them. MCP servers you
+added for yourself or for the project only on your machine, and `.claude/settings.local.json`, do apply. When you ask an
+agent directly for a change that is not part of its task, it puts that on the list as a task of its own, and starts it
+once the current one is completed.
 
-You can turn it on or off while the team runs. Work under way stays where it is: a task begun in the team's directory is
-finished there, and one with a worktree keeps it until it is done, also when it is reopened.
+You can turn it on or off while the team runs. Work under way stays where it is: a task begun in the team's directory
+is finished there, and one with a worktree keeps it until it is done, also when it is reopened. Agents with nothing to
+do are restarted on their session, to be told. The new folders do not have what is not committed in the team's directory:
+the lead tells you which files those are and leaves it to you to commit them.
 
 ### Escalation
 
@@ -163,7 +184,7 @@ worktrees are on. Errors and stopped agents do not count. Changes to these setti
 
 ### Usage
 
-A run goes from **Start team** to **Stop team**, or until the app exits; one in which nothing happened is not kept. The
+A run goes from **Start team** to **Stop team**, or until the app exits; one that was stopped before anything happened is not kept. The
 **Usage** tab shows the run and the earlier ones: the cost by task, agent and role, with every session the agents went
 through, restarted ones included.
 

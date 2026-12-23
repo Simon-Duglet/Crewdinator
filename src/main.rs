@@ -260,8 +260,8 @@ struct Factory {
     history: HistoryView,
     /// The chats as shown, by (team, agent), or by remote_view's key and no team for a worker's agent.
     chats: HashMap<(String, String), chat_log::View>,
-    /// Notifications agents raised, as (team, message), shown until dismissed.
-    notifications: Vec<(String, String)>,
+    /// Notifications, as (team, message, whether it is of a pause), shown until dismissed or until that pause is over.
+    notifications: Vec<(String, String, bool)>,
     /// The user's picks on pending questions, by request id: per question, the options ticked and the "Other" text.
     answers: HashMap<String, Vec<(Vec<bool>, String)>>,
     /// When each enabled routine fires next, by (team, routine name, schedule) so an edit reschedules it.
@@ -425,16 +425,12 @@ impl Factory {
         // A message may have started a turn since.
         seats.iter_mut().for_each(|(k, s)| s.at_rest &= self.running[k].at_rest());
         let restarts = self.planner.decide(&mut self.store, &self.board, &seats, &mut self.workspaces);
+        self.notifications.retain(|(team, text, pause)| !pause || self.planner.holds(team, text));
         self.ledger.refresh(&self.store.teams, self.selected, &self.board, &self.running, Instant::now(), Agent::registered);
         self.planner.raises.drain(..).for_each(|r| self.ledger.escalated(r));
         for (key, text) in self.planner.notes.drain(..) {
             if let Some(agent) = self.running.get(&key) {
                 agent.note(text);
-            }
-        }
-        for (key, text) in self.planner.alerts.drain(..) {
-            if let Some(agent) = self.running.get(&key) {
-                agent.notify(text);
             }
         }
         for (key, task, text) in self.planner.tells.drain(..) {
@@ -478,6 +474,7 @@ impl Factory {
         let cleared = self.planner.clear(&mut self.store, &mut self.board, &team);
         if let Ok(left) = &cleared {
             self.ledger.cleared(&team, left);
+            self.handoffs.cleared(&team.name, left);
             self.workspaces.cleared(&team, left);
         }
         let problem = match cleared {
@@ -485,7 +482,7 @@ impl Factory {
             Ok(left) => format!("The task list was not fully cleared. Still on it: #{}", left.join(", #")),
             Err(e) => format!("The task list was not cleared: {e}"),
         };
-        self.notifications.push((team.name, problem));
+        self.notifications.push((team.name, problem, false));
     }
 
     /// Sends each due routine's prompt to its team's lead. A run that finds the lead stopped is skipped, not queued,
@@ -574,12 +571,14 @@ fn ui_system(
     }
     f.poll_live();
     let delivered = f.handoffs.route_messages(&f.running, &f.tags, Instant::now(), Agent::registered);
+    let mut news: Vec<_> = f.planner.alerts.drain(..).map(|(team, text)| (team, text, true)).collect();
     for ((team, _), agent) in &f.running {
-        for text in agent.take_notifications() {
-            os::notify(&format!("Crewloom: {team}"), &text, false);
-            f.links.forward_notification(&f.store.teams, team, &text);
-            f.notifications.push((team.clone(), text));
-        }
+        news.extend(agent.take_notifications().into_iter().map(|text| (team.clone(), text, false)));
+    }
+    for (team, text, pause) in news {
+        os::notify(&format!("Crewloom: {team}"), &text, false);
+        f.links.forward_notification(&f.store.teams, &team, &text);
+        f.notifications.push((team, text, pause));
     }
     if let Some(target) = output.right_clicked.take() {
         f.menu_on = target;
@@ -848,7 +847,7 @@ fn notifications(ctx: &egui::Context, rect: egui::Rect, f: &mut Factory) {
                     f.answers.remove(&q.request_id);
                 }
             }
-            for (i, (team, text)) in list.iter().enumerate().rev() {
+            for (i, (team, text, _)) in list.iter().enumerate().rev() {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.strong(team);
@@ -1037,7 +1036,7 @@ fn details_panel(ui: &mut egui::Ui, f: &mut Factory, messages: &mut Vec<(String,
         }
         if let Some(dir) = f.workspaces.left_by(&team) {
             let left = format!("The team is deleted; the Git worktrees and branches of its tasks are not. The folders are in {}", dir.display());
-            f.notifications.push((team.name, left));
+            f.notifications.push((team.name, left, false));
         }
         f.show_team(f.selected.saturating_sub(1));
     }
@@ -1146,9 +1145,9 @@ fn task_panel(ui: &mut egui::Ui, f: &mut Factory, remotes: Option<&remote::Remot
     if f.view == View::Chat
         && let Some((machine, remote_team, _)) = remote_view::parse(&f.chat_with)
     {
-        let (list, stale) = remotes
+        let (list, stale, runs) = remotes
             .and_then(|r| r.snapshots().into_iter().find(|s| s.machine == machine && s.team == remote_team))
-            .map(|s| (s.tasks, s.stale))
+            .map(|s| (s.tasks, s.stale, s.members.into_iter().filter(|m| s.connected && s.running && m.activity != "stopped").map(|m| m.name).collect::<Vec<_>>()))
             .unwrap_or_default();
         ui.horizontal(|ui| {
             ui.heading("Tasks");
@@ -1161,7 +1160,7 @@ fn task_panel(ui: &mut egui::Ui, f: &mut Factory, remotes: Option<&remote::Remot
         ui.separator();
         stale_note(ui, stale.as_deref());
         if !list.is_empty() {
-            task_list(ui, &list, &mut |_, _| {});
+            task_list(ui, &list, &runs, &mut |_, _| {});
         } else if stale.is_none() {
             ui.label("No tasks on that team's list.");
         }
@@ -1194,14 +1193,37 @@ fn task_panel(ui: &mut egui::Ui, f: &mut Factory, remotes: Option<&remote::Remot
         f.clear_tasks();
     }
     let team = &f.store.teams[f.selected];
-    team_list(ui, list.as_deref(), &mut |ui, task| f.workspaces.card(ui, team, task, &mut f.running));
+    let runs = f.running.iter().filter(|((t, _), a)| *t == team.name && a.status() != Status::Exited).map(|((_, name), _)| name.clone()).collect::<Vec<_>>();
+    team_list(ui, list.as_deref(), &runs, &mut |ui, task| {
+        // One with a worktree has its results on record, with the commit.
+        if let Some(failures @ 1..) = f.store.check(&team.name, task).map(|c| c.failures)
+            && !sessions::Places::has(&mut f.workspaces, team, task)
+        {
+            let times = if failures == 1 { String::new() } else { format!(" {failures} times in a row") };
+            ui.colored_label(state_color(ui, NodeState::Failed), format!("QA: failed{times}"));
+        }
+        f.workspaces.card(ui, team, task, list.as_deref().unwrap_or(&tasks::List::default()), &mut f.running);
+        let cost = f.ledger.book(team).map_or(0.0, |b| b.cost_of(task));
+        let (sent, failed) = f.handoffs.about(&team.name, &task.id);
+        let cost = (cost > 0.0).then(|| dollars(cost));
+        let sent = (sent > 0).then(|| format!("{sent} message{}", if sent == 1 { "" } else { "s" }));
+        let trace: Vec<String> = cost.into_iter().chain(sent).chain((failed > 0).then(|| format!("{failed} not sent"))).collect();
+        if !trace.is_empty() {
+            let who = task.owner.clone().filter(|o| team.members.iter().any(|m| m.name == *o)).unwrap_or_else(|| team.lead_name());
+            let line = egui::Label::new(egui::RichText::new(trace.join(" · ")).weak()).sense(egui::Sense::click());
+            let hover = format!("What agents used on this task alone, and their messages that name it since the app was started. Click for the chat of {who}.");
+            if ui.add(line).on_hover_text(hover).clicked() {
+                (f.chat_with, f.view) = (who, View::Chat);
+            }
+        }
+    });
 }
 
-/// The displayed team's own list, or that it is not read yet. `more` adds to a task's card.
-fn team_list(ui: &mut egui::Ui, list: Option<&tasks::List>, more: &mut dyn FnMut(&mut egui::Ui, &tasks::Task)) {
+/// The displayed team's own list, or that it is not read yet. `runs`: the agents that run; `more` adds to a task's card.
+fn team_list(ui: &mut egui::Ui, list: Option<&tasks::List>, runs: &[String], more: &mut dyn FnMut(&mut egui::Ui, &tasks::Task)) {
     stale_note(ui, list.and_then(|l| l.stale.as_deref()));
     match list {
-        Some(l) if !l.tasks.is_empty() => task_list(ui, &l.tasks, more),
+        Some(l) if !l.tasks.is_empty() => task_list(ui, &l.tasks, runs, more),
         Some(l) if l.version > 0 => {
             ui.label("No tasks yet. The lead plans the work here once you give it something to do.");
         }
@@ -1219,15 +1241,14 @@ fn stale_note(ui: &mut egui::Ui, stale: Option<&str>) {
 }
 
 /// The task cards: what is being worked on first, then what is waiting, then what is done.
-fn task_list(ui: &mut egui::Ui, list: &[tasks::Task], more: &mut dyn FnMut(&mut egui::Ui, &tasks::Task)) {
+fn task_list(ui: &mut egui::Ui, list: &[tasks::Task], runs: &[String], more: &mut dyn FnMut(&mut egui::Ui, &tasks::Task)) {
     egui::ScrollArea::vertical().id_salt("tasks").show(ui, |ui| {
         let order = |t: &tasks::Task| if t.in_progress() { 0 } else if t.done() { 2 } else { 1 };
         let mut sorted: Vec<&tasks::Task> = list.iter().collect();
         sorted.sort_by_key(|t| order(t));
         let time = ui.input(|i| i.time);
         for task in sorted {
-            let blocked = !task.blocked_by.is_empty()
-                && task.blocked_by.iter().any(|b| list.iter().any(|t| &t.id == b && !t.done()));
+            let blocked = task.waits(list);
             let (icon, color) = if task.in_progress() {
                 ("", state_color(ui, NodeState::Working))
             } else if task.done() {
@@ -1258,7 +1279,7 @@ fn task_list(ui: &mut egui::Ui, list: &[tasks::Task], more: &mut dyn FnMut(&mut 
                 });
                 let mut meta = Vec::new();
                 if let Some(owner) = &task.owner {
-                    meta.push(if task.in_progress() { format!("{owner} is on it") } else { owner.clone() });
+                    meta.push(if task.in_progress() && runs.contains(owner) { format!("{owner} is on it") } else { owner.clone() });
                 }
                 if blocked {
                     meta.push(format!("waits on #{}", task.blocked_by.join(", #")));
@@ -1396,7 +1417,7 @@ fn team_editor(ui: &mut egui::Ui, team: &mut Team, offered: &[models::Model], de
             if team.sessions == Adaptive {
                 ui.label("Context limit");
                 ui.add(egui::DragValue::new(&mut team.context_limit).speed(1000).range(10_000..=1_000_000).suffix(" tokens"))
-                    .on_hover_text("A session that holds this much gets no other task: the agent starts a new one.");
+                    .on_hover_text("A session that holds this much gets no other task: the agent starts a new one. At least 10,000.");
             }
             ui.label(egui::RichText::new(team.sessions.explained()).weak());
         });
@@ -2095,8 +2116,8 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
     }
     let key = (team.name.clone(), chat_with.clone());
     if hv.open {
-        let live_id = running.get(&key).and_then(|a| a.session_id());
-        if let Some((summary, entries)) = history_view(ui, team, &key.1, past, hv, live_id) {
+        let live = running.get(&key);
+        if let Some((summary, entries)) = history_view(ui, team, &key.1, past, hv, live.and_then(|a| a.session_id()), live.and_then(unrest)) {
             let why = "Reopened from the history".into();
             let restart = sessions::Restart { team: team.name.clone(), agent: key.1.clone(), resume: Some(summary.id), raised: planner.raised(&key), why, ..Default::default() };
             sessions::restart_by_hand(team, restart, Some(entries), running, tags, planner, ledger, board, workspaces);
@@ -2191,9 +2212,13 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
             });
         }
         for offer in planner.offers(&key) {
-            ui.label(format!("Task #{} was reopened. Another session of this agent completed it.", offer.task));
+            ui.label(if offer.done == offer.task {
+                format!("Task #{} was reopened. Another session of this agent completed it.", offer.task)
+            } else {
+                format!("Task #{} follows task #{}, which another session of this agent completed.", offer.task, offer.done)
+            });
             let button = ui
-                .add_enabled(at_rest || exited, egui::Button::new(format!("Resume the session of task #{}", offer.task)))
+                .add_enabled(at_rest || exited, egui::Button::new(format!("Resume the session of task #{}", offer.done)))
                 .on_hover_text("Restart this agent on that session. Until you do, it keeps the one it is on.")
                 .on_disabled_hover_text("Once the agent is at rest.");
             if button.clicked() {
@@ -2204,6 +2229,12 @@ fn chat_view(ui: &mut egui::Ui, team: &mut Team, chat: Chat, hv: &mut HistoryVie
     if let Some(r) = restart {
         sessions::restart_by_hand(team, r, None, running, tags, planner, ledger, board, workspaces);
     }
+}
+
+/// Why the user is not to restart the agent now. Nothing is lost by restarting one that is stopped.
+fn unrest(agent: &Agent) -> Option<String> {
+    let busy = agent.busy().filter(|_| agent.status() != Status::Exited)?;
+    Some(format!("Once the agent is at rest. {busy}"))
 }
 
 /// When the agent goes on to another session, and the button to do so now. Returns the restart when that is clicked.
@@ -2217,12 +2248,11 @@ fn session_line(ui: &mut egui::Ui, team: &Team, name: &str, agent: &Agent, raise
         if agent.raised {
             ui.weak(format!("· on {}", team.escalate_to)).on_hover_text("The team's stronger model, for a task that failed QA twice in a row.");
         }
-        // Nothing is lost by restarting one that is stopped.
-        let busy = agent.busy().filter(|_| agent.status() != Status::Exited);
+        let busy = unrest(agent);
         let button = ui
             .add_enabled(busy.is_none(), egui::Button::new("New session").small())
             .on_hover_text("Restart this agent without what it remembers. The chat stays here, and the old session in History.")
-            .on_disabled_hover_text(format!("Once the agent is at rest. {}", busy.unwrap_or_default()));
+            .on_disabled_hover_text(busy.unwrap_or_default());
         button.clicked().then(|| new_session(team, name, agent, raised))
     })
     .inner
@@ -2488,6 +2518,7 @@ fn history_view(
     past: &[PastSession],
     hv: &mut HistoryView,
     live_id: Option<String>,
+    busy: Option<String>,
 ) -> Option<(history::Summary, Log)> {
     let key = (team.name.clone(), agent.to_string());
     if hv.for_key.as_ref() != Some(&key) {
@@ -2503,9 +2534,9 @@ fn history_view(
         ui.horizontal(|ui| {
             back = ui.button("← Back").clicked();
             let button = ui
-                .add_enabled(!live, egui::Button::new("Reopen"))
+                .add_enabled(!live && busy.is_none(), egui::Button::new("Reopen"))
                 .on_hover_text("Restart this agent on this conversation, so it continues where it left off")
-                .on_disabled_hover_text("This conversation is the one running now");
+                .on_disabled_hover_text(busy.filter(|_| !live).unwrap_or_else(|| "This conversation is the one running now".into()));
             if button.clicked() {
                 reopen = Some((summary.clone(), view.log().fork()));
             }
@@ -2599,8 +2630,14 @@ fn chat_entry(ui: &mut egui::Ui, agent: &str, entry: &Entry, tag: &str, sends: &
         ui.add_space(4.0);
         egui::Frame::new().fill(you_color(ui).gamma_multiply(0.12)).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.colored_label(you_color(ui), egui::RichText::new("You").strong());
-            copy_menu(markdown::show(ui, &clean), clean.clone());
+            // What the app itself tells an agent is on record as the user's.
+            let (who, clean) = match clean.strip_prefix("[Crewloom] ") {
+                Some(text) => ("Crewloom", text),
+                None if clean.starts_with("[Remote task ") => ("Crewloom", clean.as_str()),
+                None => ("You", clean.as_str()),
+            };
+            ui.colored_label(you_color(ui), egui::RichText::new(who).strong());
+            copy_menu(markdown::show(ui, clean), clean.into());
         });
         return;
     }
@@ -2611,7 +2648,7 @@ fn chat_entry(ui: &mut egui::Ui, agent: &str, entry: &Entry, tag: &str, sends: &
         copy_menu(links::label(ui, &format!("  ⚙ {}", clean(t)), Some(weak)), clean(t));
     };
     let (who, color, text) = match entry {
-        Entry::User(t) => ("You", you_color(ui), t.as_str()),
+        Entry::User(_) => return,
         Entry::Incoming { from, text } => {
             ui.add_space(4.0);
             ui.colored_label(state_color(ui, NodeState::Idle), egui::RichText::new(format!("From {}", clean(from))).strong());
@@ -2793,7 +2830,7 @@ mod tests {
     fn a_task_list_says_when_it_is_not_read_or_not_up_to_date() {
         use crate::tasks::{List, Task};
         let shown = |list: Option<&List>| {
-            let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| super::team_list(ui, list, &mut |_, _| {}));
+            let output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| super::team_list(ui, list, &[], &mut |_, _| {}));
             let texts = output.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None });
             let text = texts.collect::<Vec<_>>().join("\n");
             output.drop_without_applying_deltas();
@@ -2808,11 +2845,18 @@ mod tests {
         assert!(partial.contains("2.json: bad") && partial.contains("#1 Fix login"), "{partial}");
         assert!(shown(Some(&List { version: 2, ..List::default() })).starts_with("No tasks yet"));
         assert!(!shown(Some(&List { tasks, version: 3, ..List::default() })).contains("Not up to date"));
+        // Nobody is on a task of an agent that is stopped.
+        let task: Task = serde_json::from_str(r#"{"id":"1","subject":"Fix login","status":"in_progress","owner":"Dev"}"#).unwrap();
+        let list = List { tasks: vec![task], version: 4, ..List::default() };
+        assert!(!shown(Some(&list)).contains("is on it"));
+        let texts = crate::worktree::tests::draw(&egui::Context::default(), 400.0, None, |ui| super::team_list(ui, Some(&list), &["Dev".into()], &mut |_, _| {}));
+        assert!(texts.iter().any(|(_, t)| t == "Dev is on it"), "{texts:?}");
     }
 
     /// The app with teams A and B on temporary task lists, and nothing running.
     fn app(lists: &crate::tasks::tests::Lists) -> super::Factory {
-        app_with(lists, &crate::ledger::tests::Records::new("app"))
+        // In the folder of the lists, which is removed with them.
+        app_with(lists, &crate::ledger::tests::Records(lists.dir(&Team::new("A")).with_file_name("usage")))
     }
 
     fn app_with(lists: &crate::tasks::tests::Lists, records: &crate::ledger::tests::Records) -> super::Factory {
@@ -2883,11 +2927,13 @@ mod tests {
         lists.put(&team, 2, "two", "in_progress", Some("Dev"));
         f.refresh_teams();
         // One second before Stop team: a verdict on the first task, and the second one is completed.
-        for event in [
-            serde_json::json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "t1", "name": "TaskUpdate", "input": { "taskId": "1", "metadata": { "qa": "fail" } } }] } }),
-            serde_json::json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "Updated task #1 metadata" }] } }),
-        ] {
-            f.running[&("A".to_string(), "QA".to_string())].replay(Some(&event.to_string()));
+        for (name, input) in [("QA", serde_json::json!({ "taskId": "1", "metadata": { "qa": "fail" } })), ("Dev", serde_json::json!({ "taskId": "2", "status": "completed" }))] {
+            for event in [
+                serde_json::json!({ "type": "assistant", "message": { "model": "claude-sonnet-5-6", "usage": { "input_tokens": 5 }, "content": [{ "type": "tool_use", "id": "t1", "name": "TaskUpdate", "input": input }] } }),
+                serde_json::json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "Updated task" }] } }),
+            ] {
+                f.running[&("A".to_string(), name.to_string())].replay(Some(&event.to_string()));
+            }
         }
         lists.put(&team, 2, "two", "completed", Some("Dev"));
         f.stop(Some("A"));
@@ -2895,6 +2941,131 @@ mod tests {
         let tasks = f.board.list(&team).unwrap().tasks.clone();
         assert_eq!(f.store.check("A", &tasks[0]).map(|c| c.failures), Some(1));
         assert_eq!(f.store.task_session("A", &tasks[1]).map(|h| h.id.as_str()), Some("Dev 1"));
+    }
+
+    /// The texts of the task panel, after a click on `click`.
+    fn tasks(f: &mut super::Factory, click: Option<&str>) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut frame = |events| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 900.0));
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| super::task_panel(ui, f, None));
+            let texts = output.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.visual_bounding_rect())) } else { None });
+            let texts: Vec<_> = texts.collect();
+            output.drop_without_applying_deltas();
+            texts
+        };
+        frame(vec![]);
+        let texts = frame(vec![]);
+        if let Some(label) = click {
+            let pos = texts.iter().find(|(t, _)| t == label).unwrap_or_else(|| panic!("no {label:?} in {texts:?}")).1.center();
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            frame(vec![button(true)]);
+            frame(vec![button(false)]);
+        }
+        texts.into_iter().map(|(t, _)| t).collect()
+    }
+
+    #[test]
+    fn a_task_shows_what_it_cost_and_what_was_said_and_found_about_it() {
+        let lists = crate::tasks::tests::Lists::new("app-card");
+        let mut f = app(&lists);
+        f.store.teams[0].members.push(Member::new("Dev", Role::Developer));
+        let team = f.store.teams[0].clone();
+        let (lead, dev) = ((team.name.clone(), team.lead_name()), (team.name.clone(), "Dev".to_string()));
+        f.running = [(lead.clone(), crate::runner::Agent::fake(58, "A-lead")), (dev.clone(), crate::runner::Agent::fake(59, "Dev"))].into();
+        lists.put(&team, 1, "one", "in_progress", Some("Dev"));
+        f.refresh_teams();
+        let line = |texts: &[String]| texts.iter().filter(|t| t.contains('$') || t.contains("message") || t.starts_with("QA")).cloned().collect::<Vec<_>>();
+        assert_eq!(line(&tasks(&mut f, None)), [""; 0]);
+
+        f.running[&dev].replay(Some(&crate::ledger::tests::result("d1", 0.5, 0.5)));
+        for (id, sent) in [("m1", false), ("m2", true), ("m3", false)] {
+            for event in [
+                serde_json::json!({ "type": "assistant", "session_id": "l1", "message": { "content": [{ "type": "tool_use", "id": id, "name": "SendMessage", "input": { "to": "Dev", "message": "Do task #1" } }] } }),
+                serde_json::json!({ "type": "user", "session_id": "l1", "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": serde_json::json!({ "success": sent, "message": "" }).to_string() }] } }),
+            ] {
+                f.running[&lead].replay(Some(&event.to_string()));
+            }
+        }
+        f.handoffs.route_messages(&f.running, &f.tags, std::time::Instant::now(), |_| true);
+        f.refresh_teams();
+        // The second one is the first one again.
+        assert_eq!(line(&tasks(&mut f, Some("$0.50 · 1 message · 1 not sent"))), ["$0.50 · 1 message · 1 not sent"]);
+        assert!(f.chat_with == "Dev" && f.view == super::View::Chat);
+
+        let task = f.board.list(&team).unwrap().tasks[0].clone();
+        for (failures, text) in [(1, "QA: failed"), (2, "QA: failed 2 times in a row")] {
+            f.store.check_mut("A", &task).failures = failures;
+            assert!(line(&tasks(&mut f, None)).contains(&text.to_string()));
+        }
+
+        // Another task with that id has nothing of the old one.
+        f.clear_tasks();
+        lists.put(&team, 1, "one", "in_progress", Some("Dev"));
+        f.refresh_teams();
+        assert_eq!(line(&tasks(&mut f, None)), [""; 0]);
+        f.running[&dev].replay(Some(&crate::ledger::tests::result("d1", 0.75, 0.25)));
+        f.refresh_teams();
+        assert_eq!(line(&tasks(&mut f, None)), ["$0.25"]);
+    }
+
+    #[test]
+    fn a_past_conversation_is_reopened_only_while_the_agent_is_at_rest() {
+        let working = crate::runner::Agent::fake(66, "Dev");
+        assert_eq!(super::unrest(&working), None);
+        working.replay(Some(r#"{"type":"command_lifecycle","state":"started"}"#));
+        let busy = super::unrest(&working);
+        assert_eq!(busy.as_deref(), Some("Once the agent is at rest. It is in the middle of a turn."));
+        working.replay(None);
+        assert_eq!(super::unrest(&working), None, "nothing is lost once it stopped");
+        for (live, busy, reopens) in [(None, None, true), (None, busy, false), (Some("s1"), None, false)] {
+            let summary = super::history::Summary { id: "s1".into(), started_at: 0, preview: String::new(), path: None };
+            let mut hv = super::HistoryView { for_key: Some(("A".into(), "Dev".into())), viewing: Some((summary, super::chat_log::View::past(&Default::default()))), ..Default::default() };
+            let mut reopened = false;
+            crate::worktree::tests::draw(&egui::Context::default(), 600.0, Some("Reopen"), |ui| {
+                reopened |= super::history_view(ui, &Team::new("A"), "Dev", &[], &mut hv, live.map(String::from), busy.clone()).is_some();
+            });
+            assert_eq!(reopened, reopens, "{live:?} {busy:?}");
+        }
+    }
+
+    #[test]
+    fn the_chat_says_which_session_a_task_can_go_back_to_and_what_the_app_said() {
+        let lists = crate::tasks::tests::Lists::new("app-offer");
+        let mut f = app(&lists);
+        let team = &mut f.store.teams[0];
+        team.members.push(Member::new("Dev", Role::Developer));
+        team.sessions = crate::team::SessionPolicy::Persistent;
+        let team = team.clone();
+        let past = PastSession { team: "A".into(), agent: "Dev".into(), id: "d1".into(), started_at: 0, preview: String::new(), completed: vec![("1".into(), "one".into())] };
+        f.store.history.push(past);
+        lists.put(&team, 1, "one", "completed", Some("Dev"));
+        for (pid, name) in [(63, "A-lead"), (64, "Dev")] {
+            let agent = crate::runner::Agent::fake(pid, name);
+            agent.replay(Some(&serde_json::json!({ "type": "system", "session_id": format!("{name} 2") }).to_string()));
+            f.running.insert(("A".into(), name.into()), agent);
+        }
+        f.refresh_teams();
+        f.chat_with = "Dev".into();
+        lists.write(&team, 2, r#"{"id":"2","subject":"two","status":"pending","owner":"Dev","metadata":{"follows":"1"}}"#);
+        f.refresh_teams();
+        let texts = chat(&mut f, None);
+        for text in ["Task #2 follows task #1, which another session of this agent completed.", "Resume the session of task #1"] {
+            assert!(texts.iter().any(|t| t == text), "{texts:?}");
+        }
+        lists.put(&team, 1, "one", "pending", Some("Dev"));
+        f.refresh_teams();
+        assert!(chat(&mut f, None).iter().any(|t| t == "Task #1 was reopened. Another session of this agent completed it."));
+
+        let you = |texts: &[String]| texts.iter().filter(|t| *t == "You" || *t == "Crewloom").cloned().collect::<Vec<_>>();
+        let dev = f.running.get_mut(&("A".to_string(), "Dev".to_string())).unwrap();
+        dev.send("[Crewloom] Go on with task #1.", &[]);
+        dev.send("Hello", &[]);
+        dev.send("[Remote task q-3 from main] Fix login", &[]);
+        let texts = chat(&mut f, None);
+        assert_eq!(you(&texts), ["Crewloom", "You", "Crewloom"]);
+        assert!(texts.iter().any(|t| t == "Go on with task #1."), "{texts:?}");
     }
 
     #[test]

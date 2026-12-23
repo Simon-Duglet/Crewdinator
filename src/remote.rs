@@ -1198,11 +1198,16 @@ pub fn tick(f: &mut crate::Factory, before: &Seats) {
     }
 }
 
+/// Whether an agent of the team runs. Those that could not be started or have ended keep their seat, for their chat.
+fn is_running(team: &Team, running: &crate::Running) -> bool {
+    running.iter().any(|((t, _), a)| *t == team.name && a.status() != Status::Exited)
+}
+
 fn running_lead<'a>(team: &Team, running: &'a mut crate::Running) -> Option<&'a mut crate::Agent> {
     running.get_mut(&(team.name.clone(), team.lead_name())).filter(|a| a.status() != Status::Exited)
 }
 
-fn master_tick(m: &mut MasterLink, team: &Team, list: &tasks::List, before: &Seats, running: &mut crate::Running, notifications: &mut Vec<(String, String)>) {
+fn master_tick(m: &mut MasterLink, team: &Team, list: &tasks::List, before: &Seats, running: &mut crate::Running, notifications: &mut Vec<(String, String, bool)>) {
     let idle = team_idle(team, before, &seats(running), list);
     let (claimed, events) = {
         let mut s = m.state.lock().unwrap();
@@ -1219,7 +1224,7 @@ fn master_tick(m: &mut MasterLink, team: &Team, list: &tasks::List, before: &Sea
             MasterEvent::Notification { machine, team: from, text } => {
                 let text = format!("[{machine}] {text}");
                 crate::os::notify(&format!("Crewloom: {from}"), &text, false);
-                notifications.push((from, text));
+                notifications.push((from, text, false));
             }
         }
     }
@@ -1232,6 +1237,7 @@ fn master_tick(m: &mut MasterLink, team: &Team, list: &tasks::List, before: &Sea
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_tick(
     w: &mut WorkerLink,
     team: &Team,
@@ -1283,7 +1289,7 @@ fn worker_tick(
         tasks: list.tasks.clone(),
         stale: list.stale.clone(),
         members: members_of(team, running),
-        running: running.keys().any(|(t, _)| *t == team.name),
+        running: is_running(team, running),
         remote_control: w.config.allow_remote_control,
     };
     let json = serde_json::to_string(&snapshot).unwrap_or_default();
@@ -1321,13 +1327,20 @@ fn run_command(
     if !config.allow_remote_control {
         return Err(format!("remote control is off for {} on {machine}", team.name));
     }
-    let team_running = running.keys().any(|(t, _)| *t == team.name);
+    let team_running = is_running(team, running);
     match command {
         Command::StartTeam if team_running => Err(format!("{} is already running on {machine}", team.name)),
         Command::StartTeam if team.members.is_empty() => Err(format!("{} has no members on {machine}", team.name)),
         Command::StartTeam => {
+            // What is left of an earlier start.
+            ledger.stop(Some(&team.name), running);
             crate::start_team(team, running, tags, planner);
-            Ok(())
+            if is_running(team, running) {
+                return Ok(());
+            }
+            let error = |a: &crate::Agent| a.log(|log| log.iter().find_map(|e| if let Entry::Error(text) = e { Some(text.clone()) } else { None }));
+            let why = running.get(&(team.name.clone(), team.lead_name())).and_then(error).unwrap_or_else(|| "no agent could be started".into());
+            Err(format!("{} was not started on {machine}: {why}", team.name))
         }
         Command::StopTeam => {
             ledger.stop(Some(&team.name), running);
@@ -1658,6 +1671,26 @@ mod tests {
     }
 
     #[test]
+    fn a_team_whose_agents_all_failed_to_start_can_be_started_again() {
+        let mut team = Team::new("T");
+        team.members.push(crate::team::Member::new("Dev", crate::team::Role::Developer));
+        team.remote.allow_remote_control = true;
+        // Nothing starts in a folder that is not there.
+        team.directory = std::env::temp_dir().join(format!("crewloom-missing-{}", std::process::id())).display().to_string();
+        let records = crate::ledger::tests::Records::new("remote-start");
+        let (mut running, mut ledger) = (crate::Running::new(), records.ledger());
+        for _ in 0..2 {
+            let why = run_command(&team.remote, &team, Command::StartTeam, &mut running, &mut HashMap::new(), &mut ledger, &Planner::default()).unwrap_err();
+            assert!(why.starts_with("T was not started on ") && why.contains("T-lead could not be started: "), "{why}");
+            assert!(running.len() == 2 && !is_running(&team, &running));
+        }
+        running.insert(("T".into(), "Dev".into()), crate::Agent::fake(62, "Dev"));
+        assert!(is_running(&team, &running));
+        let why = run_command(&team.remote, &team, Command::StartTeam, &mut running, &mut HashMap::new(), &mut ledger, &Planner::default()).unwrap_err();
+        assert!(why.contains("is already running on "), "{why}");
+    }
+
+    #[test]
     fn path_segments_are_percent_decoded() {
         assert_eq!(percent_decode("My%20App"), "My App");
         assert_eq!(percent_decode("caf%C3%A9-1"), "café-1");
@@ -1715,6 +1748,27 @@ mod tests {
         let hub = Remotes::default();
         on_frame(serde_json::from_str(&serde_json::to_string(&partial).unwrap()).unwrap(), "win", "T", "Main", &Mutex::new(master()), &hub);
         assert_eq!((hub.snapshots()[0].tasks.len(), hub.snapshots()[0].stale.as_deref()), (1, Some("2.json: bad")));
+    }
+
+    #[test]
+    fn nobody_is_on_the_task_of_a_remote_agent_that_is_stopped() {
+        let lists = crate::tasks::tests::Lists::new("remote-list");
+        let records = crate::ledger::tests::Records::new("remote-list");
+        let store = crate::team::Store { teams: vec![Team::new("Main")], ..Default::default() };
+        let mut f = crate::Factory::of(store, lists.board(), records.ledger(), crate::worktree::Workspaces::new(records.0.join("worktrees")));
+        (f.view, f.chat_with) = (crate::View::Chat, crate::remote_view::key("pc", "T", "Dev"));
+        let hub = Remotes::default();
+        for (activity, on_it) in [("stopped", false), ("working", true)] {
+            {
+                let mut hub = hub.0.lock().unwrap();
+                let s = hub.snapshot("pc", "T", "Main");
+                (s.connected, s.running) = (true, true);
+                s.members = [("T-lead", "idle"), ("Dev", activity)].map(|(name, activity)| RemoteMember { name: name.into(), role: String::new(), busy: false, activity: activity.into() }).into();
+                s.tasks = vec![serde_json::from_str(r#"{"id":"1","subject":"Fix login","status":"in_progress","owner":"Dev"}"#).unwrap()];
+            }
+            let texts = crate::worktree::tests::draw(&bevy_egui::egui::Context::default(), 400.0, None, |ui| crate::task_panel(ui, &mut f, Some(&hub)));
+            assert!(texts.iter().any(|(_, t)| t == "#1 Fix login") && texts.iter().any(|(_, t)| t == "Dev is on it") == on_it, "{activity}: {texts:?}");
+        }
     }
 
     #[test]

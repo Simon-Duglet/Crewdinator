@@ -741,6 +741,7 @@ pub mod tests {
     #[test]
     #[ignore = "a benchmark: cargo test --release -- --ignored --nocapture chat_scroll"]
     fn chat_scroll() {
+        println!("{} {}, {} threads", std::env::consts::OS, std::env::consts::ARCH, std::thread::available_parallelism().map_or(0, |n| n.get()));
         let report = |name: &str, run: usize, mut times: Vec<Duration>| {
             times.sort_unstable();
             let ms = |d: Duration| d.as_secs_f64() * 1e3;

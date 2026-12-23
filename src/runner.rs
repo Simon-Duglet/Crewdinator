@@ -166,10 +166,14 @@ struct Shared {
     subagents: bool,
     /// The tokens the model read for its last answer, subagents' aside: how full the session is.
     context: Option<u64>,
-    /// TaskUpdate calls with a QA verdict that have no result yet, by tool-use id.
-    judging: Vec<(String, Verdict)>,
-    /// Those Claude carried out, until the planner takes them.
+    /// Its TaskUpdate calls that have no result yet, by tool-use id.
+    updating: Vec<(String, Value)>,
+    /// The QA verdicts of those Claude carried out, until the planner takes them.
     verdicts: Vec<Verdict>,
+    /// The ids of the tasks those completed, until the planner takes them.
+    completed: Vec<String>,
+    /// There is no session `resume`.
+    missing: bool,
 }
 
 /// What an agent recorded of a task it checked, with `{"qa": "pass"}` or `{"qa": "fail"}` in the task's metadata.
@@ -181,10 +185,9 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    /// The one a `tool_use` block records, if any.
-    fn of(block: &Value) -> Option<Self> {
-        let input = &block["input"];
-        let qa = input["metadata"]["qa"].as_str().filter(|_| block["name"] == "TaskUpdate")?;
+    /// The one a TaskUpdate with that `input` records, if any.
+    fn of(input: &Value) -> Option<Self> {
+        let qa = input["metadata"]["qa"].as_str()?;
         let pass = qa.eq_ignore_ascii_case("pass");
         (pass || qa.eq_ignore_ascii_case("fail")).then_some(Self { task: input["taskId"].as_str()?.into(), pass })
     }
@@ -280,7 +283,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(20);
 /// A turn waiting on the model with no output this long is taken as a dead connection and interrupted.
 /// Claude Code's own watchdog (see the env in `Agent::start`) normally catches it within a minute; this is the backstop.
 const STALL: Duration = Duration::from_secs(10 * 60);
-const RESUME_PROMPT: &str = "The connection to the API dropped and your last turn was cut off. Continue where you left off.";
+const RESUME_PROMPT: &str = "[Crewloom] The connection to the API dropped and your last turn was cut off. Continue where you left off.";
 
 /// An AskUserQuestion call the session is blocked on until the app answers its `can_use_tool` request.
 #[derive(Clone)]
@@ -333,6 +336,8 @@ pub struct Agent {
     pub given: Option<(String, String)>,
     /// The folder it was started in for a task; None = the team folder.
     pub spot: Option<Spot>,
+    /// The team used worktrees when it was started: its prompt says how that works.
+    pub worktrees: bool,
 }
 
 impl Agent {
@@ -440,7 +445,7 @@ impl Agent {
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if !line.trim().is_empty() {
-                    s.lock().unwrap().entries.push(Entry::Error(line));
+                    s.lock().unwrap().error(line);
                     repaint();
                 }
             }
@@ -464,6 +469,7 @@ impl Agent {
             raised: false,
             given: None,
             spot: None,
+            worktrees: false,
         })
     }
 
@@ -490,6 +496,7 @@ impl Agent {
             raised: false,
             given: None,
             spot: None,
+            worktrees: false,
         }
     }
 
@@ -545,10 +552,22 @@ impl Agent {
         self.shared.lock().unwrap().model.clone()
     }
 
-    /// The session to resume to go on where it is; None while it is a new one the model has not answered in.
+    /// The session to resume to go on where it is; None while it is a new one the model has not answered in, and when
+    /// Claude does not find it.
     pub fn conversation(&self) -> Option<String> {
         let shared = self.shared.lock().unwrap();
-        shared.session_id.clone().filter(|_| shared.context.is_some() || shared.session_id == shared.resume)
+        shared.session_id.clone().filter(|_| shared.context.is_some() || !shared.missing && shared.session_id == shared.resume)
+    }
+
+    /// It stopped because there is no session as the one it was to resume.
+    pub fn missing(&self) -> bool {
+        let shared = self.shared.lock().unwrap();
+        shared.missing && shared.status == Some(Status::Exited)
+    }
+
+    /// Takes the ids of the tasks it marked completed itself since the last call.
+    pub fn take_completed(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.lock().unwrap().completed)
     }
 
     /// Takes the QA verdicts it recorded since the last call.
@@ -629,11 +648,6 @@ impl Agent {
     /// Takes the PushNotification messages this agent sent since the last call.
     pub fn take_notifications(&self) -> Vec<String> {
         std::mem::take(&mut self.shared.lock().unwrap().notifications)
-    }
-
-    /// Has the app notify the user, as if the agent had asked for it.
-    pub fn notify(&self, text: String) {
-        self.shared.lock().unwrap().notifications.push(text);
     }
 
     /// The questions waiting for the user; each comes back with `new` set exactly once.
@@ -937,6 +951,16 @@ impl Shared {
         }
     }
 
+    /// Adds an error to the chat, unless it is there already: Claude can both print a reason and answer with it.
+    fn error(&mut self, text: String) {
+        self.missing |= self.resume.is_some() && text.starts_with("No conversation found with session ID");
+        let entry = Entry::Error(text);
+        let shown = self.entries.last(5).iter().rev().take_while(|e| matches!(***e, Entry::Error(_))).any(|e| **e == entry);
+        if !shown {
+            self.entries.push(entry);
+        }
+    }
+
     /// Writes one stream-json line to the session; false when it is not running.
     fn write(&mut self, line: &str) -> bool {
         self.stdin.as_mut().is_some_and(|w| writeln!(w, "{line}").and_then(|_| w.flush()).is_ok())
@@ -999,7 +1023,9 @@ fn apply(shared: &mut Shared, event: &Value) {
                     Some("tool_use") => {
                         if let Some(id) = block["id"].as_str() {
                             shared.running_tools.insert(id.into());
-                            shared.judging.extend(Verdict::of(block).map(|v| (id.into(), v)));
+                            if block["name"] == "TaskUpdate" {
+                                shared.updating.push((id.into(), block["input"].clone()));
+                            }
                         }
                         match Attempt::of(shared.session_id.as_deref().unwrap_or(""), block) {
                             Some(mut attempt) => {
@@ -1028,8 +1054,9 @@ fn apply(shared: &mut Shared, event: &Value) {
                 for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
                     shared.running_tools.remove(b["tool_use_id"].as_str().unwrap_or(""));
                     // Taken out whatever the result is: one seen twice records nothing twice.
-                    let judged: Vec<_> = shared.judging.extract_if(.., |(id, _)| b["tool_use_id"] == **id).map(|(_, v)| v).collect();
-                    shared.verdicts.extend(judged.into_iter().filter(|_| updated(event, b)));
+                    let calls: Vec<_> = shared.updating.extract_if(.., |(id, _)| b["tool_use_id"] == **id).filter(|_| updated(event, b)).map(|(_, input)| input).collect();
+                    shared.verdicts.extend(calls.iter().filter_map(Verdict::of));
+                    shared.completed.extend(calls.iter().filter(|i| i["status"] == "completed").filter_map(|i| i["taskId"].as_str().map(String::from)));
                 }
                 for (attempt, state) in handoff::settle(&mut shared.entries, shared.session_id.as_deref().unwrap_or(""), event) {
                     match state {
@@ -1090,23 +1117,30 @@ fn apply(shared: &mut Shared, event: &Value) {
             shared.unreported = false;
             shared.status = Some(Status::Idle);
             shared.running_tools.clear();
-            shared.judging.clear();
+            shared.updating.clear();
             handoff::unconfirm(&mut shared.entries, "The turn ended before Claude said whether it was sent.");
             shared.asked.retain_mut(|q| {
                 q.turns -= 1;
                 q.turns > 0
             });
             let interrupted = std::mem::take(&mut shared.interrupted);
-            let why = event["result"].as_str().or(event["subtype"].as_str()).unwrap_or("error").to_string();
+            let result = event["result"].as_str();
+            let why = result.or(event["subtype"].as_str()).unwrap_or("error");
+            // Only to show: these can have notes of Claude Code for itself, whose words are not the cause.
+            let errors = event["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).flat_map(str::lines);
+            let errors: Vec<&str> = errors.filter(|l| !l.starts_with("[ede_diagnostic]")).collect();
+            let said = result.map(String::from).or(Some(errors.join("\n")).filter(|e| !e.is_empty()));
+            // Without a turn, as when there is no such session to resume, the reason is what it printed before it ended.
+            let known = said.is_some() || event["num_turns"] != 0;
             let failed = event["is_error"] == true;
             if !failed && !interrupted {
                 shared.retries = 0;
                 return;
             }
-            if failed && !interrupted {
-                shared.entries.push(Entry::Error(why.clone()));
+            if failed && !interrupted && known {
+                shared.error(said.unwrap_or_else(|| why.into()));
             }
-            if interrupted || connection_error(&why) {
+            if interrupted || connection_error(why) {
                 if shared.retries < MAX_RETRIES {
                     shared.retry_at = Some(Instant::now() + RETRY_DELAY);
                 } else {
@@ -1332,6 +1366,12 @@ mod tests {
         call("t2", "TaskUpdate", qa("3", "PASS"));
         done("t2", "Updated task #3 metadata", Value::Null);
         assert_eq!(agent.take_verdicts(), [Verdict { task: "3".into(), pass: true }]);
+        assert!(agent.take_completed().is_empty());
+        for (id, text, completed) in [("c1", "Updated task #4 status", vec!["4"]), ("c2", "Task not found", vec![])] {
+            call(id, "TaskUpdate", json!({ "taskId": "4", "status": "completed" }));
+            done(id, text, Value::Null);
+            assert_eq!(agent.take_completed(), completed);
+        }
         // An unknown task, a refused call, another value, another tool, plain text, and a turn that ended before the result.
         for (id, tool, input, text, more) in [
             ("t3", "TaskUpdate", qa("99", "fail"), "Task not found", json!({"success":false})),
@@ -1371,7 +1411,43 @@ mod tests {
         agent.replay(Some(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"c"}"#));
         agent.replay(None);
         assert!(agent.status() == Status::Exited && agent.busy() == Some("It is stopped."));
-        assert_eq!((agent.context(), agent.conversation().as_deref()), (None, Some("c")));
+        assert_eq!((agent.context(), agent.conversation().as_deref(), agent.missing()), (None, Some("c"), false));
+        // Unless that is what Claude says.
+        let agent = Agent::fake(35, "Dev-ab12").resuming("c");
+        agent.replay(Some(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"c","errors":["No conversation found with session ID: c"]}"#));
+        assert!(!agent.missing(), "it still runs");
+        agent.replay(None);
+        assert_eq!((agent.conversation(), agent.missing()), (None, true));
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_resumed_shows_the_reason_once() {
+        let why = "No conversation found with session ID: c";
+        let result = |more: Value| {
+            let mut event = json!({"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"c"});
+            event.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            event
+        };
+        // Claude prints it and, in newer versions, also says it in the result; whichever is read first.
+        for (printed_first, event) in [(true, result(json!({}))), (true, result(json!({ "errors": [why] }))), (false, result(json!({ "errors": [why] })))] {
+            let mut s = Shared::default();
+            if printed_first {
+                s.error(why.into());
+            }
+            apply(&mut s, &event);
+            if !printed_first {
+                s.error(why.into());
+            }
+            assert_eq!(s.entries.iter().cloned().collect::<Vec<_>>(), [Entry::Error(why.into())], "{printed_first} {event}");
+        }
+        // What Claude Code notes for itself is not the reason, and does not make the app try again.
+        let mut s = Shared::default();
+        apply(&mut s, &result(json!({ "num_turns": 3, "errors": ["[ede_diagnostic] stream result_type=user", why] })));
+        assert_eq!((s.entries.iter().cloned().collect::<Vec<_>>(), s.retry_at.is_some()), (vec![Entry::Error(why.into())], false));
+        // One in the middle of a conversation has nothing else to say.
+        let mut s = Shared::default();
+        apply(&mut s, &result(json!({ "num_turns": 3 })));
+        assert_eq!(s.entries.iter().count(), 1);
     }
 
     #[test]
@@ -1462,5 +1538,7 @@ mod tests {
         s.interrupted = true;
         apply(&mut s, &json!({"type":"result","subtype":"error_during_execution","is_error":true}));
         assert!(s.retry_at.is_some() && !s.interrupted);
+        // The chat shows by that who it is from.
+        assert!(RESUME_PROMPT.starts_with("[Crewloom] "));
     }
 }

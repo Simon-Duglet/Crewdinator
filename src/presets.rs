@@ -25,13 +25,13 @@ pub fn verifies(role: &str) -> bool {
 }
 
 /// The setting to start from for a role with these words in its name; None for a role to leave alone. The narrower
-/// job wins: a "QA developer" tests, and a "Lead reviewer" reviews.
+/// job wins: a "Lead reviewer" reviews.
 fn recommended(name: &str) -> Option<Setting> {
     let has = |words: &[&str]| has(name, words);
     let developer = has(&DEVELOPER) || has(&["engineer"]);
     let (model, effort) = if has(&REVIEW) {
         ("opus", "high")
-    } else if has(&TEST) {
+    } else if verifies(name) {
         ("sonnet", "medium")
     } else if has(&["documentation", "docs", "writer", "exploration", "explorer"]) {
         ("haiku", "medium")
@@ -303,8 +303,8 @@ mod tests {
     fn roles_are_known_by_the_words_in_their_name() {
         for (names, want) in [
             (&["Lead", "Tech lead", "Senior developer", "Sr. Dev", "Staff engineer", "Lead developer", "Reviewer", "Code review", "Lead reviewer"][..], Some(set("opus", "high"))),
-            (&["Developer", "backend dev", "Software Engineer"][..], Some(set("sonnet", "high"))),
-            (&["QA", "Tester", "QA lead", "QA developer", "Test-engineer"][..], Some(set("sonnet", "medium"))),
+            (&["Developer", "backend dev", "Software Engineer", "QA developer"][..], Some(set("sonnet", "high"))),
+            (&["QA", "Tester", "QA lead", "Test-engineer"][..], Some(set("sonnet", "medium"))),
             (&["Documentation", "Documentation writer", "Developer docs", "Repository exploration", "Code explorer"][..], Some(set("haiku", "medium"))),
             (&["", "Custom", "Designer", "Leader", "Devops", "Senior designer", "Contest"][..], None),
         ] {

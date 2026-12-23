@@ -189,7 +189,7 @@ pub fn panel(ui: &mut egui::Ui, remotes: Option<&Remotes>, views: &mut HashMap<(
     let view = views.entry((String::new(), key(machine, team, member))).or_insert_with(View::live);
     remotes.transcript(machine, team, member, |log| view.follow(log));
     let empty = view.log().len() == 0;
-    let working = s.members.iter().any(|m| m.name == member && m.busy);
+    let working = s.connected && s.members.iter().any(|m| m.name == member && m.busy);
     view.show(ui, s.connected && s.running, |ui, entry, sends| crate::chat_entry(ui, member, entry, "", sends), |ui| {
         if empty {
             ui.weak("Nothing yet.");

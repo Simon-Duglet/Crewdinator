@@ -132,6 +132,12 @@ impl<'a> Sends<'a> {
         self.outcome(a).filter(|o| o.state != SendState::Sent && !self.retried.contains(a.id.as_str()))
     }
 
+    /// Whether it stands in for one that failed, also when those sent in between are not confirmed.
+    fn replaces_failed(&self, a: &'a Attempt) -> bool {
+        let before = |a: &&Attempt| self.attempts.iter().copied().find(|b| a.retry_of.as_ref() == Some(&b.id));
+        std::iter::successors(before(&a), before).any(|a| self.outcome(a).is_some_and(|o| o.state == SendState::Failed))
+    }
+
     pub fn pending(&self) -> impl Iterator<Item = &&'a Attempt> {
         self.attempts.iter().filter(|a| self.outcome(a).is_none())
     }
@@ -245,6 +251,21 @@ pub struct Handoffs {
     waiting: HashMap<String, Instant>,
     /// The attempts that can be sent again, by id.
     open: HashMap<String, Resend>,
+    /// The messages that name a task, by (team, task id), as (sent, failed).
+    /// shortcut: since the app started, count them in the saved chats when the numbers have to outlive it.
+    about: HashMap<(String, String), (u32, u32)>,
+}
+
+/// The ids of the tasks a message names, as in "#12" or "task 12".
+fn named_tasks(text: &str) -> HashSet<&str> {
+    let mut before = "";
+    let words = text.split(|c: char| !c.is_alphanumeric() && c != '#').filter(|w| !w.is_empty());
+    let ids = words.filter_map(|word| {
+        let id = word.strip_prefix('#').or(before.eq_ignore_ascii_case("task").then_some(word));
+        before = word;
+        id.filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    });
+    ids.collect()
 }
 
 struct Resend {
@@ -255,6 +276,16 @@ struct Resend {
 }
 
 impl Handoffs {
+    /// How many messages of the team's agents named the task, as (sent, failed).
+    pub fn about(&self, team: &str, task: &str) -> (u32, u32) {
+        self.about.get(&(team.into(), task.into())).copied().unwrap_or_default()
+    }
+
+    /// The team's list was cleared, except for the tasks in `left`: another task may get the id of one that is gone.
+    pub fn cleared(&mut self, team: &str, left: &[String]) {
+        self.about.retain(|(t, task), _| t != team || left.contains(task));
+    }
+
     /// The agent of `team` that `to` names, under the team's current launch tag or an earlier one.
     fn seat(&self, team: &str, to: &str, tags: &HashMap<String, String>) -> Option<String> {
         let current = tags.get(team).map_or_else(|| to.to_string(), |tag| crate::untag(to, tag));
@@ -281,6 +312,16 @@ impl Handoffs {
         let mut delivered = Vec::new();
         for ((team, from), agent) in running {
             let (sent, failed) = agent.take_outbox();
+            // The failed ones first: one of the others may be the retry of one.
+            for (a, count) in failed.iter().map(|a| (a, (0, 1))).chain(sent.iter().map(|a| (a, (1, 0)))) {
+                // Then that one is counted already.
+                let again = agent.log(|log| Sends::of(log.iter()).replaces_failed(a));
+                for task in named_tasks(&a.text) {
+                    let sum = self.about.entry((team.clone(), task.into())).or_default();
+                    let failed = if again { sum.1.saturating_sub(1) } else { sum.1 };
+                    *sum = (sum.0 + count.0, failed + count.1);
+                }
+            }
             for a in sent {
                 if let Some(name) = self.seat(team, &a.to, tags)
                     && let Some(target) = running.get(&(team.clone(), name.clone()))
@@ -515,6 +556,32 @@ mod tests {
         assert_eq!(t.attempts(), [attempt("m1", None, Sent)]);
         assert_eq!((t.received(), t.animations), (vec!["task 17".to_string()], 1));
         assert!(t.agent("T-lead").at_rest());
+    }
+
+    #[test]
+    fn a_message_is_counted_for_each_task_it_names() {
+        let found = |text| {
+            let mut ids: Vec<_> = named_tasks(text).into_iter().collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(found("Task #1 is done (see #12's note), then task 3. #1 again, 4 files, # 5, #abc"), ["1", "12", "3"]);
+        let mut t = Team::new();
+        t.lead(&[call("m1", "Bob-ab12", "#17 is yours"), result("m1", UNREACHABLE, false), call("m2", "Bob-ab12", "#17 is really yours"), result("m2", UNREACHABLE, false)]);
+        assert_eq!((t.handoffs.about("T", "17"), t.handoffs.about("T", "1"), t.handoffs.about("U", "17")), ((0, 1), (0, 0), (0, 0)), "tried twice");
+        t.lead(&[call("m3", "Bob-ab12", "Please do #17"), result("m3", SENT, false)]);
+        assert_eq!(t.handoffs.about("T", "17"), (1, 0), "and then it was sent");
+        // Nothing makes up for one that somebody else did not get. One that was not confirmed never counted as not sent.
+        const UNKNOWN: &str = r#"{\"success\":true,\"message\":\"\",\"delivery\":\"unconfirmed\"}"#;
+        t.lead(&[call("n1", "Bob-ab12", "#18, Bob"), result("n1", UNREACHABLE, false), call("n2", "Ann-ab12", "#18, Ann"), result("n2", UNKNOWN, false)]);
+        t.lead(&[call("n3", "Ann-ab12", "#18, Ann"), result("n3", SENT, false)]);
+        assert_eq!((t.attempts().pop().unwrap(), t.handoffs.about("T", "18")), (attempt("n3", Some("n2"), Sent), (1, 1)));
+        t.lead(&[call("n4", "Bob-ab12", "#18, Bob"), result("n4", UNKNOWN, false), call("n5", "Bob-ab12", "#18, Bob"), result("n5", SENT, false)]);
+        assert_eq!(t.handoffs.about("T", "18"), (2, 0), "also over one that was not confirmed");
+        t.handoffs.cleared("T", &["17".into()]);
+        assert_eq!(t.handoffs.about("T", "17"), (1, 0));
+        t.handoffs.cleared("T", &[]);
+        assert_eq!(t.handoffs.about("T", "17"), (0, 0));
     }
 
     #[test]

@@ -32,6 +32,18 @@ impl Task {
     pub fn done(&self) -> bool {
         self.status == "completed"
     }
+
+    /// The task id an agent put in the metadata under `name`.
+    pub fn linked(&self, name: &str) -> Option<String> {
+        let value = &self.metadata[name];
+        let id = value.as_str().map_or_else(|| value.as_u64().map(|n| n.to_string()), |s| Some(s.trim().trim_start_matches('#').into()));
+        id.filter(|id| !id.is_empty())
+    }
+
+    /// Whether it waits for another task on `list`.
+    pub fn waits(&self, list: &[Task]) -> bool {
+        list.iter().any(|t| !t.done() && self.blocked_by.contains(&t.id))
+    }
 }
 
 /// A team's task list as of one refresh, shared by everything that shows it or decides from it.
